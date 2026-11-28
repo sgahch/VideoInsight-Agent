@@ -269,10 +269,16 @@ def _generate_live_output(
     comments_text: str | None = None,
 ) -> None:
     last_saved = perf_counter()
+    generation_started = last_saved
+    first_output = False
     if on_update:
         on_update(result)
 
     def publish(output: str) -> None:
+        nonlocal first_output
+        if output and not first_output:
+            result.diagnostics["generation_first_content_seconds"] = round(perf_counter() - generation_started, 4)
+            first_output = True
         nonlocal last_saved
         result.output = output
         # Persist checkpoints, not individual tokens; reconnects can resume from SQLite.
@@ -286,6 +292,7 @@ def _generate_live_output(
             comments_text=comments_text, on_output=publish if on_update else None,
         )
     finally:
+        result.diagnostics["generation_seconds"] = round(perf_counter() - generation_started, 4)
         if on_update:
             on_update(result)
 
@@ -329,7 +336,9 @@ def analyze(
         comments, comments_source = fetch_comments_for_url(str(request.url), runtime_settings)
     comments_text = render_comments_block(comments) if comments else None
 
+    download_started = perf_counter()
     media = downloader.download_audio(str(request.url), task_id)
+    download_seconds = perf_counter() - download_started
     if reporter is not None:
         reporter.mark_download_done(media.duration)
     asr_start = perf_counter()
@@ -367,6 +376,9 @@ def analyze(
         media=media_info,
         comments=comments or None,
         diagnostics={
+            "transcript_complete": True,
+            "download_seconds": round(download_seconds, 4),
+            "transcode_seconds": None,
             "mock_mode": use_mock,
             "asr_provider": "mock" if use_mock else runtime_settings.asr_provider,
             "asr_model": "mock" if use_mock else runtime_settings.asr_model,
@@ -461,6 +473,9 @@ def analyze_media_file(
         output="",
         media=media_info,
         diagnostics={
+            "transcript_complete": True,
+            "download_seconds": None,
+            "transcode_seconds": None,
             "mock_mode": use_mock,
             "asr_provider": "mock" if use_mock else runtime_settings.asr_provider,
             "asr_model": "mock" if use_mock else runtime_settings.asr_model,

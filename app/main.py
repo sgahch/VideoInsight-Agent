@@ -53,6 +53,7 @@ from app.workflow import detect_platform, format_duration, run_analysis_task, ru
 from app.progress import get_snapshot
 from app.streaming import STREAM_HEADERS, encode_event
 from app.uploads import UploadInit, UploadOptions, UploadStore
+from app.regeneration import PREFIX as REGENERATION_PREFIX, RegenerateRequest, RegenerationStore, run_regeneration_task
 
 
 LOGGER = logging.getLogger(__name__)
@@ -106,7 +107,10 @@ def _owned_task(task_id: str, client_id: str | None) -> TaskRecord | None:
 
 def _resume_task(item: PendingTask) -> None:
     """按任务类型分派重新入队的工作（重启对账用）。"""
-    if item.media_path is None:
+    if item.request.url.startswith(REGENERATION_PREFIX):
+        task_queue.submit(item.task_id, task_store, run_regeneration_task,
+                          item.task_id, item.request, task_store, settings)
+    elif item.media_path is None:
         task_queue.submit(
             item.task_id, task_store, run_analysis_task, item.task_id, item.request, task_store
         )
@@ -794,6 +798,27 @@ def delete_task(
     except TaskRunning as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     _remove_task_files(task_id)
+    if task.request.url.startswith(REGENERATION_PREFIX):
+        RegenerationStore(settings).discard(task_id)
+
+
+@app.post("/tasks/{task_id}/regenerate", response_model=AnalyzeResponse, status_code=202)
+def regenerate_analysis(task_id: str, request: RegenerateRequest, x_client_id: str | None = Header(default=None)):
+    owner = _client_id_from_header(x_client_id)
+    if _owned_task(task_id, owner) is None:
+        raise HTTPException(404, "Task not found")
+    snapshots = RegenerationStore(settings)
+    with snapshots.lock:
+        new_id, analysis_request = snapshots.create(task_id, owner, request)
+        if analysis_request is not None:
+            try:
+                task_queue.submit(new_id, task_store, run_regeneration_task,
+                                  new_id, analysis_request, task_store, settings)
+            except TaskQueueFull as exc:
+                snapshots.discard(new_id, task=True)
+                raise HTTPException(429, str(exc), headers={"Retry-After": "3"}) from exc
+        task = task_store.get(new_id)
+    return AnalyzeResponse(task_id=new_id, status=task.status, status_url=f"/tasks/{new_id}")
 
 
 @app.post("/tasks/{task_id}/chat", response_model=ChatResponse)
