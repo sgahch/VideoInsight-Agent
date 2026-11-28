@@ -1,0 +1,757 @@
+{
+  "dataset": {
+    "dataset": "synthetic-video-engineering-v1",
+    "kind": "fixed synthetic Chinese transcripts with explicit evidence labels"
+  },
+  "environment": {
+    "python": "3.13.7",
+    "revision": "3cc15a9",
+    "retrieval_version": "lexical-v1",
+    "budget_chars": 12000,
+    "repeats": 3,
+    "timestamp": "2026-11-28T11:15:42.474054+00:00"
+  },
+  "metrics": {
+    "questions": 30,
+    "answerable_questions": 24,
+    "unanswerable_questions": 6,
+    "evidence_recall": 0.9583333333333334,
+    "no_answer_abstention_rate": 1.0,
+    "baseline_input_chars_mean": 35561.416666666664,
+    "retrieval_input_chars_mean": 2207.375,
+    "input_character_reduction": 0.9379278103375147,
+    "local_retrieval_median_seconds": 0.0017155,
+    "actual_token_usage": null,
+    "actual_llm_latency_seconds": null,
+    "semantic_faithfulness": null
+  },
+  "cases": [
+    {
+      "id": 1,
+      "question": "断点续传如何识别原文件？",
+      "expected_segment": 0,
+      "answerable": true,
+      "evidence_found": true,
+      "abstained": false,
+      "baseline_input_chars": 35558,
+      "retrieval_input_chars": 1799,
+      "source_ids": [
+        "S1",
+        "S2"
+      ],
+      "strategy": "retrieved",
+      "retrieval_seconds": [
+        0.042006,
+        0.00239,
+        0.001922
+      ]
+    },
+    {
+      "id": 2,
+      "question": "分片哈希为什么需要校验？",
+      "expected_segment": 0,
+      "answerable": true,
+      "evidence_found": true,
+      "abstained": false,
+      "baseline_input_chars": 35558,
+      "retrieval_input_chars": 1799,
+      "source_ids": [
+        "S1",
+        "S2"
+      ],
+      "strategy": "retrieved",
+      "retrieval_seconds": [
+        0.001719,
+        0.002112,
+        0.001649
+      ]
+    },
+    {
+      "id": 3,
+      "question": "SHA256 文件指纹用于哪里？",
+      "expected_segment": 0,
+      "answerable": true,
+      "evidence_found": true,
+      "abstained": false,
+      "baseline_input_chars": 35562,
+      "retrieval_input_chars": 1803,
+      "source_ids": [
+        "S1",
+        "S2"
+      ],
+      "strategy": "retrieved",
+      "retrieval_seconds": [
+        0.001712,
+        0.00163,
+        0.001759
+      ]
+    },
+    {
+      "id": 4,
+      "question": "有界 FIFO 队列如何处理满载？",
+      "expected_segment": 2,
+      "answerable": true,
+      "evidence_found": true,
+      "abstained": false,
+      "baseline_input_chars": 35563,
+      "retrieval_input_chars": 1928,
+      "source_ids": [
+        "S7",
+        "S8",
+        "S9"
+      ],
+      "strategy": "retrieved",
+      "retrieval_seconds": [
+        0.001589,
+        0.001587,
+        0.001632
+      ]
+    },
+    {
+      "id": 5,
+      "question": "HTTP 429 在什么情况下返回？",
+      "expected_segment": 2,
+      "answerable": true,
+      "evidence_found": true,
+      "abstained": false,
+      "baseline_input_chars": 35564,
+      "retrieval_input_chars": 1929,
+      "source_ids": [
+        "S7",
+        "S8",
+        "S9"
+      ],
+      "strategy": "retrieved",
+      "retrieval_seconds": [
+        0.001757,
+        0.001695,
+        0.001521
+      ]
+    },
+    {
+      "id": 6,
+      "question": "线程池为什么不能无限堆积任务？",
+      "expected_segment": 2,
+      "answerable": true,
+      "evidence_found": true,
+      "abstained": false,
+      "baseline_input_chars": 35561,
+      "retrieval_input_chars": 3337,
+      "source_ids": [
+        "S7",
+        "S8",
+        "S9",
+        "S15",
+        "S16",
+        "S17"
+      ],
+      "strategy": "retrieved",
+      "retrieval_seconds": [
+        0.001553,
+        0.001992,
+        0.001938
+      ]
+    },
+    {
+      "id": 7,
+      "question": "SQLite 怎样持久化任务？",
+      "expected_segment": 4,
+      "answerable": true,
+      "evidence_found": true,
+      "abstained": false,
+      "baseline_input_chars": 35561,
+      "retrieval_input_chars": 4746,
+      "source_ids": [
+        "S7",
+        "S8",
+        "S9",
+        "S15",
+        "S16",
+        "S17",
+        "S47",
+        "S48",
+        "S49"
+      ],
+      "strategy": "retrieved",
+      "retrieval_seconds": [
+        0.001576,
+        0.001511,
+        0.001581
+      ]
+    },
+    {
+      "id": 8,
+      "question": "账号归属匹配有什么要求？",
+      "expected_segment": 4,
+      "answerable": true,
+      "evidence_found": true,
+      "abstained": false,
+      "baseline_input_chars": 35558,
+      "retrieval_input_chars": 1927,
+      "source_ids": [
+        "S15",
+        "S16",
+        "S17"
+      ],
+      "strategy": "retrieved",
+      "retrieval_seconds": [
+        0.001475,
+        0.001477,
+        0.001737
+      ]
+    },
+    {
+      "id": 9,
+      "question": "删除任务会清理检索索引吗？",
+      "expected_segment": 4,
+      "answerable": true,
+      "evidence_found": true,
+      "abstained": false,
+      "baseline_input_chars": 35559,
+      "retrieval_input_chars": 1928,
+      "source_ids": [
+        "S15",
+        "S16",
+        "S17"
+      ],
+      "strategy": "retrieved",
+      "retrieval_seconds": [
+        0.001876,
+        0.001612,
+        0.001917
+      ]
+    },
+    {
+      "id": 10,
+      "question": "Qwen 付费转写失败后怎么办？",
+      "expected_segment": 6,
+      "answerable": true,
+      "evidence_found": true,
+      "abstained": false,
+      "baseline_input_chars": 35562,
+      "retrieval_input_chars": 3346,
+      "source_ids": [
+        "S23",
+        "S24",
+        "S25",
+        "S47",
+        "S48",
+        "S49"
+      ],
+      "strategy": "retrieved",
+      "retrieval_seconds": [
+        0.001932,
+        0.001945,
+        0.00169
+      ]
+    },
+    {
+      "id": 11,
+      "question": "免费兜底需要事先授权吗？",
+      "expected_segment": 6,
+      "answerable": true,
+      "evidence_found": true,
+      "abstained": false,
+      "baseline_input_chars": 35558,
+      "retrieval_input_chars": 1933,
+      "source_ids": [
+        "S23",
+        "S24",
+        "S25"
+      ],
+      "strategy": "retrieved",
+      "retrieval_seconds": [
+        0.001577,
+        0.001558,
+        0.00167
+      ]
+    },
+    {
+      "id": 12,
+      "question": "已成功的付费片段文本怎么处理？",
+      "expected_segment": 6,
+      "answerable": true,
+      "evidence_found": true,
+      "abstained": false,
+      "baseline_input_chars": 35561,
+      "retrieval_input_chars": 1936,
+      "source_ids": [
+        "S23",
+        "S24",
+        "S25"
+      ],
+      "strategy": "retrieved",
+      "retrieval_seconds": [
+        0.001773,
+        0.001682,
+        0.001571
+      ]
+    },
+    {
+      "id": 13,
+      "question": "SSE 断线后怎么恢复快照？",
+      "expected_segment": 8,
+      "answerable": true,
+      "evidence_found": true,
+      "abstained": false,
+      "baseline_input_chars": 35560,
+      "retrieval_input_chars": 1942,
+      "source_ids": [
+        "S31",
+        "S32",
+        "S33"
+      ],
+      "strategy": "retrieved",
+      "retrieval_seconds": [
+        0.001482,
+        0.001441,
+        0.001868
+      ]
+    },
+    {
+      "id": 14,
+      "question": "delta 和 complete 用于什么？",
+      "expected_segment": 8,
+      "answerable": true,
+      "evidence_found": true,
+      "abstained": false,
+      "baseline_input_chars": 35568,
+      "retrieval_input_chars": 1950,
+      "source_ids": [
+        "S31",
+        "S32",
+        "S33"
+      ],
+      "strategy": "retrieved",
+      "retrieval_seconds": [
+        0.001618,
+        0.002237,
+        0.001633
+      ]
+    },
+    {
+      "id": 15,
+      "question": "浏览器关闭会取消后台分析吗？",
+      "expected_segment": 8,
+      "answerable": true,
+      "evidence_found": true,
+      "abstained": false,
+      "baseline_input_chars": 35560,
+      "retrieval_input_chars": 1942,
+      "source_ids": [
+        "S31",
+        "S32",
+        "S33"
+      ],
+      "strategy": "retrieved",
+      "retrieval_seconds": [
+        0.002106,
+        0.001694,
+        0.001625
+      ]
+    },
+    {
+      "id": 16,
+      "question": "BM25 如何为证据评分？",
+      "expected_segment": 10,
+      "answerable": true,
+      "evidence_found": true,
+      "abstained": false,
+      "baseline_input_chars": 35559,
+      "retrieval_input_chars": 1924,
+      "source_ids": [
+        "S39",
+        "S40",
+        "S41"
+      ],
+      "strategy": "retrieved",
+      "retrieval_seconds": [
+        0.001761,
+        0.002592,
+        0.002715
+      ]
+    },
+    {
+      "id": 17,
+      "question": "中文二元组与英文词元用于哪里？",
+      "expected_segment": 10,
+      "answerable": true,
+      "evidence_found": true,
+      "abstained": false,
+      "baseline_input_chars": 35561,
+      "retrieval_input_chars": 1926,
+      "source_ids": [
+        "S39",
+        "S40",
+        "S41"
+      ],
+      "strategy": "retrieved",
+      "retrieval_seconds": [
+        0.001719,
+        0.001758,
+        0.001934
+      ]
+    },
+    {
+      "id": 18,
+      "question": "回答如何引用原始时间戳？",
+      "expected_segment": 10,
+      "answerable": true,
+      "evidence_found": true,
+      "abstained": false,
+      "baseline_input_chars": 35558,
+      "retrieval_input_chars": 3342,
+      "source_ids": [
+        "S39",
+        "S40",
+        "S41",
+        "S55",
+        "S56",
+        "S57"
+      ],
+      "strategy": "retrieved",
+      "retrieval_seconds": [
+        0.001588,
+        0.001625,
+        0.001545
+      ]
+    },
+    {
+      "id": 19,
+      "question": "LLM 生成失败如何复用逐字稿？",
+      "expected_segment": 12,
+      "answerable": true,
+      "evidence_found": true,
+      "abstained": false,
+      "baseline_input_chars": 35562,
+      "retrieval_input_chars": 1929,
+      "source_ids": [
+        "S47",
+        "S48",
+        "S49"
+      ],
+      "strategy": "retrieved",
+      "retrieval_seconds": [
+        0.003212,
+        0.002228,
+        0.0017
+      ]
+    },
+    {
+      "id": 20,
+      "question": "重新生成总结可以跳过哪些阶段？",
+      "expected_segment": 12,
+      "answerable": true,
+      "evidence_found": true,
+      "abstained": false,
+      "baseline_input_chars": 35561,
+      "retrieval_input_chars": 1928,
+      "source_ids": [
+        "S47",
+        "S48",
+        "S49"
+      ],
+      "strategy": "retrieved",
+      "retrieval_seconds": [
+        0.001605,
+        0.001836,
+        0.001839
+      ]
+    },
+    {
+      "id": 21,
+      "question": "先前得到的文字，能换一种分析方式吗？",
+      "expected_segment": 12,
+      "answerable": true,
+      "evidence_found": false,
+      "abstained": true,
+      "baseline_input_chars": 35564,
+      "retrieval_input_chars": 439,
+      "source_ids": [],
+      "strategy": "insufficient",
+      "retrieval_seconds": [
+        0.001706,
+        0.002179,
+        0.001628
+      ]
+    },
+    {
+      "id": 22,
+      "question": "离线 Whisper 的 CPU int8 配置是什么？",
+      "expected_segment": 14,
+      "answerable": true,
+      "evidence_found": true,
+      "abstained": false,
+      "baseline_input_chars": 35574,
+      "retrieval_input_chars": 3368,
+      "source_ids": [
+        "S23",
+        "S24",
+        "S25",
+        "S55",
+        "S56",
+        "S57"
+      ],
+      "strategy": "retrieved",
+      "retrieval_seconds": [
+        0.002339,
+        0.003148,
+        0.002309
+      ]
+    },
+    {
+      "id": 23,
+      "question": "全局信号量怎么限制离线并发？",
+      "expected_segment": 14,
+      "answerable": true,
+      "evidence_found": true,
+      "abstained": false,
+      "baseline_input_chars": 35560,
+      "retrieval_input_chars": 1937,
+      "source_ids": [
+        "S55",
+        "S56",
+        "S57"
+      ],
+      "strategy": "retrieved",
+      "retrieval_seconds": [
+        0.002058,
+        0.001908,
+        0.001871
+      ]
+    },
+    {
+      "id": 24,
+      "question": "离线推理进程退出后内存怎么释放？",
+      "expected_segment": 14,
+      "answerable": true,
+      "evidence_found": true,
+      "abstained": false,
+      "baseline_input_chars": 35562,
+      "retrieval_input_chars": 1939,
+      "source_ids": [
+        "S55",
+        "S56",
+        "S57"
+      ],
+      "strategy": "retrieved",
+      "retrieval_seconds": [
+        0.00165,
+        0.001603,
+        0.001724
+      ]
+    },
+    {
+      "id": 25,
+      "question": "火星殖民基地的燃料需求是多少？",
+      "expected_segment": null,
+      "answerable": false,
+      "evidence_found": false,
+      "abstained": true,
+      "baseline_input_chars": 35561,
+      "retrieval_input_chars": 436,
+      "source_ids": [],
+      "strategy": "insufficient",
+      "retrieval_seconds": [
+        0.001782,
+        0.001722,
+        0.001521
+      ]
+    },
+    {
+      "id": 26,
+      "question": "红烧肉应该放多少冰糖？",
+      "expected_segment": null,
+      "answerable": false,
+      "evidence_found": false,
+      "abstained": true,
+      "baseline_input_chars": 35557,
+      "retrieval_input_chars": 432,
+      "source_ids": [],
+      "strategy": "insufficient",
+      "retrieval_seconds": [
+        0.001875,
+        0.001579,
+        0.002535
+      ]
+    },
+    {
+      "id": 27,
+      "question": "长颈鹿的颈椎有多长？",
+      "expected_segment": null,
+      "answerable": false,
+      "evidence_found": false,
+      "abstained": true,
+      "baseline_input_chars": 35556,
+      "retrieval_input_chars": 431,
+      "source_ids": [],
+      "strategy": "insufficient",
+      "retrieval_seconds": [
+        0.001598,
+        0.002477,
+        0.00169
+      ]
+    },
+    {
+      "id": 28,
+      "question": "巴塞罗那昨晚足球比分是多少？",
+      "expected_segment": null,
+      "answerable": false,
+      "evidence_found": false,
+      "abstained": true,
+      "baseline_input_chars": 35560,
+      "retrieval_input_chars": 435,
+      "source_ids": [],
+      "strategy": "insufficient",
+      "retrieval_seconds": [
+        0.002132,
+        0.00168,
+        0.003094
+      ]
+    },
+    {
+      "id": 29,
+      "question": "量子引力的实验结果是什么？",
+      "expected_segment": null,
+      "answerable": false,
+      "evidence_found": false,
+      "abstained": true,
+      "baseline_input_chars": 35559,
+      "retrieval_input_chars": 434,
+      "source_ids": [],
+      "strategy": "insufficient",
+      "retrieval_seconds": [
+        0.002225,
+        0.001672,
+        0.001646
+      ]
+    },
+    {
+      "id": 30,
+      "question": "这本小说的凶手是谁？",
+      "expected_segment": null,
+      "answerable": false,
+      "evidence_found": false,
+      "abstained": true,
+      "baseline_input_chars": 35556,
+      "retrieval_input_chars": 431,
+      "source_ids": [],
+      "strategy": "insufficient",
+      "retrieval_seconds": [
+        0.001674,
+        0.001566,
+        0.001736
+      ]
+    }
+  ],
+  "groups": {
+    "followups": {
+      "total": 3,
+      "passed": 3,
+      "cases": [
+        {
+          "question": "那它呢？",
+          "history": [
+            {
+              "role": "user",
+              "content": "断点续传的分片哈希有什么作用？"
+            },
+            {
+              "role": "assistant",
+              "content": "请核对视频原文。"
+            }
+          ],
+          "expected_segment": 0,
+          "other_video_text": null,
+          "passed": true,
+          "strategy": "retrieved"
+        },
+        {
+          "question": "它有哪些限制？",
+          "history": [
+            {
+              "role": "user",
+              "content": "离线 Whisper 的全局信号量有什么作用？"
+            },
+            {
+              "role": "assistant",
+              "content": "请核对视频原文。"
+            }
+          ],
+          "expected_segment": 14,
+          "other_video_text": null,
+          "passed": true,
+          "strategy": "retrieved"
+        },
+        {
+          "question": "Redis?",
+          "history": [
+            {
+              "role": "user",
+              "content": "断点续传的分片哈希有什么作用？"
+            },
+            {
+              "role": "assistant",
+              "content": "请核对视频原文。"
+            }
+          ],
+          "expected_segment": null,
+          "other_video_text": null,
+          "passed": true,
+          "strategy": "insufficient"
+        }
+      ]
+    },
+    "foreign_video": {
+      "total": 2,
+      "passed": 2,
+      "cases": [
+        {
+          "question": "Redis 如何淘汰缓存？",
+          "history": [],
+          "expected_segment": null,
+          "other_video_text": "Redis 使用 LRU 淘汰策略。",
+          "passed": true,
+          "strategy": "insufficient"
+        },
+        {
+          "question": "葫芦岛有什么旅游路线？",
+          "history": [],
+          "expected_segment": null,
+          "other_video_text": "葫芦岛的旅游路线包含海滨景点。",
+          "passed": true,
+          "strategy": "insufficient"
+        }
+      ]
+    },
+    "ownership": {
+      "other_owner_status": 404,
+      "owner_status": 200,
+      "foreign_keyword_leaked": false
+    }
+  },
+  "regeneration": {
+    "kind": "mock_workflow_call_counts",
+    "repeats": 3,
+    "full_retry": {
+      "download_calls": 3,
+      "asr_calls": 3,
+      "elapsed_seconds": [
+        0.011163199902512133,
+        0.008712200098671019,
+        0.007877999916672707
+      ]
+    },
+    "regeneration": {
+      "download_calls": 0,
+      "asr_calls": 0,
+      "elapsed_seconds": [
+        0.046794099966064095,
+        0.041424599941819906,
+        0.03379060002043843
+      ]
+    },
+    "actual_asr_latency_seconds": null,
+    "actual_cost": null
+  }
+}

@@ -6,7 +6,7 @@
 
 [![Python](https://img.shields.io/badge/Python-3.13%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115%2B-009688?style=flat-square&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
-[![Tests](https://img.shields.io/badge/tests-793%20passed-2EA44F?style=flat-square&logo=pytest&logoColor=white)](./tests)
+[![Tests](https://img.shields.io/badge/tests-907%20passed-2EA44F?style=flat-square&logo=pytest&logoColor=white)](./tests)
 [![ASR](https://img.shields.io/badge/ASR-DashScope%20Paraformer-FF6A00?style=flat-square)](https://dashscope.aliyuncs.com/)
 
 </div>
@@ -172,7 +172,7 @@ curl -X POST http://127.0.0.1:8000/tasks/<task_id>/chat `
 
 ## 📡 API 一览
 
-2026-11-28 新增阶段重生成与带引用检索问答，操作、评测结果及边界见 [阶段复用与检索问答](docs/performance-retrieval.md)。
+2026-11-28 新增阶段重生成与带引用检索问答，操作、评测结果及边界见 [阶段复用与检索问答](docs/performance-retrieval.md)；续接开发先读 [当前项目状态](docs/project-status.md)。
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
@@ -706,6 +706,8 @@ pip install pytest
 pytest --basetemp=_pytest_tmp -q
 node --test tests/*.test.cjs
 ```
+
+2026-11-28 检索与阶段重生成完成审查修复：完整 Python **907 passed / 7 skipped**，Node **49 passed**。Ego 隔离浏览器验证引用展开、重新生成、新任务刷新和 390px 布局；[固定评测原始记录](docs/benchmarks/retrieval-2026-11-28.json)保留每题结果与运行配置。
 
 2026-11-26 分片上传变更在隔离环境完成验证：默认 Python 测试 **793 passed / 7 skipped**，
 Node 测试 **17 passed**。另用 Ego 浏览器验证暂停、刷新、服务重启及网络中断后的恢复，
