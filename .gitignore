@@ -1,4 +1,6 @@
 .venv/
+.worktrees/
+.superpowers/
 .venv-comments/
 .vendor/
 data/comments/
