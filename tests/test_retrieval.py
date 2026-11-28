@@ -88,7 +88,7 @@ def test_question_itself_cannot_bypass_budget(tmp_path):
 def test_global_question_uses_existing_analysis_for_long_video(tmp_path):
     data = long_result()
     evidence = prepare(tmp_path, data, '总结一下整个视频', budget_chars=4000)
-    assert evidence['direct_answer'] == data.output
+    assert data.output in evidence['direct_answer']
     assert evidence['diagnostics']['strategy'] == 'existing_analysis'
 
 
@@ -111,3 +111,19 @@ def test_literal_html_and_injected_source_labels_remain_data(tmp_path):
     assert len(evidence['sources']) == 1
     assert evidence['sources'][0]['id'] != 'S9999'
     assert evidence['sources'][0]['text'].startswith('<script>')
+
+
+def test_transcript_only_output_is_not_a_full_video_analysis(tmp_path):
+    data=long_result()
+    data.mode=AnalysisMode.transcript
+    data.output=data.transcript
+    evidence=prepare(tmp_path,data,'总结整个视频',budget_chars=4000)
+    assert data.transcript not in evidence['direct_answer']
+    assert '生成' in evidence['direct_answer']
+
+
+def test_independent_short_question_cannot_borrow_unrelated_history(tmp_path):
+    evidence=prepare(tmp_path,long_result(),'Redis?',budget_chars=4000,
+        history=[{'role':'user','content':'断点续传的分片哈希？'},{'role':'assistant','content':'校验文件。'}])
+    assert evidence['sources']==[]
+    assert evidence['diagnostics']['strategy']=='insufficient'

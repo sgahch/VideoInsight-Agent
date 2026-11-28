@@ -102,6 +102,7 @@
 
       function source(task) {
         const url = task.request?.url || "";
+        if (url.startsWith("regenerate://")) return {name:"逐字稿复用",label:"重新生成分析"};
         if (url.startsWith("upload://")) return { name: "本地文件", label: url.slice(9) };
         try {
           const host = new URL(url).hostname;
@@ -151,7 +152,7 @@
         const stage = element("div", "queue-task-stage");
         let label = STATUS[task.status] || task.status;
         if (task.status === "running") {
-          label = STAGES[task.stage] || "准备处理";
+          label = task.request?.url?.startsWith("regenerate://") ? "正在生成分析" : (STAGES[task.stage] || "准备处理");
           if (Number.isFinite(task.progress)) label += ` · ${Math.round(task.progress)}%`;
         } else if (task.status === "queued" && task.queue_position) {
           label = `排队第 ${task.queue_position} 位`;

@@ -19,6 +19,8 @@ function page({ records = new Map(), account, storageFailure, handler = () => nu
   const requests = [];
   const storageReads = [];
   const navigations = [];
+  const details = [];
+  let queueOptions;
   const nodes = new Map();
   const listeners = {};
   const timers = new Map();
@@ -89,7 +91,7 @@ function page({ records = new Map(), account, storageFailure, handler = () => nu
       );
       throw Error("Unexpected request " + path);
     },
-    VideoQueue: { create: () => ({ prepare() {}, start() {}, onSubmitted() {}, notify() {} }) },
+    VideoQueue: { create: (options) => { queueOptions=options; return { prepare() {}, start() {}, onSubmitted() {}, notify() {}, onTask() {}, showDetail(id) {details.push(id);} }; } },
   });
   context.window = context;
   // Keep the actual uploader, with the VM's storage at its browser boundary.
@@ -107,13 +109,36 @@ function page({ records = new Map(), account, storageFailure, handler = () => nu
     const app = source("app.js");
     assert.ok(app.includes(entry));
     vm.runInContext(app.replace(entry, [
-      "  window.testApi = { startLinkAnalysis, sendChat, submitUpload, startPolling, state, retryAsrChoice, retryPendingCookieTask };",
+      "  window.testApi = { startLinkAnalysis, sendChat, submitUpload, startPolling, state, retryAsrChoice, retryPendingCookieTask, regenerateCurrentTask, applyTask };",
       "  window.ready = boot();",
     ].join("\n")), context);
     ready = context.ready;
   }
-  return { node, requests, storageReads, navigations, listeners, context, ready };
+  return { node, requests, storageReads, navigations, listeners, context, ready, details, retryTask(task) {return queueOptions.retry(task);} };
 }
+
+test('regeneration navigates through the detail router and queue retries use the snapshot endpoint',async()=>{
+  const app=page({handler:(path)=>path.endsWith('/regenerate')?json({task_id:'generated'}):null});
+  await app.ready;
+  const task={task_id:'source',status:'succeeded',request:{url:'https://example.test/video',mode:'summary'},result:{transcript:'complete'}};
+  app.context.testApi.state.currentTask=task;
+  app.node('regenerateMode').value='summary';
+  await app.context.testApi.regenerateCurrentTask();
+  assert.ok(app.details.includes('generated'),'new detail URL must be opened');
+  await app.retryTask({task_id:'failed-generation',status:'failed',request:{url:'regenerate://source',mode:'summary'}});
+  assert.ok(app.requests.some(r=>r.path==='/tasks/failed-generation/regenerate'));
+  assert.ok(!app.requests.some(r=>r.path==='/analyze'&&JSON.parse(r.body).url.startsWith('regenerate://')));
+});
+
+test('regeneration detail uses a user-facing source and truthful running stage',async()=>{
+  const app=page();await app.ready;
+  const task={task_id:'generated',status:'running',request:{url:'regenerate://source',mode:'summary'}};
+  const state=app.context.testApi.state;
+  state.renderedTaskId=task.task_id;state.mediaKey='generated:false:';
+  app.context.testApi.applyTask(task);
+  assert.ok(!app.node('taskSource').textContent.includes('regenerate://'));
+  assert.ok(app.node('taskMessage').textContent.includes('下载和转写已跳过'));
+});
 
 const link = { url: "https://video.example.test/1", mode: "summary", useMock: false };
 

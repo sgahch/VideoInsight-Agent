@@ -47,6 +47,18 @@ def evaluate(output_dir, *, repeats=3, budget_chars=12000):
             baseline_input_chars=baseline,retrieval_input_chars=evidence['diagnostics']['input_chars'],
             source_ids=[s['id'] for s in evidence['sources']],
             strategy=evidence['diagnostics']['strategy'],retrieval_seconds=times))
+    groups={}
+    for name in ('followups','foreign_video'):
+        checks=[]
+        for item in fixture[name]:
+            history=[{'role':'user','content':item['prior_question']},{'role':'assistant','content':'请核对视频原文。'}] if 'prior_question' in item else []
+            evidence=prepare_evidence('evaluation-fixture',result,item['question'],history,output_dir/'index',budget_chars=budget_chars)
+            target=None if item['topic'] is None else item['topic']*2
+            passed=not evidence['sources'] if target is None else any(s['segment_start']<=target<=s['segment_end'] for s in evidence['sources'])
+            checks.append(dict(question=item['question'],history=history,expected_segment=target,
+                other_video_text=item.get('other_video_text'),passed=passed,strategy=evidence['diagnostics']['strategy']))
+        groups[name]={'total':len(checks),'passed':sum(c['passed'] for c in checks),'cases':checks}
+    groups['ownership']=evaluate_ownership(output_dir,result)
     positive=[c for c in cases if c['answerable']]
     negative=[c for c in cases if not c['answerable']]
     baseline=mean(c['baseline_input_chars'] for c in positive)
@@ -61,7 +73,33 @@ def evaluate(output_dir, *, repeats=3, budget_chars=12000):
             baseline_input_chars_mean=baseline,retrieval_input_chars_mean=selected,
             input_character_reduction=1-selected/baseline,
             local_retrieval_median_seconds=median(t for c in cases for t in c['retrieval_seconds']),
-            actual_token_usage=None,actual_llm_latency_seconds=None,semantic_faithfulness=None), cases=cases)
+            actual_token_usage=None,actual_llm_latency_seconds=None,semantic_faithfulness=None), cases=cases,groups=groups)
+
+
+def evaluate_ownership(output_dir,result):
+    from fastapi.testclient import TestClient
+    from app import main, security, account_auth
+    from app.config import Settings
+    from app.task_store import SQLiteTaskStore
+    from app.task_queue import TaskQueue
+    directory=Path(output_dir)/('ownership-'+uuid4().hex)
+    cfg=replace(Settings(),mock_mode=True,auth_token=None,auth_password_hash=None,db_path=directory/'tasks.db',
+                tmp_dir=directory/'tmp',results_dir=directory/'results',media_dir=directory/'media')
+    cfg.ensure_dirs()
+    store=SQLiteTaskStore(cfg.db_path)
+    own=store.create(AnalyzeRequest(url='https://example.com/own',client_id='owner-a',use_mock=True))
+    foreign=store.create(AnalyzeRequest(url='https://example.com/foreign',client_id='owner-b',use_mock=True))
+    store.set_succeeded(own.task_id,result)
+    store.set_succeeded(foreign.task_id,result.model_copy(update={'transcript':'Redis 使用 LRU 淘汰缓存。','segments':[]}))
+    queue=TaskQueue(1,core_workers=1,queue_capacity=1)
+    with patch.object(main,'settings',cfg),patch.object(security,'settings',cfg),patch.object(account_auth,'settings',cfg),patch.object(main,'task_store',store),patch.object(main,'task_queue',queue):
+        with TestClient(main.app) as client:
+            headers={'X-Client-Id':'owner-a'}
+            denied=client.post(f'/tasks/{foreign.task_id}/chat',headers=headers,json={'question':'Redis','retrieval':True})
+            allowed=client.post(f'/tasks/{own.task_id}/chat',headers=headers,json={'question':'断点续传','retrieval':True})
+            irrelevant=client.post(f'/tasks/{own.task_id}/chat',headers=headers,json={'question':'Redis','retrieval':True})
+    return {'other_owner_status':denied.status_code,'owner_status':allowed.status_code,
+            'foreign_keyword_leaked':bool(irrelevant.json().get('sources'))}
 
 
 def benchmark_regeneration(output_dir, *, repeats=3):
@@ -125,6 +163,13 @@ def markdown(report):
         lines += ['| Mock 工作流阶段调用 | 全流程重试 | 阶段重生成 |','| --- | --- | --- |',
             f"| 下载调用 | {b['full_retry']['download_calls']} | {b['regeneration']['download_calls']} |",
             f"| ASR 调用 | {b['full_retry']['asr_calls']} | {b['regeneration']['asr_calls']} |",'']
+    if 'groups' in report:
+        groups=report['groups']
+        lines += ['| 补充评测组 | 结果 |','| --- | --- |',
+            f"| 带历史追问与独立短问 | {groups['followups']['passed']}/{groups['followups']['total']} |",
+            f"| 仅另一视频包含答案 | {groups['foreign_video']['passed']}/{groups['foreign_video']['total']} |",
+            f"| 其他归属／正确归属 HTTP 状态 | {groups['ownership']['other_owner_status']} / {groups['ownership']['owner_status']} |",
+            f"| 另一视频术语泄露 | {groups['ownership']['foreign_keyword_leaked']} |",'']
     missed=[c for c in report['cases'] if c['answerable'] and not c['evidence_found']]
     lines += ['词法检索未召回的有答案问题：']+[f"- {c['id']}：{c['question']}" for c in missed]
     if not missed:lines.append('本组合成问题中无漏召回；仍需真实语料验证。')

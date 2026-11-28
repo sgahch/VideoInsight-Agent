@@ -918,11 +918,13 @@
   }
 
   let regenerationRequest = null;
-  async function regenerateCurrentTask() {
-    const task=state.currentTask, epoch=accountStateEpoch;
+  function isRegeneration(task) { return Boolean(task?.request?.url?.startsWith("regenerate://")); }
+  async function regenerateCurrentTask(override) {
+    const explicit=Boolean(override?.task_id);
+    const task=explicit?override:state.currentTask, epoch=accountStateEpoch;
     if(!identityResolved || !task) return;
     const button=document.getElementById("regenerateBtn");
-    const mode=document.getElementById("regenerateMode")?.value || "summary";
+    const mode=(explicit?task.request.mode:document.getElementById("regenerateMode")?.value) || "summary";
     const config=loadModelConfig();
     const signature=JSON.stringify([epoch,task.task_id,mode,config]);
     if(regenerationRequest?.signature!==signature) regenerationRequest={signature,key:window.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`};
@@ -932,8 +934,9 @@
         mode,idempotency_key:regenerationRequest.key,
         ...(config?{llm_provider:config.provider,llm_base_url:config.baseUrl,llm_model:config.model,llm_protocol:config.protocol,llm_api_key:config.apiKey}:{})
       })});
-      if(epoch!==accountStateEpoch || state.currentTask?.task_id!==task.task_id) return;
+      if(epoch!==accountStateEpoch || (!explicit && state.currentTask?.task_id!==task.task_id)) return;
       regenerationRequest=null;
+      queueView?.showDetail(data.task_id);
       startPolling(data.task_id);
       loadHistory().catch(()=>{});
     } catch(error) {
@@ -979,7 +982,7 @@
     rememberTask(task.task_id);
 
     els.taskId.textContent = task.task_id;
-    els.taskSource.textContent = task.request && task.request.label ? task.request.label : (task.request ? task.request.url : "-");
+    els.taskSource.textContent = isRegeneration(task) ? "复用已有逐字稿生成" : (task.request && task.request.label ? task.request.label : (task.request ? task.request.url : "-"));
     if (activePanelId() === "rawOutput") els.rawOutput.textContent = JSON.stringify(task, null, 2);
 
     const mediaKey = `${task.task_id}:${task.status === "succeeded"}:${task.result?.media?.audio_path || ""}`;
@@ -993,10 +996,10 @@
       setTaskStatus("queued", "任务已提交，等待处理。", parseFloat(els.progressBar.style.width) || 0);
       if (!task.result?.output) els.summaryOutput.textContent = "任务排队中，完成后将显示 AI 总结。";
     } else if (task.status === "running") {
-      const message = task.result?.transcript ? "逐字稿已就绪，AI 分析正在生成。" : "正在下载、转写并分析，较长视频可能需要一两分钟。";
+      const message = isRegeneration(task) ? "正在复用逐字稿生成分析，下载和转写已跳过。" : (task.result?.transcript ? "逐字稿已就绪，AI 分析正在生成。" : "正在下载、转写并分析，较长视频可能需要一两分钟。");
       setTaskStatus("running", message, parseFloat(els.progressBar.style.width) || 0);
       if (!task.result?.output) {
-        els.summaryOutput.textContent = task.result?.transcript ? "逐字稿已就绪，正在生成 AI 分析…" : "正在转写/分析中，请稍候…";
+        els.summaryOutput.textContent = isRegeneration(task) || task.result?.transcript ? "逐字稿已就绪，正在生成 AI 分析…" : "正在转写/分析中，请稍候…";
       }
     } else if (task.status === "failed") {
       setTaskStatus("failed", task.error || "任务失败。");
@@ -1685,8 +1688,8 @@
       const url = document.createElement("div");
       url.className = "history-mini-url";
       const labelText = task.request && task.request.label;
-      url.textContent = truncate(labelText || (task.request && task.request.url), 36);
-      url.title = labelText ? `${labelText}\n${task.request && task.request.url || ""}` : (task.request && task.request.url) || "";
+      url.textContent = isRegeneration(task) ? "复用已有逐字稿生成" : truncate(labelText || (task.request && task.request.url), 36);
+      url.title = isRegeneration(task) ? "复用已有逐字稿生成" : (labelText ? `${labelText}\n${task.request && task.request.url || ""}` : (task.request && task.request.url) || "");
 
       const meta = document.createElement("div");
       meta.className = "history-mini-meta";
@@ -3088,7 +3091,7 @@
       onRefreshError: (error) => {
         els.historyMessage.textContent = `状态更新暂时中断，正在重试：${error.message}`;
       },
-      retry: (task) => startLinkAnalysis({
+      retry: (task) => isRegeneration(task) ? regenerateCurrentTask(task) : startLinkAnalysis({
         url: task.request.url,
         mode: task.request.mode,
         useMock: task.request.use_mock,

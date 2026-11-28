@@ -124,6 +124,7 @@ def run_regeneration_task(task_id, request, store, runtime_settings):
     started = perf_counter()
     try:
         result, needs_credentials = RegenerationStore(runtime_settings).load(task_id)
+        store.set_partial_result(task_id, result)
         if needs_credentials and not request.llm_api_key:
             raise ValueError('重启后临时模型凭据不可用，请重新填写凭据并提交。')
         use_mock = runtime_settings.mock_mode if request.use_mock is None else request.use_mock

@@ -16,3 +16,19 @@ def test_split_stream_usage_is_merged_and_invalid_values_are_ignored():
     model._capture_usage({'message':{'usage':{'input_tokens':50}}})
     model._capture_usage({'usage':{'output_tokens':8,'total_tokens':-1,'secret':'no'}})
     assert model.last_usage=={'source':'provider_reported','input_tokens':50,'output_tokens':8}
+
+
+def test_stream_reads_usage_after_finished_choice(monkeypatch):
+    import httpx
+    import json
+    def handler(request):
+        frames=[{'choices':[{'delta':{'content':'answer'},'finish_reason':'stop'}]},
+                {'choices':[],'usage':{'prompt_tokens':40,'completion_tokens':4,'total_tokens':44}}]
+        return httpx.Response(200,text=''.join('data: '+json.dumps(frame)+'\n\n' for frame in frames)+'data: [DONE]\n\n',
+                              headers={'content-type':'text/event-stream'})
+    client=httpx.Client(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(httpx,'stream',client.stream)
+    model=OpenAICompatibleAnalyzer(Settings(),api_key='synthetic-key')
+    assert ''.join(model.chat_stream('question','text'))=='answer'
+    assert model.last_usage and model.last_usage['total_tokens']==44
+    client.close()

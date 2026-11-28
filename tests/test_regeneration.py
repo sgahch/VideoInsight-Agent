@@ -136,6 +136,7 @@ def test_private_llm_key_is_not_persisted_and_missing_key_fails_recovery(env, mo
     response = submit(client, original.task_id, llm_api_key='synthetic-private-key', llm_base_url='https://example.org/v1')
     assert response.status_code == 202
     task_id = response.json()['task_id']
+    store.delete(original.task_id)
     for path in config.db_path.parent.rglob('*'):
         if path.is_file(): assert b'synthetic-private-key' not in path.read_bytes()
     monkeypatch.setattr(main.task_queue, 'submit', queue_submit)
@@ -143,6 +144,10 @@ def test_private_llm_key_is_not_persisted_and_missing_key_fails_recovery(env, mo
     task = finish(client, task_id)
     assert task['status'] == 'failed'
     assert '凭据' in task['error']
+    assert task['result'] and task['result']['diagnostics']['transcript_complete'] is True
+    retried=submit(client,task_id,idempotency_key='new-credential-retry',llm_api_key='replacement-private-key')
+    assert retried.status_code==202
+    assert finish(client,retried.json()['task_id'])['status']=='succeeded'
 
 
 def test_actual_llm_failure_preserves_complete_transcript_for_regeneration(env, monkeypatch):

@@ -11,6 +11,15 @@
     "逐字稿转写完成后持久化完整标记。LLM 生成失败可复用逐字稿重新生成总结，跳过视频下载、音频转码和 ASR。来源任务不会被覆盖。",
     "离线 Whisper 使用 CPU int8 推理和单线程。全局信号量限制离线识别并发；进程退出释放模型内存。时间戳来自实际识别片段而不是凭空生成。"
   ],
+  "followups": [
+    {"question":"那它呢？","prior_question":"断点续传的分片哈希有什么作用？","topic":0},
+    {"question":"它有哪些限制？","prior_question":"离线 Whisper 的全局信号量有什么作用？","topic":7},
+    {"question":"Redis?","prior_question":"断点续传的分片哈希有什么作用？","topic":null}
+  ],
+  "foreign_video": [
+    {"question":"Redis 如何淘汰缓存？","other_video_text":"Redis 使用 LRU 淘汰策略。","topic":null},
+    {"question":"葫芦岛有什么旅游路线？","other_video_text":"葫芦岛的旅游路线包含海滨景点。","topic":null}
+  ],
   "questions": [
     {"question":"断点续传如何识别原文件？","topic":0},
     {"question":"分片哈希为什么需要校验？","topic":0},

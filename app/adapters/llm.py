@@ -352,6 +352,9 @@ class OpenAICompatibleAnalyzer:
         payload = self._build_payload(prompt, None)
         payload["stream"] = True
         protocol = self._protocol()
+        self.last_usage = None
+        if protocol == PROTOCOL_CHAT_COMPLETIONS and urlsplit(url).hostname in ('api.openai.com','api.deepseek.com'):
+            payload['stream_options'] = {'include_usage': True}
         redactor = self._redactor(api_key)
         try:
             with self._stream_response(url, api_key, payload) as response:
@@ -431,7 +434,7 @@ class OpenAICompatibleAnalyzer:
                         safe_text = redactor.feed(text)
                         if safe_text:
                             yield safe_text
-                    if finished:
+                    if finished and (protocol != PROTOCOL_CHAT_COMPLETIONS or truncated_reason is not None):
                         break
                 if not finished:
                     raise WorkflowError("LLM 连接意外中断，已保留生成的部分内容。")

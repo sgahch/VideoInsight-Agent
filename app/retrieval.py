@@ -127,7 +127,7 @@ def _history(history, max_chars):
 def _global(question):
     compact = re.sub(r'[\s？?。!！]', '', question.lower())
     return bool(re.fullmatch(r'(请|请帮我|帮我)?(总结|概括|概述)(一下|下)?(这|整|整个|全片|该)?(个|条|份)?(视频|内容|全片|全文)?', compact)
-                or re.search(r'(主要讲了什么|全片总结|全文总结|summari[sz]e.*video|video.*overview)', compact))
+                or re.search(r'(主要讲了什么|全片总结|全文总结|总结.*视频.*核心观点|summari[sz]e.*video|video.*overview)', compact))
 
 
 def prepare_evidence(task_id, result, question, history, index_dir, *, budget_chars=12000, metadata=None):
@@ -148,11 +148,12 @@ def prepare_evidence(task_id, result, question, history, index_dir, *, budget_ch
         selected = chunks
     elif _global(question):
         strategy = 'existing_analysis'
-        direct_answer = result.output or '当前逐字稿超出全文预算，请先生成全片分析后再查看全片总结。'
+        has_analysis = result.mode in ('summary','interview') and bool(result.output.strip())
+        direct_answer = ('以下为该视频已生成的全片分析：\n\n'+result.output) if has_analysis else '当前逐字稿超出全文预算，请先生成全片分析后再查看全片总结。'
     else:
         query = _tokens(question)
         # Only supplement short follow-ups; assistant output is never a query source.
-        if len(query) < 3:
+        if re.match(r'^\s*(那|那么|它|这个|那个|这些|上述|刚才|前面|it\b|this\b|that\b|those\b|these\b)', question, re.I):
             prior = next((m['content'] for m in reversed(selected_history) if m['role']=='user'), '')
             query += _tokens(prior[-300:])
         terms = set(query)
