@@ -95,6 +95,11 @@ def remove_task_artifacts(settings: Settings, task_id: str) -> int:
             result_file.unlink()
     except OSError as exc:
         LOGGER.warning("结果文件删除失败：%s（%s）", result_file, exc)
+    try:
+        from app.retrieval import delete_index
+        delete_index(settings.db_path.parent / 'retrieval-index', task_id)
+    except OSError as exc:
+        LOGGER.warning("检索索引删除失败：%s", type(exc).__name__)
     return reclaimed
 
 

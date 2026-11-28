@@ -5,6 +5,7 @@ import logging
 from contextlib import asynccontextmanager, suppress
 from collections.abc import AsyncIterator
 from pathlib import Path
+from time import perf_counter
 from typing import Annotated, Literal
 
 from fastapi import Cookie, FastAPI, File, Form, Header, HTTPException, Query, Request, Response, UploadFile
@@ -54,6 +55,7 @@ from app.progress import get_snapshot
 from app.streaming import STREAM_HEADERS, encode_event
 from app.uploads import UploadInit, UploadOptions, UploadStore
 from app.regeneration import PREFIX as REGENERATION_PREFIX, RegenerateRequest, RegenerationStore, run_regeneration_task
+from app.retrieval import prepare_evidence, delete_index, citation_diagnostics
 
 
 LOGGER = logging.getLogger(__name__)
@@ -832,11 +834,18 @@ def chat_with_task(
     优先使用请求中携带的用户自备模型配置（llm_api_key 等）；
     未提供时回退到服务器 Settings 配置（真实或 Mock）。
     """
-    llm, question, transcript, metadata = _prepare_task_chat(task_id, request, x_client_id)
+    llm, question, transcript, metadata, evidence = _prepare_task_chat(task_id, request, x_client_id)
+    started = perf_counter()
     try:
-        answer = llm.chat(question, transcript, metadata=metadata, history=[m.model_dump() for m in request.history])
+        answer = evidence['direct_answer'] if evidence and evidence['direct_answer'] is not None else llm.chat(
+            question, transcript, metadata=metadata,
+            history=evidence['history'] if evidence else [m.model_dump() for m in request.history])
     except VideoInsightError as exc:
         raise HTTPException(status_code=502, detail=f"AI 对话失败：{exc}") from exc
+    if evidence:
+        diagnostics = {**evidence['diagnostics'], **citation_diagnostics(answer,evidence['sources']),
+                       'answer_seconds':round(perf_counter()-started,6), 'usage':getattr(llm,'last_usage',None)}
+        return ChatResponse(answer=answer,sources=evidence['sources'],diagnostics=diagnostics)
     return ChatResponse(answer=answer)
 
 
@@ -868,7 +877,20 @@ def _prepare_task_chat(task_id: str, request: ChatRequest, x_client_id: str | No
         )
     else:
         llm = MockLlmAnalyzer() if use_mock else OpenAICompatibleAnalyzer(settings)
-    return llm, question, transcript, _chat_metadata(task.result)
+    metadata = _chat_metadata(task.result)
+    evidence = None
+    if request.retrieval:
+        index_dir = task_store.db_path.parent / 'retrieval-index'
+        try:
+            evidence = prepare_evidence(task_id, task.result, question,
+                [m.model_dump() for m in request.history], index_dir, metadata=metadata)
+        except ValueError as exc:
+            raise HTTPException(422,str(exc)) from exc
+        if _owned_task(task_id, _client_id_from_header(x_client_id)) is None:
+            delete_index(index_dir,task_id)
+            raise HTTPException(404,'Task not found')
+        transcript = evidence['transcript']
+    return llm, question, transcript, metadata, evidence
 
 
 @app.post("/tasks/{task_id}/chat/stream")
@@ -877,16 +899,29 @@ def stream_task_chat(
     request: ChatRequest,
     x_client_id: str | None = Header(default=None),
 ) -> StreamingResponse:
-    llm, question, transcript, metadata = _prepare_task_chat(task_id, request, x_client_id)
+    llm, question, transcript, metadata, evidence = _prepare_task_chat(task_id, request, x_client_id)
 
     def events():
+        started = perf_counter()
+        first_content = None
+        pieces = []
         try:
-            for text in llm.chat_stream(
-                question, transcript, metadata=metadata,
-                history=[m.model_dump() for m in request.history],
-            ):
+            if evidence:
+                yield encode_event('sources',{'sources':evidence['sources'],'diagnostics':evidence['diagnostics']})
+            output = [evidence['direct_answer']] if evidence and evidence['direct_answer'] is not None else llm.chat_stream(
+                question, transcript, metadata=metadata, history=evidence['history'] if evidence else [m.model_dump() for m in request.history])
+            for text in output:
+                if first_content is None and text:
+                    first_content = round(perf_counter()-started,6)
+                if evidence: pieces.append(text)
                 yield encode_event("delta", {"text": text})
-            yield encode_event("done", {})
+            if evidence:
+                diagnostics={**evidence['diagnostics'],**citation_diagnostics(''.join(pieces),evidence['sources']),
+                    'first_content_seconds':first_content,'answer_seconds':round(perf_counter()-started,6),
+                    'usage':getattr(llm,'last_usage',None)}
+                yield encode_event('done',{'diagnostics':diagnostics})
+            else:
+                yield encode_event("done", {})
         except VideoInsightError as exc:
             yield encode_event("error", {"detail": f"AI 对话失败：{exc}"})
         except Exception:
