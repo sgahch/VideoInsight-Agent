@@ -243,6 +243,19 @@ class OpenAICompatibleAnalyzer:
         self._protocol_override = protocol
         self._public_url_required = bool(base_url and account_owner())
         self.last_endpoint: str | None = None  # 最近一次成功请求的完整 URL（供自检回显）
+        self.last_usage: dict[str, Any] | None = None
+
+    def _capture_usage(self, data: dict[str, Any]) -> None:
+        candidates = [data.get("usage")]
+        for field in ("response", "message"):
+            nested = data.get(field)
+            if isinstance(nested, dict): candidates.append(nested.get("usage"))
+        allowed = {"input_tokens", "output_tokens", "prompt_tokens", "completion_tokens", "total_tokens",
+                   "cache_read_input_tokens", "cache_creation_input_tokens"}
+        for usage in candidates:
+            if not isinstance(usage, dict): continue
+            clean = {k:v for k,v in usage.items() if k in allowed and type(v) is int and v>=0}
+            if clean: self.last_usage = {**(self.last_usage or {}), "source":"provider_reported", **clean}
 
     def _candidates(self) -> list[str]:
         base = self._base_url()
@@ -384,6 +397,7 @@ class OpenAICompatibleAnalyzer:
                         raise WorkflowError("LLM 流式响应格式异常，请检查接口协议。") from exc
                     if not isinstance(data, dict):
                         raise WorkflowError("LLM 流式响应格式异常，请检查接口协议。")
+                    self._capture_usage(data)
                     kind = data.get("type") or event
                     if data.get("error") or kind in ("error", "response.failed", "response.incomplete"):
                         raise WorkflowError("LLM 生成未完成，请稍后重试。")
@@ -593,6 +607,7 @@ class OpenAICompatibleAnalyzer:
         return payload
 
     def _extract_text(self, data: dict[str, Any]) -> str:
+        self._capture_usage(data)
         protocol = self._protocol()
         if protocol == PROTOCOL_RESPONSES:
             direct = data.get("output_text")

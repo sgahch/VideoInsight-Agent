@@ -1865,3 +1865,15 @@ html[data-theme="light"] .media-player {
     line-height: 1.85;
   }
 }
+/* Transcript reuse and source evidence */
+.result-bar-actions { flex-wrap: wrap; }
+.regeneration-mode-label { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; }
+.regeneration-mode-label select { max-width: 110px; padding: 5px; border-radius: 6px; color: inherit; background: transparent; }
+.retrieval-toggle { display: flex; align-items: center; gap: 8px; padding: 8px 20px; font-size: 12px; opacity: .85; }
+.evidence-panel { margin-top: 14px; padding-top: 10px; border-top: 1px solid #8884; font-size: 12px; }
+.evidence-heading { opacity: .75; margin-bottom: 8px; }
+.evidence-source { margin: 6px 0; border: 1px solid #8884; border-radius: 8px; padding: 8px 10px; }
+.evidence-source summary { cursor: pointer; }
+.evidence-source p { white-space: pre-wrap; overflow-wrap: anywhere; margin: 8px 0; max-height: 240px; overflow: auto; }
+.evidence-citation { cursor: pointer; border: 0; border-radius: 4px; color: inherit; background: #8080ff22; padding: 1px 4px; font: inherit; }
+.evidence-warning { font-size: 12px; color: #bc761d; }

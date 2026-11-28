@@ -5,7 +5,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>VideoInsight Agent - 沉浸式 AI 视频分析平台</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261127-settings1" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261128-retrieval1" />
   <link rel="stylesheet" href="/static/queue.css?v=20261127-retry-search1" />
 </head>
 
@@ -384,6 +384,10 @@
             <button class="tab-btn" data-target="rawOutput" type="button" role="tab">JSON 原文</button>
           </div>
           <div class="result-bar-actions">
+            <label class="regeneration-mode-label">重新生成
+              <select id="regenerateMode" aria-label="重新生成的分析模式"><option value="summary">视频总结</option><option value="interview">面经提取</option></select>
+            </label>
+            <button id="regenerateBtn" class="mini-btn result-action" type="button" disabled title="复用完整逐字稿，跳过下载和转写">复用逐字稿生成</button>
             <span id="taskUsedBadge" class="task-used-badge" role="status" hidden>已使用</span>
             <button id="copyPanelBtn" class="mini-btn result-action" type="button" title="复制当前视图的完整内容">复制</button>
             <button id="expandPanelBtn" class="mini-btn result-action" type="button" title="展开 / 收起完整内容"
@@ -441,6 +445,7 @@
           <button class="chip-btn" type="button" onclick="sendPrompt('视频中提到了哪些关键工具？')">❓ 提到了哪些工具？</button>
         </div>
 
+        <label class="retrieval-toggle"><input id="retrievalEnabled" type="checkbox" checked /> 按问题检索原文并显示引用</label>
         <!-- 输入框 -->
         <div class="chat-input-bar">
           <input id="chatInput" type="text" class="chat-input" placeholder="输入关于视频的问题 (如：总结第三部分内容)..." />
@@ -635,7 +640,8 @@
   <script src="/static/client-identity.js?v=20261127"></script>
   <script src="/static/resumable-upload.js?v=20261126-upload1"></script>
   <script src="/static/asr-settings.js?v=20261127-paid1"></script>
-  <script src="/static/app.js?v=20261127-paid1"></script>
+  <script src="/static/evidence.js?v=20261128"></script>
+  <script src="/static/app.js?v=20261128-retrieval1"></script>
 </body>
 
 </html>

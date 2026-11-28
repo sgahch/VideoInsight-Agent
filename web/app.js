@@ -376,6 +376,7 @@
           && typeof m.content === "string" && m.content.length <= 20000)
           .slice(-40).map((m) => ({
             role: m.role, content: m.content, complete: m.complete === true,
+            ...(Array.isArray(m.sources) ? {sources:window.VideoEvidence?.normalize(m.sources,taskId) || []} : {}),
           }));
       }
     } catch (error) { /* Invalid or unavailable storage starts an empty chat. */ }
@@ -401,9 +402,12 @@
     els.chatMessages.innerHTML = WELCOME_HTML;
     for (const message of loadChatMessages(taskId)) {
       const interrupted = message.role === "assistant" && !message.complete;
-      appendBubble(message.role === "assistant" ? "agent" : "user",
+      const bubble = appendBubble(message.role === "assistant" ? "agent" : "user",
         interrupted ? `${message.content}\n\n生成已中断。` : message.content,
         { error: interrupted });
+      if (message.role === "assistant") window.VideoEvidence?.decorate(bubble,message.sources,{taskId,onSeek:(seconds)=>{
+        if(state.currentTask?.task_id===taskId) seekTranscript(seconds);
+      }});
     }
   }
 
@@ -903,6 +907,7 @@
   }
 
   function bindResultActions() {
+    document.getElementById("regenerateBtn")?.addEventListener("click",regenerateCurrentTask);
     if (els.copyPanelBtn) {
       els.copyPanelBtn.addEventListener("click", copyActivePanel);
     }
@@ -910,6 +915,32 @@
       els.expandPanelBtn.addEventListener("click", toggleActivePanel);
     }
     syncResultActions();
+  }
+
+  let regenerationRequest = null;
+  async function regenerateCurrentTask() {
+    const task=state.currentTask, epoch=accountStateEpoch;
+    if(!identityResolved || !task) return;
+    const button=document.getElementById("regenerateBtn");
+    const mode=document.getElementById("regenerateMode")?.value || "summary";
+    const config=loadModelConfig();
+    const signature=JSON.stringify([epoch,task.task_id,mode,config]);
+    if(regenerationRequest?.signature!==signature) regenerationRequest={signature,key:window.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`};
+    if(button) button.disabled=true;
+    try {
+      const data=await fetchJson(`/tasks/${task.task_id}/regenerate`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({
+        mode,idempotency_key:regenerationRequest.key,
+        ...(config?{llm_provider:config.provider,llm_base_url:config.baseUrl,llm_model:config.model,llm_protocol:config.protocol,llm_api_key:config.apiKey}:{})
+      })});
+      if(epoch!==accountStateEpoch || state.currentTask?.task_id!==task.task_id) return;
+      regenerationRequest=null;
+      startPolling(data.task_id);
+      loadHistory().catch(()=>{});
+    } catch(error) {
+      if(epoch===accountStateEpoch) els.taskMessage.textContent=`重新生成失败：${error.message}`;
+    } finally {
+      if(button && epoch===accountStateEpoch) button.disabled=false;
+    }
   }
 
   /** 把后端返回的 TaskRecord 渲染到页面上。 */
@@ -939,6 +970,8 @@
       els.transcriptCopyStatus.textContent = "";
     }
     state.currentTask = task;
+    const regenerateButton=document.getElementById("regenerateBtn");
+    if(regenerateButton) regenerateButton.disabled=!(task.result?.transcript && (task.status==="succeeded" || (task.status==="failed" && task.result?.diagnostics?.transcript_complete===true)));
     state.currentTaskId = task.task_id;
     state.renderedTaskId = task.task_id;
     renderUsedBadge();
@@ -2247,6 +2280,7 @@
     }
 
     const messages = loadChatMessages(task.task_id).slice();
+    const chatEpoch=accountStateEpoch;
     const history = chatHistory(messages);
     const reply = { role: "assistant", content: "", complete: false };
     messages.push({ role: "user", content: question.slice(0, 20000), complete: true }, reply);
@@ -2262,9 +2296,16 @@
     let renderTimer = null;
     const render = () => {
       renderTimer = null;
-      if (!thinking.isConnected) return;
+      if (!thinking.isConnected || chatEpoch!==accountStateEpoch) return;
       thinking.classList.remove("is-thinking");
       thinking.innerHTML = renderMarkdown(answer);
+      window.VideoEvidence?.decorate(thinking,reply.sources,{taskId:task.task_id,onSeek:(seconds)=>{
+        if(state.currentTask?.task_id===task.task_id) seekTranscript(seconds);
+      }});
+      if(reply.invalidCitations?.length) {
+        const warning=document.createElement("p"); warning.className="evidence-warning";
+        warning.textContent="部分引用编号未通过来源校验，请展开原文核对。"; thinking.append(warning);
+      }
       reply.content = answer.slice(0, 20000);
       saveChatMessages(task.task_id, messages);
       scrollChatToBottom();
@@ -2279,7 +2320,7 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(
             Object.assign(
-              { question: question, history },
+              { question: question, history, retrieval:document.getElementById("retrievalEnabled")?.checked!==false },
               llmConfig ? {
                 llm_provider: llmConfig.provider,
                 llm_base_url: llmConfig.baseUrl,
@@ -2291,11 +2332,16 @@
           ),
         },
         (event, data) => {
+          if(chatEpoch!==accountStateEpoch) return true;
+          if(event==="sources") reply.sources=window.VideoEvidence?.normalize(data.sources,task.task_id) || [];
           if (event === "delta") {
             answer += data.text;
             if (renderTimer === null) renderTimer = window.setTimeout(render, 80);
           }
-          if (event === "done") reply.complete = Boolean(answer.trim());
+          if (event === "done") {
+            reply.complete = Boolean(answer.trim());
+            reply.invalidCitations=data.diagnostics?.invalid_citation_ids || [];
+          }
           return event === "done";
         },
         controller,
@@ -2311,6 +2357,7 @@
       scrollChatToBottom();
     } finally {
       window.clearTimeout(renderTimer);
+      if(chatEpoch!==accountStateEpoch) return;
       reply.content = (answer || failureMessage).slice(0, 20000);
       saveChatMessages(task.task_id, messages);
       if (!thinking.parentElement.classList.contains("is-error") && answer) render();
