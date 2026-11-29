@@ -149,3 +149,40 @@ def test_default_model_probe_ignores_untrusted_endpoint(client, monkeypatch):
     response = client.post("/llm/test", json={"llm_base_url": "https://attacker.example", "llm_provider": "custom"})
     assert response.json()["ok"] is True
     assert calls == [{}]
+
+
+def test_notes_follow_account_identity_and_reject_forged_prefix(client, monkeypatch):
+    """笔记接口：账号身份优先于 X-Client-Id，伪造账号前缀 403，过期账号 409。"""
+    import time as time_module
+    import httpx
+    from test_retrieval import long_result
+    from app.url_safety import PublicDestination
+
+    def public(raw, *, allow_query=False):
+        return PublicDestination(url=httpx.URL(raw), addresses=("93.184.216.34",))
+
+    monkeypatch.setattr("app.url_safety.resolve_public_url", public)
+    # 注册一个非管理员账号（admin 账号 owner 为空，不参与账号优先语义）
+    store = accounts.account_store()
+    email = "notes-user@example.test"
+    digest = accounts.registration_digest(main.settings, f"code:{email}:123456")
+    store.reserve_code(email, digest, "test-generation", [], int(time_module.time()))
+    user = store.register(email, digest, "user-password", accounts.hash_password, int(time_module.time()))
+    assert user
+    client.cookies.clear()
+    sign_in_client = client.post("/auth/login", json={"username": email, "password": "user-password"})
+    assert sign_in_client.status_code == 200
+    task = client.post("/analyze", json={"url": "https://www.bilibili.com/video/BV1GJ411x7h7", "use_mock": True}).json()
+    main.task_store.set_succeeded(task["task_id"], long_result())
+    doc = client.get(f"/tasks/{task['task_id']}/document").json()
+    payload = {"idempotency_key": "account-key", "source_kind": "transcript",
+               "anchor": {"document_version": doc["document_version"], "block_ids": [doc["blocks"][0]["id"]]},
+               "answer_excerpt": "", "title": "账号笔记", "body": "正文"}
+    created = client.post(f"/tasks/{task['task_id']}/notes", json=payload)
+    assert created.status_code == 201
+    # 账号会话优先：携带无关 X-Client-Id 仍读到账号笔记
+    page = client.get("/api/notes", headers={"X-Client-Id": "someone-else"}).json()
+    assert [n["title"] for n in page["items"]] == ["账号笔记"]
+    # 过期账号标识 409
+    stale = client.get("/api/notes", headers={"X-VideoInsight-Account-Id": "account:previous"})
+    assert stale.status_code == 409

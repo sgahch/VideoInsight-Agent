@@ -59,6 +59,8 @@ from app.retrieval import prepare_evidence, delete_index, citation_diagnostics
 from app.document import build_document, readable, reading_state, DocumentVersionConflict
 from app.reading_api import create_reading_router
 from app.reading_store import ReadingPositionStore
+from app.note_store import NoteStore
+from app.notes_api import create_notes_router
 from app.schemas import TaskDocument, ReadingTaskState
 
 
@@ -136,6 +138,7 @@ def _run_artifact_cleanup() -> None:
     """同步执行一次产物回收，失败只记日志——回收绝不能影响服务启动。"""
     try:
         ReadingPositionStore(task_store.db_path).init_schema()
+        NoteStore(task_store.db_path).init_schema()
         UploadStore(settings).cleanup_expired()
         report = run_cleanup(task_store, settings)
     except Exception as exc:  # noqa: BLE001 - 回收是尽力而为的后台动作
@@ -259,6 +262,10 @@ app.include_router(account_router)
 app.include_router(comments_router)
 app.include_router(helper_router)
 app.include_router(create_reading_router(
+    get_store=lambda: task_store,
+    resolve_owner=_client_id_from_header,
+))
+app.include_router(create_notes_router(
     get_store=lambda: task_store,
     resolve_owner=_client_id_from_header,
 ))

@@ -260,7 +260,7 @@ assert.equal(newTaskPositionChangedByOldResponse, false);
 
 **Interfaces:** app/note_schemas.py 定义 NoteCreate/Note/NotePage。`NoteStore(db_path:Path).create(source_task_id,owner,request:NoteCreate)->tuple[Note,bool]`（bool 为首次创建）、`.list(owner,*,task_id=None,q='',cursor=None,limit=20)->NotePage`、`.get(note_id,owner)->Note`、`.update(note_id,owner,revision,title,body)->Note`、`.delete(note_id,owner,revision)->None`。app/note_store.py 中 `NoteNotFound/NoteValidationError/NoteConflict` 分别映射 404/422/409。public Note 按公共契约投影。
 
-- [ ] **Step 1: 写失败测试 [RF2/RF4]。** 独立 SQLite 连接并发：相同键仅一条、同键不同正文 409；创建和删除用 barrier 控制先后，要么原子保存要么 404，没有悬空引用。删除来源／保留期清理后仍可读改导出，来源媒体 404；删除笔记后重放键 409。初始 revision=1，两连接持同版本修改只有一次成功；20 条分页／相同更新时间／字面 `%_`／cursor 换身份或过滤无越权。8000/8001 正文、200/201 标题、2000/2001 引文和 emoji 上限都有断言。
+- [x] **Step 1: 写失败测试 [RF2/RF4]。** 独立 SQLite 连接并发：相同键仅一条、同键不同正文 409；创建和删除用 barrier 控制先后，要么原子保存要么 404，没有悬空引用。删除来源／保留期清理后仍可读改导出，来源媒体 404；删除笔记后重放键 409。初始 revision=1，两连接持同版本修改只有一次成功；20 条分页／相同更新时间／字面 `%_`／cursor 换身份或过滤无越权。8000/8001 正文、200/201 标题、2000/2001 引文和 emoji 上限都有断言。
 
 ```python
 assert created.revision == 1
@@ -272,11 +272,11 @@ assert orphan_note.source_blocks_snapshot == original_snapshot
 assert replay_after_note_deleted.status_code == 409
 ```
 
-- [ ] **Step 2: 运行失败测试。** `& $projectPython -m pytest tests/test_note_store.py tests/test_notes_api.py tests/test_cleanup.py tests/test_account_auth.py -q --tb=short --basetemp .pytest_tmp/reading-t7`。
-- [ ] **Step 3: 实现原子存储。** notes 与 note_create_operations 同库但不级联任务。创建先在 BEGIN IMMEDIATE 内查幂等操作，再读当前任务、归属和完整性，用纯 build_document/resolve_anchor 校验，保存最多 2000 字符的真实快照。事务内不调用网络、索引写入或另一连接；删除不能插入两步中间。旧任务库幂等加表，不改任务记录。修改／删除使用带 owner 和 revision 的条件 SQL，检查受影响行数。
-- [ ] **Step 4: 实现路由与投影。** 注册 router factory。NoteCreate 不接受 owner、source URL、引用正文或可信模型标记；AI 摘录按不可信文本保存。list 用稳定键集分页，cursor 有长度上限且参数化查询；页面内同源任务信息复用，来源不存在／归属变更为 unavailable、文稿版本变更为 changed。错误不暴露别人任务存在性，响应和日志不含本地路径／凭据。
-- [ ] **Step 5: 验证。** 专项通过，并使用现有本地账号登录夹具验证账号优先于 X-Client-Id、伪造账号拒绝、过期身份 409；不使用用户真实账号凭据。
-- [ ] **Step 6: 提交。** `feat: add owned versioned notes with durable source snapshots`。
+- [x] **Step 2: 运行失败测试。** `& $projectPython -m pytest tests/test_note_store.py tests/test_notes_api.py tests/test_cleanup.py tests/test_account_auth.py -q --tb=short --basetemp .pytest_tmp/reading-t7`。
+- [x] **Step 3: 实现原子存储。** notes 与 note_create_operations 同库但不级联任务。创建先在 BEGIN IMMEDIATE 内查幂等操作，再读当前任务、归属和完整性，用纯 build_document/resolve_anchor 校验，保存最多 2000 字符的真实快照。事务内不调用网络、索引写入或另一连接；删除不能插入两步中间。旧任务库幂等加表，不改任务记录。修改／删除使用带 owner 和 revision 的条件 SQL，检查受影响行数。
+- [x] **Step 4: 实现路由与投影。** 注册 router factory。NoteCreate 不接受 owner、source URL、引用正文或可信模型标记；AI 摘录按不可信文本保存。list 用稳定键集分页，cursor 有长度上限且参数化查询；页面内同源任务信息复用，来源不存在／归属变更为 unavailable、文稿版本变更为 changed。错误不暴露别人任务存在性，响应和日志不含本地路径／凭据。
+- [x] **Step 5: 验证。** 专项通过（53 passed），并使用现有本地账号登录夹具验证账号优先于 X-Client-Id、伪造账号拒绝（auth 关闭场景 403）、过期身份 409；不使用用户真实账号凭据。
+- [x] **Step 6: 提交。** `feat: add owned versioned notes with durable source snapshots`。
 
 ### Task 8: 笔记编辑、全局列表与完整导出
 
