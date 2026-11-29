@@ -19,6 +19,7 @@
    * ==================================================================== */
 
   const POLL_INTERVAL_MS = 2000;
+  let importController = null;
   const QR_POLL_INTERVAL_MS = 3000;
   const QR_POLL_MAX_ATTEMPTS = 100; // 约 5 分钟
   const QR_POLL_MAX_ERRORS = 5;
@@ -936,8 +937,9 @@
       })});
       if(epoch!==accountStateEpoch || (!explicit && state.currentTask?.task_id!==task.task_id)) return;
       regenerationRequest=null;
-      queueView?.showDetail(data.task_id);
-      startPolling(data.task_id);
+      queueView?.notify(`新的分析任务已建立：${data.task_id.slice(0,8)}。原资料保留，可在资料库打开新任务。`);
+      const notice=document.getElementById('taskDetailNotice');
+      if(notice){notice.hidden=false;notice.textContent='新的分析任务已建立，原资料保留。 ';const link=document.createElement('a');link.href=`/view/${encodeURIComponent(data.task_id)}`;link.textContent='打开新任务';notice.appendChild(link);}
       loadHistory().catch(()=>{});
     } catch(error) {
       if(epoch===accountStateEpoch) els.taskMessage.textContent=`重新生成失败：${error.message}`;
@@ -1462,6 +1464,7 @@
       if (!data) return;
       els.taskSource.textContent = file.name;
       await queueView.onSubmitted(data.task_id);
+      return data;
     } catch (error) {
       els.uploadProgress.hidden = false;
       els.uploadProgressText.textContent = `上传暂未完成：${error.message} 已确认的分片会保留，可点击继续或取消。`;
@@ -1505,7 +1508,7 @@
     select.value = config.providers.some(item => item.id === chosen && item.configured) ? chosen : config.default;
   }
 
-  async function startLinkAnalysis({ url, mode, useMock, label, asrProvider = null, requireTimestamps = true, asrConsent = {} }, automaticRetry = false) {
+  async function startLinkAnalysis({ url, mode, useMock, label, asrProvider = null, requireTimestamps = true, asrConsent = {}, withComments = true }, automaticRetry = false) {
     if (!identityResolved) return;
     if (!url) {
       setTaskStatus("failed", "请输入视频链接。");
@@ -1521,7 +1524,7 @@
     els.linkSubmit.disabled = true;
     els.linkSubmit.textContent = automaticRetry ? "登录成功，正在重试..." : "提交中...";
     try {
-      const body = Object.assign({ url: url, mode: mode, use_mock: useMock }, asrProvider ? { asr_provider: asrProvider, asr_require_timestamps: requireTimestamps, ...asrConsent } : asrPayload(), llmPayload);
+      const body = Object.assign({ url: url, mode: mode, use_mock: useMock, with_comments: withComments }, asrProvider ? { asr_provider: asrProvider, asr_require_timestamps: requireTimestamps, ...asrConsent } : asrPayload(), llmPayload);
       if (label) {
         body.label = label;
       }
@@ -1543,6 +1546,7 @@
         "ok",
       );
       await queueView.onSubmitted(data.task_id);
+      return data;
     } catch (error) {
       setTaskStatus("failed", `提交失败：${error.message}`);
       queueView?.notify(`提交失败：${error.message}`, true);
@@ -1560,10 +1564,11 @@
     const parsed = state.parsedLink;
     const url = (parsed && parsed.url) ? parsed.url : els.videoUrl.value.trim();
     const label = (parsed && parsed.url && els.linkLabel.value.trim()) ? els.linkLabel.value.trim() : (parsed ? parsed.label : null);
-    await startLinkAnalysis({
+    return startLinkAnalysis({
       url: url,
       mode: mode,
       useMock: mode === "transcript" ? false : !els.linkReal.checked,
+      withComments: importController?.getDraft().withComments ?? true,
       label: label,
     });
   }
@@ -1613,8 +1618,15 @@
       return;
     }
     const pending = state.pendingCookieRetry;
-    setCookieMessage("Cookies 已保存，正在自动重试刚才的链接...", "ok");
-    await startLinkAnalysis(pending, true);
+    setCookieMessage("正在按你的选择重新提交链接。", "ok");
+    await startLinkAnalysis(pending, false);
+  }
+
+  function showPendingCookieRetry() {
+    let button=document.getElementById('retryCookieTask');
+    if(!button||!button.parentElement){button=document.createElement('button');button.id='retryCookieTask';button.type='button';button.className='btn';button.textContent='重新提交刚才的链接';document.getElementById('cookies')?.appendChild(button);button.addEventListener('click',()=>void retryPendingCookieTask());}
+    button.hidden=!state.pendingCookieRetry;
+    if(state.pendingCookieRetry)setCookieMessage('登录态已更新。点击「重新提交」才会建立新的分析任务。','ok');
   }
 
   /* ======================================================================
@@ -1911,7 +1923,7 @@
       els.cookieText.value = "";
       setCookieMessage(`已保存 ${data.count} 条 Cookies（${data.size} bytes）。`, "ok");
       await refreshCookieStatus();
-      await retryPendingCookieTask();
+      showPendingCookieRetry();
     } catch (error) {
       setCookieMessage(`保存失败：${error.message}`, "error");
     }
@@ -1931,7 +1943,7 @@
       const data = await fetchJson("/cookies", { method: "POST", body: form }, 15000);
       setCookieMessage(`已保存 ${data.count} 条 Cookies（${data.size} bytes）。`, "ok");
       await refreshCookieStatus();
-      await retryPendingCookieTask();
+      showPendingCookieRetry();
     } catch (error) {
       setCookieMessage(`保存失败：${error.message}`, "error");
     }
@@ -2074,7 +2086,7 @@
         setQrMessage(status.message || "扫码登录成功，Cookies 已保存。");
         setCookieMessage(status.message || "扫码登录成功，Cookies 已保存。", "ok");
         await refreshCookieStatus();
-        await retryPendingCookieTask();
+        showPendingCookieRetry();
         return;
       }
       renderQrSession(status);
@@ -2147,7 +2159,7 @@
       setCookieMessage(`${savedText}，${loginState}${missing}。`, data.saved ? "ok" : "error");
       await refreshCookieStatus();
       if (data.saved) {
-        await retryPendingCookieTask();
+        showPendingCookieRetry();
       }
     } catch (error) {
       setCookieMessage(`抓取失败：${error.message}`, "error");
@@ -2437,6 +2449,7 @@
     state.accountId = account?.account_id ?? null;
     state.accountIsAdmin = account ? account.is_admin === true : true;
     state.uploadOwner = account?.username ?? null; // Keep existing resumable upload records accessible.
+    importController?.setOwner(state.accountId || getClientId());
 
     identityResolved = true;
 
@@ -2471,6 +2484,8 @@
 
   function clearStaleAccountState() {
     accountStateEpoch++;
+    importController?.reset();
+    state.parsedLink=null;
     identityResolved = false;
     stopPolling();
     state.chatController?.abort();
@@ -2946,7 +2961,7 @@
   }
 
   function bindEvents() {
-    els.uploadForm.addEventListener("submit", submitUpload);
+    els.uploadForm.addEventListener("submit", event => { event.preventDefault(); if(importController)void importController.submit();else void submitUpload(event); });
     els.uploadPause.addEventListener("click", () => uploadClient?.pause());
     els.uploadCancel.addEventListener("click", async () => {
       if (!identityResolved) return;
@@ -2961,7 +2976,7 @@
         els.uploadProgressText.textContent = `取消失败：${error.message}`;
       } finally { els.uploadCancel.disabled = false; }
     });
-    els.linkForm.addEventListener("submit", submitLink);
+    els.linkForm.addEventListener("submit", event => { event.preventDefault(); if(importController)void importController.submit();else void submitLink(event); });
     attachLinkParser();
     els.uploadMode.addEventListener("change", syncAnalysisModeUi);
     els.linkMode.addEventListener("change", syncAnalysisModeUi);
@@ -3001,7 +3016,7 @@
       els.qrView.hidden = true;
       setCookieMessage("抖音登录成功，Cookies 已保存到当前账号。", "ok");
       await refreshCookieStatus();
-      await retryPendingCookieTask();
+      showPendingCookieRetry();
     });
     window.addEventListener("videoinsight:helper-starting", () => {
       if (state.qrSessionId) void cancelQrLogin().catch(() => {});
@@ -3080,6 +3095,7 @@
 
   /** 页面初始化。 */
   async function boot() {
+    if(window.VideoImport)importController=window.VideoImport.mount({document,owner:getClientId(),submitLink:()=>submitLink({preventDefault(){}}),submitFile:()=>submitUpload({preventDefault(){}})});
     setIdentityControls(false);
     bindEvents();
     queueView = window.VideoQueue.create({

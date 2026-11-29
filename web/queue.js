@@ -224,10 +224,10 @@
           (filter === "all" || task.status === filter) &&
           `${options.title(task)} ${task.request?.url || ""} ${task.request?.label || ""}`.toLocaleLowerCase().includes(search)
         ).sort((a, b) => {
-          const priority = { running: 0, queued: 1, failed: 2, succeeded: 3 };
+          const priority = { running: 0, queued: 1, failed: 2, succeeded: 2 };
           if (filter === "all" && priority[a.status] !== priority[b.status]) return priority[a.status] - priority[b.status];
           if (a.status === "queued" && b.status === "queued") return (a.queue_position || Infinity) - (b.queue_position || Infinity);
-          return 0;
+          return new Date(b.used_at || b.updated_at || b.created_at) - new Date(a.used_at || a.updated_at || a.created_at);
         });
         const pages = Math.max(1, Math.ceil(visible.length / pageSize));
         page = Math.max(1, Math.min(page, pages));
@@ -360,10 +360,8 @@
         },
         start() { route(); refresh(); },
         async onSubmitted(taskId) {
-          if (selectedId) showHome();
           notify(`任务 ${taskId.slice(0, 8)} 已加入处理队列。`);
           await refresh(true);
-          $("queueDashboard").scrollIntoView({ block: "start" });
         },
       };
     },

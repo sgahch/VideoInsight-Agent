@@ -21,5 +21,29 @@ export const checks = {
    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false,`overflow at ${width}`);
   }
   await page.cdp('Emulation.clearDeviceMetricsOverride');
+ },
+ async import(page,fixture){
+  await page.goto(fixture.base_url);
+  await page.waitForFunction(()=>!document.querySelector('#linkSubmit').disabled,undefined,{timeout:15000});
+  await page.fill('#videoUrl','https://example.com/reading-import');
+  await page.click('.import-modes button[data-mode="interview"]');
+  await page.click('.import-types button[data-kind="file"]');
+  await page.click('.import-types button[data-kind="link"]');
+  assert.equal(await page.evaluate(()=>document.querySelector('#videoUrl').value),'https://example.com/reading-import');
+  assert.equal(await page.evaluate(()=>document.querySelector('#linkMode').value),'interview');
+  await page.click('.import-modes button[data-mode="summary"]');
+  await page.click('.import-advanced summary');
+  await page.evaluate(()=>{document.querySelector('#linkReal').checked=false});
+  await page.click('#linkSubmit');
+  await page.waitForFunction(()=>document.querySelector('#queueNotice').textContent.includes('已加入'),undefined,{timeout:20000});
+  assert.equal(new URL(await page.url()).pathname,'/');
+  await page.goto(fixture.base_url+'/view/'+fixture.tasks.failed_partial);
+  await page.waitForFunction(()=>document.querySelector('#taskStatusBadge').textContent==='失败',undefined,{timeout:15000});
+  assert.equal(await page.evaluate(()=>document.querySelector('#regenerateBtn').disabled),true);
+  await page.goto(fixture.base_url+'/view/'+fixture.tasks.failed_complete);
+  await page.waitForFunction(()=>!document.querySelector('#regenerateBtn').disabled,undefined,{timeout:15000});
+  await page.click('#regenerateBtn');
+  await page.waitForFunction(()=>document.querySelector('#taskDetailNotice a')!==null,undefined,{timeout:15000});
+  assert.ok((await page.url()).endsWith(fixture.tasks.failed_complete));
  }
 };

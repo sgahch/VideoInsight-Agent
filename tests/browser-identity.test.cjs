@@ -31,7 +31,7 @@ function page({ records = new Map(), account, storageFailure, handler = () => nu
       listeners: {}, value: "", innerHTML: "", textContent: "", hidden: true, isConnected: true,
       style: {}, dataset: {}, classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
       addEventListener(event, fn) { this.listeners[event] = fn; },
-      querySelectorAll: () => [], setAttribute() {}, focus() {}, scrollIntoView() {},
+      querySelectorAll: () => [], setAttribute() {}, removeAttribute() {}, focus() {}, scrollIntoView() {},
       appendChild(child) { child.parentElement = this; },
       append(...children) { for (const child of children) this.appendChild(child); },
       replaceChildren() {},
@@ -117,17 +117,26 @@ function page({ records = new Map(), account, storageFailure, handler = () => nu
   return { node, requests, storageReads, navigations, listeners, context, ready, details, retryTask(task) {return queueOptions.retry(task);} };
 }
 
-test('regeneration navigates through the detail router and queue retries use the snapshot endpoint',async()=>{
+test('regeneration preserves the current reading view and queue retries use the snapshot endpoint',async()=>{
   const app=page({handler:(path)=>path.endsWith('/regenerate')?json({task_id:'generated'}):null});
   await app.ready;
   const task={task_id:'source',status:'succeeded',request:{url:'https://example.test/video',mode:'summary'},result:{transcript:'complete'}};
   app.context.testApi.state.currentTask=task;
   app.node('regenerateMode').value='summary';
   await app.context.testApi.regenerateCurrentTask();
-  assert.ok(app.details.includes('generated'),'new detail URL must be opened');
+  assert.ok(!app.details.includes('generated'),'generation must not replace the current reading view');
   await app.retryTask({task_id:'failed-generation',status:'failed',request:{url:'regenerate://source',mode:'summary'}});
   assert.ok(app.requests.some(r=>r.path==='/tasks/failed-generation/regenerate'));
   assert.ok(!app.requests.some(r=>r.path==='/analyze'&&JSON.parse(r.body).url.startsWith('regenerate://')));
+});
+
+test('helper login completion does not automatically spend another analysis request',async()=>{
+ const app=page();await app.ready;
+ app.context.testApi.state.pendingCookieRetry={url:'https://example.test/retry',mode:'summary',useMock:true};
+ const handler=app.listeners['videoinsight:helper-saved'][0];
+ assert.equal(typeof handler,'function');
+ await handler();
+ assert.equal(app.requests.filter(r=>r.path==='/analyze').length,0);
 });
 
 test('regeneration detail uses a user-facing source and truthful running stage',async()=>{

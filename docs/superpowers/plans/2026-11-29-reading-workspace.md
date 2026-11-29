@@ -147,7 +147,7 @@ assert.equal(document.activeElement, settingsTriggerAfterClose);
 
 **Interfaces:** Consumes Task 1 workspace、现有 `submitUpload/startLinkAnalysis/getUploadClient/VideoQueue`。Produces `VideoImport.create({submitLink,submitFile,onNeedSettings}) -> {getDraft(),setKind('link'|'file'),setMode(mode),setBusy(bool),dispose()}`；draft 为 `{kind,url,file:File|null,mode:'transcript'|'summary'|'interview',withComments:boolean}`。两个 submit 回调均为 `(draft:ImportDraft)->Promise<AnalyzeResponse>`，app 适配器补上现有 ASR 配置、付费同意与模型配置。file 只在当前页面内存中保留，非敏感文本草稿按身份保存到 sessionStorage；模式偏好可按身份保存，不存密钥。
 
-- [ ] **Step 1: 写失败测试。** 模式／类型切换不丢 URL 与 File 对象；重复点击只提交一次；文件模式不采集评论；重选同一文件按现有会话恢复；损坏的模式偏好回落 summary，浏览器存储拒绝访问时保持内存内可用并提示草稿不能跨刷新恢复；登录／Cookies 完成只显示可提交提示、不调用 startLinkAnalysis。注册 `import` 检查：提交留首页、完成不抢正在阅读的任务／焦点、完整失败提供两种恢复，不完整失败不提供复用按钮。
+- [x] **Step 1: 写失败测试。** 模式／类型切换不丢 URL 与 File 对象；重复点击只提交一次；文件模式不采集评论；重选同一文件按现有会话恢复；损坏的模式偏好回落 summary，浏览器存储拒绝访问时保持内存内可用并提示草稿不能跨刷新恢复；登录／Cookies 完成只显示可提交提示、不调用 startLinkAnalysis。注册 `import` 检查：提交留首页、完成不抢正在阅读的任务／焦点、完整失败提供两种恢复，不完整失败不提供复用按钮。
 
 ```javascript
 assert.equal(importer.getDraft().file, selectedFile);
@@ -156,10 +156,10 @@ assert.equal(submitCountAfterCookieSuccess, 0);
 assert.deepEqual(afterTaskCompletes, {path:before.path, focus:before.focus});
 ```
 
-- [ ] **Step 2: 运行失败检查。** `node --test tests/import-controller.test.cjs tests/queue-search.test.cjs tests/resumable-upload.test.cjs`，公共 Ego 入口；新行为应先失败。
-- [ ] **Step 3: 实现统一表单。** 两种输入类型各自保留草稿，共用模式与开始按钮；以服务端 uploads/config 决定限额。改造 submitUpload/submitLink 适配 draft，保留 ASR 付费同意信息。移除 `retryPendingCookieTask` 在登录成功回调中的自动执行，改显式按钮。队列沿用搜索、分页和最近使用排序；进度未知不造百分比。重生成响应仍生成独立任务，取消当前自动跳入新详情的行为，改显示新任务链接。
-- [ ] **Step 4: 验证。** 上述 Node 与 Ego `shell/import` 通过；运行 `& $projectPython -m pytest tests/test_resumable_upload.py tests/test_upload_api.py tests/test_regeneration.py tests/test_queue_dashboard.py -q --tb=short --basetemp .pytest_tmp/reading-t2`。响应丢失复用既有幂等键，普通链接接口不擅自新增全局去重语义。
-- [ ] **Step 5: 提交。** `feat: unify video import and compact task recovery`。M1 可使用现有阅读／问答，笔记入口仍不显示。
+- [x] **Step 2: 运行失败检查。** `node --test tests/import-controller.test.cjs tests/queue-search.test.cjs tests/resumable-upload.test.cjs`，公共 Ego 入口；新行为应先失败。
+- [x] **Step 3: 实现统一表单。** 两种输入类型各自保留草稿，共用模式与开始按钮；以服务端 uploads/config 决定限额。改造 submitUpload/submitLink 适配 draft，保留 ASR 付费同意信息。移除 `retryPendingCookieTask` 在登录成功回调中的自动执行，改显式按钮。队列沿用搜索、分页和最近使用排序；进度未知不造百分比。重生成响应仍生成独立任务，取消当前自动跳入新详情的行为，改显示新任务链接。
+- [x] **Step 4: 验证。** 上述 Node 与 Ego `shell/import` 通过；运行 `& $projectPython -m pytest tests/test_resumable_upload.py tests/test_upload_api.py tests/test_regeneration.py tests/test_queue_dashboard.py -q --tb=short --basetemp .pytest_tmp/reading-t2`。响应丢失复用既有幂等键，普通链接接口不擅自新增全局去重语义。
+- [x] **Step 5: 提交。** `feat: unify video import and compact task recovery`。M1 可使用现有阅读／问答，笔记入口仍不显示。
 
 ## M2：文档、定位与恢复
 
