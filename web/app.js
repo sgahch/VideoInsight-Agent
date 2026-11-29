@@ -261,6 +261,7 @@
     selectedAnchor: null, // 当前选段锚点（附原文追问/记笔记用）
     currentDocumentVersion: null, // 当前任务已加载文档的版本
     loadedDocumentKey: null, // 已加载文档的 task:version 键，避免轮询快照重复重建 reader
+    loadedDocument: null, // 当前已加载的 TaskDocument（基准脚本只读入口）
     readingPosition: null, // 阅读位置同步模块实例
     notes: null, // 笔记模块实例
     pendingLocate: null, // 从笔记库定位到未打开任务时暂存的锚点
@@ -849,6 +850,8 @@
         if (button) button.setAttribute("aria-pressed", String(enabled));
       },
     });
+    // 基准脚本只读入口：不改变产品默认行为。
+    window.readingBench = { getReader: () => state.reader, getDoc: () => state.loadedDocument, getVersion: () => state.currentDocumentVersion };
     return state.reader;
   }
 
@@ -1228,6 +1231,7 @@
         if(reader && state.loadedDocumentKey!==docKey){
           reader.load(doc);
           state.loadedDocumentKey=docKey;
+          state.loadedDocument=doc;
           state.transcriptText=reader.getText();
           state.currentDocumentVersion=doc.document_version;
           syncTranscriptToolbar();

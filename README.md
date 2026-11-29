@@ -707,6 +707,8 @@ pytest --basetemp=_pytest_tmp -q
 node --test tests/*.test.cjs
 ```
 
+2026-11-29 阅读工作台（阅读原文、出处定位、附原文追问、笔记、阅读位置、长稿窗口渲染）随分支 `codex/reading-workspace` 交付：完整 Python **948 passed / 7 skipped**，Node **83 passed**，Ego 浏览器检查 8 项全过（1440/1280/820/390 无横向溢出）。固定 10000 块长稿实测：首屏原文 DOM 100 块、搜索 p95 8.4ms、定位 p95 4.4ms。产品说明与实测边界见 [docs/reading-workspace.md](docs/reading-workspace.md)。
+
 2026-11-28 检索与阶段重生成完成审查修复：完整 Python **907 passed / 7 skipped**，Node **49 passed**。Ego 隔离浏览器验证引用展开、重新生成、新任务刷新和 390px 布局；[固定评测原始记录](docs/benchmarks/retrieval-2026-11-28.json)保留每题结果与运行配置。
 
 2026-11-26 分片上传变更在隔离环境完成验证：默认 Python 测试 **793 passed / 7 skipped**，

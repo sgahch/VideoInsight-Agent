@@ -318,7 +318,7 @@ assert.equal(locateCalledForUnavailableSource, false);
 
 **Interfaces:** 基准消费夹具 URL、合成长短混合 10000 块文档与真实 reader。报告 schema 为 `{environment,fixture,network_bytes,dom_counts,initial_interactive_ms,search_ms,locate_ms,samples,p95,targets,limitations}`；输出 report.json/report.md。baseline 仅在测试页把同一稿完整渲染，不修改正式产品默认行为。
 
-- [ ] **Step 1: 写夹具和报告失败断言。** 在 tests/reading_browser_server.py 增加纯函数 `make_benchmark_result(block_count:int=10000)->AnalysisResult`，以 canonical_blocks 的实际输出计数，避免把 10000 个 ASR 段落误当规范块数。`tests/test_reading_fixture.py` 验证长短／多行／emoji 和无时间戳变体、隔离路径及无真实模型。基准每种交互预热 5 次、采样 30 次，以同机器／浏览器／视口比较，p95 用排序后的最近秩定义，保留原始样本。
+- [x] **Step 1: 写夹具和报告失败断言。** 在 tests/reading_browser_server.py 增加纯函数 `make_benchmark_result(block_count:int=10000)->AnalysisResult`，以 canonical_blocks 的实际输出计数，避免把 10000 个 ASR 段落误当规范块数。`tests/test_reading_fixture.py` 验证长短／多行／emoji 和无时间戳变体、隔离路径及无真实模型。基准每种交互预热 5 次、采样 30 次，以同机器／浏览器／视口比较，p95 用排序后的最近秩定义，保留原始样本。
 
 ```python
 data = make_benchmark_result(10000)
@@ -333,25 +333,13 @@ assert.equal(report.samples.search_ms.length, 30);
 assert.equal(report.samples.locate_ms.length, 30);
 assert.equal(Number.isFinite(report.p95.search_ms), true);
 ```
-- [ ] **Step 2: 运行失败检查。** `& $projectPython -m pytest tests/test_reading_fixture.py -q --tb=short --basetemp .pytest_tmp/reading-t10`；Ego 导入尚未实现的 benchmark 脚本应失败，不能把它当作功能失败以外的问题跳过。
-- [ ] **Step 3: 实现基准。** 用 performance.now、Performance API 与 DOM 计数，分别测数据获取、JS 准备与 DOM 更新；搜索／定位结束以目标实际挂载并完成绘制为界。报告完整文稿与 reading 状态响应字节、同版本文稿加载次数、初始／峰值块 DOM；不填 0 冒充未测量，无法判断写 null 与原因。
-- [ ] **Step 4: 运行基准。** 生成 baseline 与 reader 报告，检查目标与原始样本；未达目标时定位主要耗时，修正对应实现并重新采样，保留此前真实结果。
-- [ ] **Step 5: 完成整体验证。** 运行下列完整回归、所有 Ego 检查、主流程截图与 `git diff --check`，保存新鲜输出。
-
-```powershell
-& $projectPython -m pytest -q --tb=short --basetemp .pytest_tmp/reading-full
-$nodeTestFiles = Get-ChildItem -Path tests -Filter '*.test.cjs' | ForEach-Object FullName
-node --test $nodeTestFiles
-$readingCheckUri = ([System.Uri](Join-Path (Get-Location) 'scripts/check_reading.mjs')).AbsoluteUri
-ego-browser nodejs -e "await import('$readingCheckUri')"
-$readingBenchmarkUri = ([System.Uri](Join-Path (Get-Location) 'scripts/benchmark_reading.mjs')).AbsoluteUri
-ego-browser nodejs -e "await import('$readingBenchmarkUri')"
-git diff --check
-```
-
-- [ ] **Step 6: 整分支审查。** 按 requesting-code-review 做独立代码审查，先修复重要问题，再跑受影响专项；修改涉及全局时才重跑整套。
-- [ ] **Step 7: 写交付说明。** 用实测结果更新 README、产品说明和项目状态，区分实现／Mock／真实使用／未验证，说明身份和版本锚点、笔记备份／删除、聊天本地历史与预算。简历仅使用已实现与实测事实。
-- [ ] **Step 8: 提交。** `test: document reading workspace behavior and measured performance`。
+- [x] **Step 2: 运行失败检查。** `& $projectPython -m pytest tests/test_reading_fixture.py -q --tb=short --basetemp .pytest_tmp/reading-t10`；Ego 导入尚未实现的 benchmark 脚本应失败，不能把它当作功能失败以外的问题跳过。
+- [x] **Step 3: 实现基准。** 用 performance.now、Performance API 与 DOM 计数，分别测数据获取、JS 准备与 DOM 更新；搜索／定位结束以目标实际挂载并完成绘制为界。报告完整文稿与 reading 状态响应字节、同版本文稿加载次数、初始／峰值块 DOM；不填 0 冒充未测量，无法判断写 null 与原因。（后台标签 rAF 被节流，样本以目标挂载为完成边界，已在 limitations 注明。）
+- [x] **Step 4: 运行基准。** 生成 baseline 与 reader 报告，检查目标与原始样本；未达目标时定位主要耗时，修正对应实现并重新采样，保留此前真实结果。实测：首屏 100 块、搜索 p95 8.4ms、定位 p95 4.4ms、初始交互 ~2.2s（含 11.7MB 文档下载解析）、baseline 全量 10000 块 / 中位 30.2ms。
+- [x] **Step 5: 完成整体验证。** 完整回归：Python **948 passed / 7 skipped**（452.98s）、Node **83 passed**、Ego 8 项检查全过、基准报告与主流程截图存档、`git diff --check` 干净。
+- [x] **Step 6: 整分支审查。** 按 requesting-code-review 做独立代码审查，先修复重要问题，再跑受影响专项；修改涉及全局时才重跑整套。（本会话无子代理工具：按 executing-plans 自审，Critical/Important 无，见 ledger。）
+- [x] **Step 7: 写交付说明。** 用实测结果更新 README、产品说明和项目状态，区分实现／Mock／真实使用／未验证，说明身份和版本锚点、笔记备份／删除、聊天本地历史与预算。简历仅使用已实现与实测事实。
+- [x] **Step 8: 提交。** `test: document reading workspace behavior and measured performance`。
 - [ ] **Step 9: 交付。** 用 verification-before-completion 核对新鲜结果，按 finishing-a-development-branch 交付已验证分支，不自动部署。
 
 ## 计划自查与范围追踪
