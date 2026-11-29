@@ -394,6 +394,10 @@
           .slice(-40).map((m) => ({
             role: m.role, content: m.content, complete: m.complete === true,
             ...(Array.isArray(m.sources) ? {sources:window.VideoEvidence?.normalize(m.sources,taskId) || []} : {}),
+            ...(m.focus && typeof m.focus === "object" ? {focus:{
+              document_version: String(m.focus.document_version || ""),
+              block_ids: Array.isArray(m.focus.block_ids) ? m.focus.block_ids.slice(0, 32) : [],
+            }} : {}),
           }));
       }
     } catch (error) { /* Invalid or unavailable storage starts an empty chat. */ }
@@ -428,6 +432,15 @@
         onSeek:(seconds)=>{ if(state.currentTask?.task_id===taskId) seekTranscript(seconds); },
         onLocate:(anchor)=>{ if(state.currentTask?.task_id===taskId) locateEvidence(anchor); },
       });
+      if (interrupted) {
+        const retry = document.createElement("button");
+        retry.type = "button";
+        retry.className = "mini-btn";
+        retry.textContent = "重试此问题";
+        retry.title = "保留原问题与选段重新提问";
+        retry.addEventListener("click", () => retryChat(taskId));
+        bubble.append(retry);
+      }
     }
   }
 
@@ -815,7 +828,7 @@
         if (els.mediaAudio && !els.mediaAudio.hidden) return els.mediaAudio;
         return null;
       },
-      onSelection: (anchor) => { state.selectedAnchor = anchor; },
+      onSelection: (anchor) => { state.selectedAnchor = anchor; updateFocusCard(); },
       onFollowChange: (enabled) => {
         const button = document.getElementById("transcriptFollowBtn");
         if (button) button.setAttribute("aria-pressed", String(enabled));
@@ -837,6 +850,52 @@
     window.readingWorkspace?.setPane("read");
     activateTranscriptTab();
     ensureReader()?.locate(anchor);
+  }
+
+  /** 附原文追问卡：展示当前选段与真实文本，选择本身不发送。 */
+  function updateFocusCard() {
+    const card = document.getElementById("chatFocusCard");
+    if (!card) return;
+    const anchor = state.selectedAnchor;
+    const task = state.currentTask;
+    const ids = anchor && Array.isArray(anchor.block_ids) ? anchor.block_ids : [];
+    const key = task ? `${accountStateEpoch}:${task.task_id}:${anchor?.document_version}` : "";
+    const doc = readingDocuments.get(key);
+    const blocks = doc ? doc.blocks.filter((b) => ids.includes(b.id)) : [];
+    card.textContent = "";
+    card.hidden = !blocks.length;
+    if (!blocks.length) return;
+    const label = document.createElement("span");
+    label.className = "chat-focus-label";
+    label.textContent = `已附原文 ${blocks.map((b) => b.id).join("、")}`;
+    const text = document.createElement("span");
+    text.className = "chat-focus-text";
+    const snippet = blocks.map((b) => b.text).join("\n");
+    text.textContent = snippet.length > 90 ? `${snippet.slice(0, 90)}…` : snippet;
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.id = "chatFocusCardRemove";
+    remove.className = "mini-btn";
+    remove.textContent = "移除";
+    remove.title = "移除附上的原文选段";
+    remove.addEventListener("click", () => {
+      state.selectedAnchor = { document_version: anchor?.document_version || "", block_ids: [] };
+      state.reader?.clearSelection();
+      updateFocusCard();
+      els.chatInput.focus();
+    });
+    card.append(label, text, remove);
+  }
+
+  function buildChatFocusCard() {
+    if (document.getElementById("chatFocusCard")) return;
+    const bar = els.chatInput?.parentElement;
+    if (!bar || typeof bar.insertBefore !== "function") return;
+    const card = document.createElement("div");
+    card.id = "chatFocusCard";
+    card.className = "chat-focus-card";
+    card.hidden = true;
+    bar.insertBefore(card, els.chatInput);
   }
 
   function buildTranscriptSearchControls() {
@@ -1094,6 +1153,7 @@
         node.textContent = "已停止生成。";
       });
       if (state.chatSessions.size > 20) state.chatSessions.delete(state.chatSessions.keys().next().value);
+      state.chatController?.abort();
       restoreChatMessages(task.task_id);
       els.chatInput.value = "";
       state.transcriptText = "";
@@ -2430,8 +2490,12 @@
     const messages = loadChatMessages(task.task_id).slice();
     const chatEpoch=accountStateEpoch;
     const history = chatHistory(messages);
+    // 把当前选段固定到这一次请求：选择本身不发送，发送后也不会随后续选择漂移。
+    const focus = state.selectedAnchor && Array.isArray(state.selectedAnchor.block_ids) && state.selectedAnchor.block_ids.length
+      ? { document_version: state.selectedAnchor.document_version, block_ids: state.selectedAnchor.block_ids.slice(0, 32) }
+      : null;
     const reply = { role: "assistant", content: "", complete: false };
-    messages.push({ role: "user", content: question.slice(0, 20000), complete: true }, reply);
+    messages.push({ role: "user", content: question.slice(0, 20000), complete: true, ...(focus ? { focus } : {}) }, reply);
     saveChatMessages(task.task_id, messages);
     appendBubble("user", question);
     els.chatInput.value = "";
@@ -2444,7 +2508,7 @@
     let renderTimer = null;
     const render = () => {
       renderTimer = null;
-      if (!thinking.isConnected || chatEpoch!==accountStateEpoch) return;
+      if (!thinking.isConnected || chatEpoch!==accountStateEpoch || state.currentTaskId!==task.task_id) return;
       thinking.classList.remove("is-thinking");
       thinking.innerHTML = renderMarkdown(answer);
       window.VideoEvidence?.decorate(thinking,reply.sources,{
@@ -2471,7 +2535,8 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(
             Object.assign(
-              { question: question, history, retrieval:document.getElementById("retrievalEnabled")?.checked!==false },
+              { question: question, history, retrieval:document.getElementById("retrievalEnabled")?.checked!==false,
+                ...(focus ? { focus } : {}) },
               llmConfig ? {
                 llm_provider: llmConfig.provider,
                 llm_base_url: llmConfig.baseUrl,
@@ -2483,7 +2548,7 @@
           ),
         },
         (event, data) => {
-          if(chatEpoch!==accountStateEpoch) return true;
+          if(chatEpoch!==accountStateEpoch || state.currentTaskId!==task.task_id) return true;
           if(event==="sources") reply.sources=window.VideoEvidence?.normalize(data.sources,task.task_id) || [];
           if (event === "delta") {
             answer += data.text;
@@ -2525,6 +2590,24 @@
     const target = document.getElementById("settings");
     if (target) {
       target.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  }
+
+  /** 手动重试上一个中断的问题：保留原问题与选段，重新发起一次流式请求。 */
+  function retryChat(taskId) {
+    if (state.chatController) return;
+    const messages = loadChatMessages(taskId);
+    for (let i = messages.length - 1; i >= 1; i -= 1) {
+      if (messages[i]?.role === "assistant" && !messages[i].complete && messages[i - 1]?.role === "user") {
+        const question = messages[i - 1].content;
+        const focus = messages[i - 1].focus || null;
+        state.selectedAnchor = focus && focus.block_ids?.length
+          ? { document_version: focus.document_version, block_ids: focus.block_ids }
+          : { document_version: "", block_ids: [] };
+        updateFocusCard();
+        void sendChat(question);
+        return;
+      }
     }
   }
 
@@ -3124,6 +3207,14 @@
     bindDropZone();
     buildTranscriptSearchControls();
     buildMediaCollapse();
+    buildChatFocusCard();
+    const agentHeader = document.getElementById("agent")?.querySelector?.(".agent-chat-header");
+    if (agentHeader && typeof agentHeader.querySelector === "function" && !agentHeader.querySelector(".chat-local-note")) {
+      const note = document.createElement("p");
+      note.className = "chat-local-note";
+      note.textContent = "问答历史仅保存在本机浏览器。";
+      agentHeader.append(note);
+    }
 
     els.refreshHistory.addEventListener("click", loadHistory);
 

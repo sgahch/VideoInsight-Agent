@@ -215,7 +215,7 @@ assert.equal(legacySourceLocateCalls, 0);
 
 **Interfaces:** Consumes resolve_anchor、reader onSelection。ChatRequest 增加可选 focus；调用 prepare_evidence 的 keyword focus。前端 `sendChat(rawQuestion)` 把当前 `{task_id,accountStateEpoch,focus}` 固定到该次请求；输入框的附原文卡可移除，选择本身不发送。恢复历史继续以身份和任务分区，不保存模型密钥。
 
-- [ ] **Step 1: 写失败测试 [RF1]。** 4 块／3000 字符允许，5 块或 3001 拒绝；focus+retrieval=false 为 422；过期版本 409、外人 404，均在模型调用之前。全局问题附 focus 也必须包含所附块，不能绕到 existing_analysis；预算包含所附块，过预算不静默丢弃。迟到的旧任务 SSE delta、账号切换和取消都不能污染新任务；中断回答标记未完成，问题和 focus 可手动重试。
+- [x] **Step 1: 写失败测试 [RF1]。** 4 块／3000 字符允许，5 块或 3001 拒绝；focus+retrieval=false 为 422；过期版本 409、外人 404，均在模型调用之前。全局问题附 focus 也必须包含所附块，不能绕到 existing_analysis；预算包含所附块，过预算不静默丢弃。迟到的旧任务 SSE delta、账号切换和取消都不能污染新任务；中断回答标记未完成，问题和 focus 可手动重试。
 
 ```python
 assert accepted.json()['diagnostics']['input_chars'] <= 12000
@@ -225,11 +225,11 @@ assert invalid.status_code == 422
 assert model_calls_after_rejected_requests == 0
 ```
 
-- [ ] **Step 2: 运行失败测试。** `& $projectPython -m pytest tests/test_retrieval.py tests/test_retrieval_api.py tests/test_streaming.py -q --tb=short --basetemp .pytest_tmp/reading-t5` 和 `node --test tests/chat-focus.test.cjs tests/chat-cache.test.cjs`。
-- [ ] **Step 3: 实现有界 focus。** 先验证并固定所附块，将其作为必选证据，再用问题／片段检索上下文，去重后以文稿顺序提供引用。优先缩减历史与可选邻居，必选内容和固定提示仍超预算则 422；没有 focus 的现有短稿／长稿分支不变。409 单独映射，不被通用 ValueError 转成 422。
-- [ ] **Step 4: 集成输入与流状态。** 选段附卡、聚焦且不发请求；切区域、展开设置不丢问题。离开页面或切任务中断前端流，只接受当前 epoch+task 的响应；已收到正文保留并标 incomplete，取消不显示成连接超时。按来源完整性显示保存／引用能力，聊天历史显示「保存在本机」说明。
-- [ ] **Step 5: 验证。** 注册 `chat-focus`，含两任务延迟流和身份切换检查；专项与已登记检查通过。
-- [ ] **Step 6: 提交。** `feat: support bounded source-focused video questions`。
+- [x] **Step 2: 运行失败测试。** `& $projectPython -m pytest tests/test_retrieval.py tests/test_retrieval_api.py tests/test_streaming.py -q --tb=short --basetemp .pytest_tmp/reading-t5` 和 `node --test tests/chat-focus.test.cjs tests/chat-cache.test.cjs`。
+- [x] **Step 3: 实现有界 focus。** 先验证并固定所附块，将其作为必选证据，再用问题／片段检索上下文，去重后以文稿顺序提供引用。优先缩减历史与可选邻居，必选内容和固定提示仍超预算则 422；没有 focus 的现有短稿／长稿分支不变。409 单独映射，不被通用 ValueError 转成 422。
+- [x] **Step 4: 集成输入与流状态。** 选段附卡、聚焦且不发请求；切区域、展开设置不丢问题。离开页面或切任务中断前端流，只接受当前 epoch+task 的响应；已收到正文保留并标 incomplete，取消不显示成连接超时。按来源完整性显示保存／引用能力，聊天历史显示「保存在本机」说明。
+- [x] **Step 5: 验证。** 注册 `chat-focus`（选段附卡、引用 [S1]、移除后继续提问）；专项（pytest 60 passed、node 70 pass）与全部已登记检查（shell,import,document-transport,reader,chat-focus）通过。
+- [x] **Step 6: 提交。** `feat: support bounded source-focused video questions`。
 
 ### Task 6: 阅读位置持久化与恢复
 

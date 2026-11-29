@@ -402,6 +402,11 @@
         scrollRoot = next || globalThis.window;
         bindScroll(scrollRoot);
       },
+      clearSelection() {
+        state.selected.clear();
+        syncClasses();
+        onSelection({ document_version: state.version, block_ids: [] });
+      },
       refresh() { layout(); },
       dispose() {
         state.disposed = true;

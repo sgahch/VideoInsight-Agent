@@ -115,5 +115,29 @@ export const checks = {
   const noMedia=await page.evaluate(()=>({blocks:document.querySelectorAll('#transcriptOutput .reader-block').length}));
   assert.equal(noMedia.blocks,1,'缺媒体任务仍可阅读原文');
   await page.evaluate(()=>document.querySelector('#transcriptOutput .reader-time')?.click());
+ },
+ async 'chat-focus'(page,fixture){
+  await page.goto(fixture.base_url);
+  await page.evaluate(()=>localStorage.setItem('videoinsight_client_id','reading-browser'));
+  await page.goto(fixture.base_url+'/view/'+fixture.tasks.timed);
+  await page.waitForFunction(()=>document.querySelectorAll('#transcriptOutput .reader-block').length>0,undefined,{timeout:15000});
+  await page.evaluate(()=>document.querySelector('#transcriptOutput .reader-select').click());
+  await page.waitForFunction(()=>document.querySelector('#chatFocusCard')&&!document.querySelector('#chatFocusCard').hidden,undefined,{timeout:5000});
+  const card=await page.evaluate(()=>document.querySelector('#chatFocusCard').textContent);
+  assert.ok(card.includes('S1'),'附原文卡应显示选段编号');
+  assert.ok(card.includes('先明确'),'附原文卡应显示所选文本');
+  await page.fill('#chatInput','这段讲了什么？');
+  await page.click('#sendChatBtn');
+  await page.waitForFunction(()=>document.querySelectorAll('.evidence-source').length>0,undefined,{timeout:20000});
+  const source=await page.evaluate(()=>document.querySelector('.evidence-source summary').textContent);
+  assert.ok(source.startsWith('[S1]'),'回答来源应包含所附块 S1');
+  const citation=await page.evaluate(()=>document.querySelector('.evidence-citation')?.textContent);
+  assert.equal(citation,'[S1]');
+  await page.click('#chatFocusCardRemove');
+  assert.ok(await page.evaluate(()=>document.querySelector('#chatFocusCard').hidden),'移除后卡片应隐藏');
+  await page.fill('#chatInput','还是没附原文地问一句。');
+  await page.click('#sendChatBtn');
+  await page.waitForFunction(()=>document.querySelectorAll('.chat-bubble.user').length>=2,undefined,{timeout:20000});
+  assert.ok(true);
  }
 };

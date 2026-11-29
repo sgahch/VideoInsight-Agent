@@ -21,7 +21,9 @@ def main():
         VIDEOINSIGHT_REGISTRATION_ENABLED='false', VIDEOINSIGHT_DB_PATH=str(directory/'tasks.db'),
         VIDEOINSIGHT_TMP_DIR=str(directory/'tmp'), VIDEOINSIGHT_RESULTS_DIR=str(directory/'results'),
         VIDEOINSIGHT_MEDIA_DIR=str(directory/'media'), VIDEOINSIGHT_CLEANUP_INTERVAL_HOURS='0',
-        COMMENT_CRAWLER_URL='', COMMENT_CRAWLER_TOKEN='', COOKIE_QR_BROWSER_URL='')
+        COMMENT_CRAWLER_URL='', COMMENT_CRAWLER_TOKEN='', COOKIE_QR_BROWSER_URL='',
+        # /config 报告已配置模型（前端才会放行聊天）；真实推理仍由 use_mock 走 MockLlmAnalyzer。
+        LLM_PROVIDER='deepseek', DEEPSEEK_API_KEY='fixture-key')
     from app import main as app_main
     from app.schemas import AnalyzeRequest, AnalysisResult, AnalysisMode, MediaInfo, TranscriptSegment
     from app.adapters.llm import MockLlmAnalyzer

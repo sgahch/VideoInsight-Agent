@@ -81,3 +81,45 @@ def test_retrieval_long_question_fails_validation_before_inference(evidence_env)
     response=client.post(f'/tasks/{task_id}/chat',headers={'X-Client-Id':'owner'},
                          json={'question':'超长问题'*5000,'retrieval':True})
     assert response.status_code==422
+
+
+def test_focus_validates_ownership_version_and_combination_before_model(evidence_env,monkeypatch):
+    client,store,task_id,config=evidence_env
+    model_calls=[]
+    def answer(self,*args,**kwargs):
+        model_calls.append(1)
+        return '根据视频证据 [S1]'
+    monkeypatch.setattr(main.MockLlmAnalyzer,'chat',answer)
+    from app.document import build_document
+    doc=build_document(task_id,store.get(task_id).result)
+    ids=[b.id for b in doc.blocks[:4]]
+    url=f'/tasks/{task_id}/chat'
+    base={'question':'这几段说了什么？','retrieval':True,
+          'focus':{'document_version':doc.document_version,'block_ids':ids}}
+    assert client.post(url,headers={'X-Client-Id':'other'},json=base).status_code==404
+    assert client.post(url,headers={'X-Client-Id':'owner'},json={**base,'retrieval':False}).status_code==422
+    stale=client.post(url,headers={'X-Client-Id':'owner'},json={**base,'focus':{**base['focus'],'document_version':'stale'}})
+    assert stale.status_code==409
+    invalid=client.post(url,headers={'X-Client-Id':'owner'},json={**base,'focus':{'document_version':doc.document_version,'block_ids':['S9999']}})
+    assert invalid.status_code==422
+    assert model_calls==[]
+    accepted=client.post(url,headers={'X-Client-Id':'owner'},json=base)
+    assert accepted.status_code==200
+    assert model_calls
+    assert accepted.json()['diagnostics']['input_chars'] <= 12000
+    assert set(ids) <= {s['id'] for s in accepted.json()['sources']}
+
+
+def test_focus_stream_sends_focused_sources_before_deltas(evidence_env):
+    client,store,task_id,config=evidence_env
+    from app.document import build_document
+    doc=build_document(task_id,store.get(task_id).result)
+    ids=[doc.blocks[0].id]
+    response=client.post(f'/tasks/{task_id}/chat/stream',headers={'X-Client-Id':'owner'},
+                         json={'question':'这段讲了什么？','retrieval':True,
+                               'focus':{'document_version':doc.document_version,'block_ids':ids}})
+    events=[(event,json.loads(data)) for event,data in iter_events(response.iter_lines())]
+    assert events[0][0]=='sources'
+    assert {s['id'] for s in events[0][1]['sources']} >= set(ids)
+    assert any(event=='delta' for event,_ in events)
+    assert events[-1][0]=='done'

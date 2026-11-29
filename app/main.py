@@ -56,7 +56,7 @@ from app.streaming import STREAM_HEADERS, encode_event
 from app.uploads import UploadInit, UploadOptions, UploadStore
 from app.regeneration import PREFIX as REGENERATION_PREFIX, RegenerateRequest, RegenerationStore, run_regeneration_task
 from app.retrieval import prepare_evidence, delete_index, citation_diagnostics
-from app.document import build_document, readable, reading_state
+from app.document import build_document, readable, reading_state, DocumentVersionConflict
 from app.schemas import TaskDocument, ReadingTaskState
 
 
@@ -897,13 +897,18 @@ def _prepare_task_chat(task_id: str, request: ChatRequest, x_client_id: str | No
         index_dir = task_store.db_path.parent / 'retrieval-index'
         try:
             evidence = prepare_evidence(task_id, task.result, question,
-                [m.model_dump() for m in request.history], index_dir, metadata=metadata)
+                [m.model_dump() for m in request.history], index_dir, metadata=metadata,
+                focus=request.focus)
+        except DocumentVersionConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(422,str(exc)) from exc
         if _owned_task(task_id, _client_id_from_header(x_client_id)) is None:
             delete_index(index_dir,task_id)
             raise HTTPException(404,'Task not found')
         transcript = evidence['transcript']
+    elif request.focus is not None:
+        raise HTTPException(422, '所附原文仅在启用“按问题检索原文”时生效。')
     return llm, question, transcript, metadata, evidence
 
 

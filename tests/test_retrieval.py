@@ -127,3 +127,57 @@ def test_independent_short_question_cannot_borrow_unrelated_history(tmp_path):
         history=[{'role':'user','content':'断点续传的分片哈希？'},{'role':'assistant','content':'校验文件。'}])
     assert evidence['sources']==[]
     assert evidence['diagnostics']['strategy']=='insufficient'
+
+
+def _focus_document(data):
+    from app.document import build_document
+    return build_document('task-one', data)
+
+
+def _focus(data, block_ids, version=None):
+    from app.schemas import DocumentAnchor
+    doc = _focus_document(data)
+    return DocumentAnchor(document_version=version or doc.document_version, block_ids=block_ids)
+
+
+def test_focus_blocks_are_mandatory_evidence_in_document_order(tmp_path):
+    data = long_result()
+    doc = _focus_document(data)
+    ids = [doc.blocks[3].id, doc.blocks[0].id, doc.blocks[2].id]
+    evidence = prepare(tmp_path, data, '断点续传和这几段有什么关系？',
+                       focus=_focus(data, ids))
+    assert evidence['diagnostics']['strategy'] == 'focused'
+    selected = [s['id'] for s in evidence['sources']]
+    assert set(selected) >= set(ids)
+    assert selected == sorted(selected, key=lambda i: int(i[1:])), '来源必须按文稿顺序'
+    assert evidence['diagnostics']['input_chars'] <= 12000
+
+
+def test_focus_rejects_five_blocks_and_budget_overrun(tmp_path):
+    from app.adapters.llm import SYSTEM_PROMPT
+    data = long_result()
+    doc = _focus_document(data)
+    with pytest.raises(ValueError, match='块'):
+        prepare(tmp_path, data, '问题？', focus=_focus(data, [b.id for b in doc.blocks[:5]]))
+    budget = len(SYSTEM_PROMPT) + 900  # 足够过固定开销检查，但放不下 2400 字符的必选原文
+    with pytest.raises(ValueError, match='预算'):
+        prepare(tmp_path, data, '问题？', focus=_focus(data, [b.id for b in doc.blocks[:4]]), budget_chars=budget)
+
+
+def test_focus_stale_version_raises_conflict_before_any_selection(tmp_path):
+    from app.document import DocumentVersionConflict
+    data = long_result()
+    doc = _focus_document(data)
+    with pytest.raises(DocumentVersionConflict):
+        prepare(tmp_path, data, '问题？', focus=_focus(data, [doc.blocks[0].id], version='stale'))
+
+
+def test_global_question_with_focus_never_uses_existing_analysis(tmp_path):
+    data = long_result()
+    doc = _focus_document(data)
+    evidence = prepare(tmp_path, data, '总结一下整个视频',
+                       focus=_focus(data, [doc.blocks[0].id]))
+    assert evidence['diagnostics']['strategy'] == 'focused'
+    assert evidence['direct_answer'] is None
+    assert {s['id'] for s in evidence['sources']} >= {doc.blocks[0].id}
+    assert data.output not in evidence['transcript']

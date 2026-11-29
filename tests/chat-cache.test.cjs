@@ -52,3 +52,18 @@ test("cache and model context are bounded", () => {
   assert.equal(context.loadChatMessages("a").length, 40);
   assert.equal(context.chatHistory(context.loadChatMessages("a")).length, 6);
 });
+
+test("selected focus survives reload on the question message but never enters server history", () => {
+  const storage = new Map();
+  const first = harness(storage);
+  const focus = { document_version: "v1", block_ids: ["S1", "S2"] };
+  first.saveChatMessages("video-a", [
+    { role: "user", content: "这几段说了什么？", focus, complete: true },
+    { role: "assistant", content: "回答", complete: true },
+  ]);
+  const reloaded = harness(storage);
+  assert.equal(JSON.stringify(reloaded.loadChatMessages("video-a")[0].focus), JSON.stringify(focus), "重试依赖保存在消息上的选段");
+  assert.equal(JSON.stringify(reloaded.chatHistory(reloaded.loadChatMessages("video-a"))),
+    JSON.stringify([{ role: "user", content: "这几段说了什么？" }, { role: "assistant", content: "回答" }]),
+    "发给服务端的历史不携带 focus 字段");
+});

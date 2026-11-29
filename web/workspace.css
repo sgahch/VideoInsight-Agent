@@ -36,3 +36,9 @@ body.reading-workspace{--bg:#f9f9f3;--surface:#fffef9;--surface-hover:#edf2e6;--
 .reading-workspace .evidence-note{font-size:12px;color:#8a6d3b}
 .reading-workspace .media-panel.is-collapsed .media-player{display:none}
 @media(max-width:600px){.reading-workspace .reader-select{position:static;margin:6px 0 0}}
+
+/* ---------- T5 附原文追问 ---------- */
+.reading-workspace .chat-focus-card{display:flex;align-items:flex-start;gap:10px;flex-wrap:wrap;padding:9px 11px;margin-bottom:9px;border:1px solid #c6d4bc;border-radius:8px;background:#f2f6ea;font-size:12px;color:#47623d}
+.reading-workspace .chat-focus-label{font-weight:600;color:#365b2d;white-space:nowrap}
+.reading-workspace .chat-focus-text{flex:1;min-width:140px;line-height:1.6;color:#4c663e;overflow-wrap:anywhere}
+.reading-workspace .chat-local-note{margin:4px 0 0;font-size:12px;color:#7c8c70}
