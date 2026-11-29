@@ -97,7 +97,10 @@ class ReadingPositionStore:
                     raise ReadingTaskNotFound('任务不存在。')
                 if not row['result_json']:
                     raise ReadingValidationError('该任务还没有可读文稿。')
-                result = AnalysisResult.model_validate_json(row['result_json'])
+                try:
+                    result = AnalysisResult.model_validate_json(row['result_json'])
+                except Exception as exc:  # noqa: BLE001 - 旧库/损坏文稿明确拒绝，不 500
+                    raise ReadingValidationError('该任务文稿无法解析，不能保存位置。') from exc
                 document = build_document(task_id, result)
                 if document.document_version != document_version:
                     raise ReadingVersionConflict('原文版本已经变化，请重新定位后保存。')

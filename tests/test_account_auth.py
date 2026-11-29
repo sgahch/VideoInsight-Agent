@@ -50,6 +50,7 @@ def test_stale_browser_account_id_is_rejected_before_processing_payload(client):
 
 def test_anonymous_page_redirects_and_api_is_protected(client):
     assert client.get("/", follow_redirects=False).headers["location"] == "/login"
+    assert client.get("/notes", follow_redirects=False).headers["location"] == "/login"
     assert client.get("/comments", follow_redirects=False).headers["location"] == "/login"
     assert client.get("/view/example-task", follow_redirects=False).headers["location"] == "/login"
     assert client.get("/queue").status_code == 401

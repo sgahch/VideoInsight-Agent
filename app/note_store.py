@@ -113,7 +113,10 @@ class NoteStore:
                 ).fetchone()
                 if task is None or task['client_id'] != owner:
                     raise NoteNotFound('任务不存在。')
-                result = AnalysisResult.model_validate_json(task['result_json'])
+                try:
+                    result = AnalysisResult.model_validate_json(task['result_json'])
+                except Exception as exc:  # noqa: BLE001 - 旧库/损坏文稿明确拒绝，不 500
+                    raise NoteValidationError('该任务文稿无法解析，不能创建笔记。') from exc
                 complete = bool(result.transcript.strip()) and (
                     task['status'] == 'succeeded'
                     or result.diagnostics.get('transcript_complete') is True)
@@ -173,8 +176,11 @@ class NoteStore:
         if task is None:
             state = 'unavailable'
         else:
-            current = document_version(AnalysisResult.model_validate_json(task['result_json']))
-            state = 'available' if current == row['document_version'] else 'changed'
+            try:
+                current = document_version(AnalysisResult.model_validate_json(task['result_json']))
+                state = 'available' if current == row['document_version'] else 'changed'
+            except Exception:  # noqa: BLE001 - 旧库/损坏文稿按已变化处理，不拖垮整个列表
+                state = 'changed'
         return Note(
             note_id=row['note_id'], source_task_id=row['source_task_id'],
             document_version=row['document_version'], source_title=row['source_title'],
@@ -227,6 +233,8 @@ class NoteStore:
             payload = json.loads(base64.urlsafe_b64decode(cursor.encode()).decode())
         except Exception as exc:  # noqa: BLE001
             raise NoteValidationError('分页游标无效。') from exc
+        if not isinstance(payload, dict):
+            raise NoteValidationError('分页游标无效。')
         if (payload.get('task_id') or None) != (task_id or None) or payload.get('q') != q:
             raise NoteValidationError('分页游标与筛选条件不匹配。')
         if not isinstance(payload.get('updated_at'), str) or not isinstance(payload.get('note_id'), str):

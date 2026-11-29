@@ -143,6 +143,36 @@ test('following marks the active block during playback', () => {
   assert.ok(root.querySelector('.reader-block[data-block-id="S2"]').classList.contains('reader-active'));
 });
 
+test('loading a new document starts from the first block with a stale height cache', () => {
+  const blocks = makeBlocks(3);
+  const { root, reader } = setup({ blocks });
+  // 先加载一个 100 块的文档并把已测高度抬高，再在隐藏状态（标签未激活）加载新文档
+  reader.load({ task_id: 'big', document_version: 'v1', blocks: makeBlocks(100) });
+  root.querySelectorAll('.reader-block').forEach((el) => { el.offsetHeight = 2000; });
+  reader.refresh();
+  root.offsetHeight = 0; // 模拟切换任务时逐字稿标签未激活
+  reader.load({ task_id: 'small', document_version: 'v2', blocks });
+  const rendered = root.querySelectorAll('.reader-block');
+  assert.equal(rendered.length, 3, '新文档全部块都应渲染');
+  assert.equal(rendered[0].dataset.blockId, 'S1', '窗口必须从第一块开始');
+  assert.equal(reader.getText(), blocks.map((b) => b.text).join('\n'));
+});
+
+test('scroll events after a search keep reporting the current match block', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'] });
+  const active = [];
+  const blocks = makeBlocks(10);
+  const { win, reader } = setup({ blocks, onActiveBlock: (a) => active.push(a) });
+  reader.load({ task_id: 't', document_version: 'v1', blocks });
+  reader.search('第10段');
+  assert.equal(active.at(-1).block_id, 'S10');
+  t.mock.timers.setTime(1000); // 越过程序滚动守卫，模拟定位后的迟到滚动事件
+  win.scroll(200);
+  win.scroll(300);
+  assert.equal(active.at(-1).block_id, 'S10', '搜索后的滚动事件不得把位置改写到前面的块');
+  t.mock.timers.reset();
+});
+
 test('selection uses real buttons and reports the current anchor', () => {
   const selections = [];
   const blocks = makeBlocks(3);

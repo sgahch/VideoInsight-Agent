@@ -125,6 +125,41 @@ def test_forged_account_prefix_is_rejected(notes_env):
                            json=_payload(env, task)).status_code == 403
 
 
+def test_non_object_cursor_is_rejected_not_crashed(notes_env):
+    """游标解码出非对象（如数字）必须 422，不能 500。"""
+    import base64
+    env = notes_env
+    cursor = base64.urlsafe_b64encode(b'123').decode()
+    response = env.client.get('/api/notes', headers={'X-Client-Id': 'a'}, params={'cursor': cursor})
+    assert response.status_code == 422
+
+
+def test_corrupt_legacy_task_result_does_not_break_note_list(notes_env):
+    """旧库或损坏的 result_json 不能让整个笔记列表 500。"""
+    import sqlite3
+    env = notes_env
+    task = env.make_task()
+    created = env.client.post(f'/tasks/{task}/notes', headers={'X-Client-Id': 'a'},
+                              json=_payload(env, task)).json()
+    with sqlite3.connect(env.config.db_path) as conn:
+        conn.execute("UPDATE tasks SET result_json = 'not-json' WHERE task_id = ?", (task,))
+    page = env.client.get('/api/notes', headers={'X-Client-Id': 'a'})
+    assert page.status_code == 200
+    assert page.json()['items'][0]['note_id'] == created['note_id']
+    assert page.json()['items'][0]['source_state'] == 'changed'
+
+
+def test_corrupt_legacy_task_result_does_not_break_note_create(notes_env):
+    import sqlite3
+    env = notes_env
+    task = env.make_task()
+    payload = _payload(env, task, idempotency_key='corrupt-key')  # 先取合法载荷再损坏
+    with sqlite3.connect(env.config.db_path) as conn:
+        conn.execute("UPDATE tasks SET result_json = 'not-json' WHERE task_id = ?", (task,))
+    response = env.client.post(f'/tasks/{task}/notes', headers={'X-Client-Id': 'a'}, json=payload)
+    assert response.status_code == 422
+
+
 def test_list_filters_pagination_and_validation(notes_env):
     env = notes_env
     task = env.make_task()

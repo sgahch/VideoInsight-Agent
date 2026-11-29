@@ -120,3 +120,16 @@ def test_get_position_does_not_touch_result_or_used_at(position_env):
     assert env.client.get(f'/tasks/{task}/reading-position', headers={'X-Client-Id': 'a'}).status_code == 200
     after = env.store.get(task).model_dump(mode='json')
     assert before == after
+
+
+def test_corrupt_legacy_task_result_is_rejected_not_crashed(position_env):
+    """旧库或损坏的 result_json 让 PUT 返回 422，而不是 500。"""
+    import sqlite3
+    env = position_env
+    task = env.make_task()
+    with sqlite3.connect(env.config.db_path) as conn:
+        conn.execute("UPDATE tasks SET result_json = 'not-json' WHERE task_id = ?", (task,))
+    response = env.client.put(f'/tasks/{task}/reading-position', headers={'X-Client-Id': 'a'},
+                              json={'document_version': 'v1', 'block_id': 'S1',
+                                    'seconds': 1, 'tab': 'transcript'})
+    assert response.status_code == 422

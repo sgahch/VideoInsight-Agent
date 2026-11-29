@@ -171,7 +171,9 @@
       const el = blockElement(index);
       if (!el) return;
       state.autoScrollUntil = Date.now() + 200;
-      try { el.scrollIntoView({ block: 'center' }); } catch { el.scrollIntoView(); }
+      // 滚到块顶：尾部块被底部钳制时顶部视口线仍落在目标块内，
+      // 迟到的布局位移不会把位置/跟随改写回前面的块。
+      try { el.scrollIntoView({ block: 'start' }); } catch { el.scrollIntoView(); }
     }
 
     function toggleSelection(index, button) {
@@ -200,6 +202,9 @@
 
     function reportVisibleBlock() {
       if (!state.blocks.length) return;
+      // 搜索进行中：滚动/布局位移后仍以当前命中块为阅读位置，不被前面的块改写。
+      const current = state.matches[state.matchIndex];
+      if (current && state.rendered.has(current.block_index)) { reportBlock(current.block_index); return; }
       const height = viewportHeight();
       const target = scrollTop() - contentTop() + height * 0.25;
       let index = -1;
@@ -364,6 +369,7 @@
       state.version = typeof document.document_version === 'string' ? document.document_version : '';
       state.heights = new Map();
       state.estimate = 40;
+      state.prefix = [0];
       state.totalHeight = state.blocks.length * state.estimate;
       state.matches = []; state.matchIndex = -1; state.query = '';
       state.selected = new Set(); state.activeIndex = -1; state.focusIndex = -1; state.lastReportedIndex = -1;
