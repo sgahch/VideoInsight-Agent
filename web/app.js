@@ -257,6 +257,9 @@
     chatSessions: new Map(),
     usedTasks: new Map(),
     historySignature: null,
+    reader: null, // 长稿阅读器实例（按任务加载文档后重建窗口）
+    selectedAnchor: null, // 当前选段锚点（附原文追问/记笔记用）
+    currentDocumentVersion: null, // 当前任务已加载文档的版本
   };
 
   /* ======================================================================
@@ -419,9 +422,12 @@
       const bubble = appendBubble(message.role === "assistant" ? "agent" : "user",
         interrupted ? `${message.content}\n\n生成已中断。` : message.content,
         { error: interrupted });
-      if (message.role === "assistant") window.VideoEvidence?.decorate(bubble,message.sources,{taskId,onSeek:(seconds)=>{
-        if(state.currentTask?.task_id===taskId) seekTranscript(seconds);
-      }});
+      if (message.role === "assistant") window.VideoEvidence?.decorate(bubble,message.sources,{
+        taskId,
+        documentVersion: state.currentDocumentVersion || undefined,
+        onSeek:(seconds)=>{ if(state.currentTask?.task_id===taskId) seekTranscript(seconds); },
+        onLocate:(anchor)=>{ if(state.currentTask?.task_id===taskId) locateEvidence(anchor); },
+      });
     }
   }
 
@@ -798,11 +804,107 @@
     return hours ? `${hours}:${String(minutes).padStart(2, "0")}:${String(remainder).padStart(2, "0")}` : `${minutes}:${String(remainder).padStart(2, "0")}`;
   }
 
+  /** 创建（或返回已有）长稿阅读器；任务切换时 load 新文档即完成状态重置。 */
+  function ensureReader() {
+    if (state.reader || !window.VideoReader || !els.transcriptOutput) return state.reader;
+    state.reader = window.VideoReader.create({
+      root: els.transcriptOutput,
+      scrollRoot: window,
+      media: () => {
+        if (els.mediaVideo && !els.mediaVideo.hidden) return els.mediaVideo;
+        if (els.mediaAudio && !els.mediaAudio.hidden) return els.mediaAudio;
+        return null;
+      },
+      onSelection: (anchor) => { state.selectedAnchor = anchor; },
+      onFollowChange: (enabled) => {
+        const button = document.getElementById("transcriptFollowBtn");
+        if (button) button.setAttribute("aria-pressed", String(enabled));
+      },
+    });
+    return state.reader;
+  }
+
+  /** 把原文标签页激活（供引用定位切回原文时使用）。 */
+  function activateTranscriptTab() {
+    const tab = document.querySelector('.tab-btn[data-target="transcriptOutput"]');
+    if (!tab) return;
+    if (!tab.classList.contains("active")) tab.click();
+    ensureReader()?.refresh();
+  }
+
+  /** 引用「定位原文」：切回原文标签并滚动到锚定块，不改变播放状态。 */
+  function locateEvidence(anchor) {
+    window.readingWorkspace?.setPane("read");
+    activateTranscriptTab();
+    ensureReader()?.locate(anchor);
+  }
+
+  function buildTranscriptSearchControls() {
+    const toolbar = els.transcriptToolbar;
+    if (!toolbar || document.getElementById("transcriptSearch")) return;
+    const group = document.createElement("div");
+    group.className = "transcript-search";
+    const input = document.createElement("input");
+    input.type = "search";
+    input.id = "transcriptSearch";
+    input.className = "transcript-search-input";
+    input.placeholder = "搜索原文（字面匹配）";
+    input.setAttribute("aria-label", "搜索原文");
+    const count = document.createElement("span");
+    count.id = "transcriptMatchCount";
+    count.className = "transcript-match-count";
+    count.setAttribute("aria-live", "polite");
+    count.textContent = "";
+    const prev = document.createElement("button");
+    prev.type = "button"; prev.className = "mini-btn"; prev.id = "transcriptPrevMatch"; prev.textContent = "上一处";
+    const next = document.createElement("button");
+    next.type = "button"; next.className = "mini-btn"; next.id = "transcriptNextMatch"; next.textContent = "下一处";
+    const follow = document.createElement("button");
+    follow.type = "button"; follow.className = "mini-btn"; follow.id = "transcriptFollowBtn";
+    follow.textContent = "跟随播放"; follow.setAttribute("aria-pressed", "false");
+    follow.title = "播放时自动滚动到当前片段；手动滚动或搜索后暂停跟随";
+    group.append(input, count, prev, next, follow);
+    toolbar.insertBefore(group, toolbar.querySelector(".transcript-toolbar-actions"));
+    input.addEventListener("input", () => {
+      const reader = ensureReader();
+      if (!reader) return;
+      const result = reader.search(input.value);
+      count.textContent = result.matches.length
+        ? `${Math.min(result.index + 1, result.matches.length)}/${result.matches.length}`
+        : (input.value ? "无匹配" : "");
+    });
+    prev.addEventListener("click", () => ensureReader()?.nextMatch(-1));
+    next.addEventListener("click", () => ensureReader()?.nextMatch(1));
+    follow.addEventListener("click", () => {
+      const reader = ensureReader();
+      if (!reader) return;
+      reader.setFollowing(follow.getAttribute("aria-pressed") !== "true");
+    });
+  }
+
+  /** 播放器折叠开关：只收起播放元素，媒体下载入口保持可用。 */
+  function buildMediaCollapse() {
+    const panel = els.mediaPanel;
+    if (!panel || document.getElementById("mediaCollapseBtn")) return;
+    const actions = panel.querySelector(".media-actions");
+    if (!actions) return;
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "mini-btn";
+    button.id = "mediaCollapseBtn";
+    button.textContent = "收起播放器";
+    button.addEventListener("click", () => {
+      const collapsed = panel.classList.toggle("is-collapsed");
+      button.textContent = collapsed ? "展开播放器" : "收起播放器";
+    });
+    actions.append(button);
+  }
+
   function seekTranscript(seconds) {
     const media = els.mediaVideo.hidden ? els.mediaAudio : els.mediaVideo;
     if (!media.hidden && Number.isFinite(seconds) && media.duration) {
       media.currentTime = Math.min(seconds, media.duration);
-      media.play().catch(() => {});
+      // 只定位，不自动播放：保持当前播放／暂停状态。
     }
   }
 
@@ -967,7 +1069,9 @@
       const epoch=accountStateEpoch,key=`${epoch}:${task.task_id}:${task.document.version}`;
       const doc=readingDocuments.get(key);
       if(doc){
-        const text=doc.blocks.map(b=>b.start===null?b.text:`[${b.start}-${b.end}] ${b.text}`).join('\n');
+        const reader=ensureReader();
+        if(reader){ reader.load(doc); state.transcriptText=reader.getText(); state.currentDocumentVersion=doc.document_version; syncTranscriptToolbar(); }
+        const text=state.transcriptText || doc.blocks.map(b=>b.text).join('\n');
         task={...task,result:{...task.result,transcript:text}};
       }else{
         const currentId=task.task_id;
@@ -994,6 +1098,8 @@
       els.chatInput.value = "";
       state.transcriptText = "";
       state.summaryText = "";
+      state.selectedAnchor = null;
+      state.reader?.load({ task_id: task.task_id, document_version: "", blocks: [] });
       renderTranscript("");
       els.commentsOutput.textContent = "暂无观众评论";
       els.copyActionMessage.hidden = true;
@@ -1005,6 +1111,7 @@
     if(regenerateButton) regenerateButton.disabled=!(task.result?.transcript && (task.status==="succeeded" || (task.status==="failed" && task.result?.diagnostics?.transcript_complete===true)));
     state.currentTaskId = task.task_id;
     state.renderedTaskId = task.task_id;
+    if (switched && task.view === "reading" && task.document?.available) activateTranscriptTab();
     renderUsedBadge();
     queueView?.onTask(task);
     rememberTask(task.task_id);
@@ -1061,7 +1168,7 @@
         els.summaryOutput.innerHTML = renderMarkdown(output);
       }
       const transcript = String(task.result.transcript || "");
-      if ((task.view!=='reading'||task.result.transcript!==undefined) && transcript !== state.transcriptText) renderTranscript(transcript);
+      if (task.view!=='reading' && transcript !== state.transcriptText) renderTranscript(transcript);
       if (switched || previous?.status !== task.status || previous?.result?.comments !== task.result.comments) {
         renderComments(task);
       }
@@ -2340,9 +2447,12 @@
       if (!thinking.isConnected || chatEpoch!==accountStateEpoch) return;
       thinking.classList.remove("is-thinking");
       thinking.innerHTML = renderMarkdown(answer);
-      window.VideoEvidence?.decorate(thinking,reply.sources,{taskId:task.task_id,onSeek:(seconds)=>{
-        if(state.currentTask?.task_id===task.task_id) seekTranscript(seconds);
-      }});
+      window.VideoEvidence?.decorate(thinking,reply.sources,{
+        taskId:task.task_id,
+        documentVersion: state.currentDocumentVersion || undefined,
+        onSeek:(seconds)=>{ if(state.currentTask?.task_id===task.task_id) seekTranscript(seconds); },
+        onLocate:(anchor)=>{ if(state.currentTask?.task_id===task.task_id) locateEvidence(anchor); },
+      });
       if(reply.invalidCitations?.length) {
         const warning=document.createElement("p"); warning.className="evidence-warning";
         warning.textContent="部分引用编号未通过来源校验，请展开原文核对。"; thinking.append(warning);
@@ -3012,6 +3122,8 @@
     bindResultActions();
     bindSidebarNav();
     bindDropZone();
+    buildTranscriptSearchControls();
+    buildMediaCollapse();
 
     els.refreshHistory.addEventListener("click", loadHistory);
 

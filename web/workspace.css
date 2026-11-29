@@ -12,3 +12,27 @@ body.reading-workspace{--bg:#f9f9f3;--surface:#fffef9;--surface-hover:#edf2e6;--
 @media(max-width:1023px){.reading-workspace .app-layout{display:block}.reading-workspace .notion-sidebar{height:auto;position:static;width:100%;padding:14px 20px;border:0;border-bottom:1px solid #dce3d3;display:flex;flex-direction:row;align-items:center;justify-content:space-between;gap:12px}.reading-workspace .notion-sidebar nav{display:flex;gap:6px}.reading-workspace .sidebar-nav-item{font-size:12px;white-space:nowrap;padding:8px}.reading-workspace .brand-header{padding:0}.reading-workspace .brand-status,.reading-workspace .sidebar-section-title,.reading-workspace .history-sidebar-section,.reading-workspace .brand-logo,.reading-workspace .notion-sidebar>#accountSecurity,.reading-workspace .notion-sidebar>#accountLogout{display:none}.reading-workspace .main-canvas{padding:20px}.reading-layout{display:block}.reading-inspector{border:0;padding:0}.mobile-reading-tabs{display:flex;gap:8px;margin-bottom:20px}.mobile-reading-tabs button{flex:1;padding:10px}.reading-workspace[data-reader-pane="read"] .reading-inspector{display:none}.reading-workspace:not([data-reader-pane="read"]) .reading-article{display:none}.reading-workspace #agent{position:static}.reading-workspace .agent-messages-container{max-height:none;overflow:visible}.reading-workspace .workspace-grid{grid-template-columns:1fr}.reading-workspace .chat-input-bar{position:sticky;bottom:env(safe-area-inset-bottom,0);background:#fbfcf6}.workspace-settings{padding:20px}}
 @media(max-width:600px){.reading-workspace .main-canvas{padding:16px}.reading-workspace .brand-title{font-size:14px}.reading-workspace .notion-sidebar{padding:12px 14px}.import-hero{padding:23px 0 15px}.import-hero h1{font-size:26px}.import-hero p{font-size:12px}.reading-workspace .task-detail-header h1{font-size:23px}.reading-workspace .queue-metrics{gap:14px;flex-wrap:wrap}.reading-workspace .queue-task-row{padding:13px 11px}.reading-workspace .queue-heading-actions{gap:9px}.reading-workspace .queue-search-form{width:100%}.reading-workspace .queue-task-meta{overflow-wrap:anywhere}.reading-workspace .result-bar-actions{width:100%}.reading-workspace .media-player{max-height:210px}.reading-workspace .media-actions{font-size:12px}.reading-workspace .agent-chat-header{flex-wrap:wrap}.workspace-settings{width:100%;max-width:none;height:100dvh;max-height:100dvh;margin:0;border:0;border-radius:0}.reading-workspace .form-grid{grid-template-columns:1fr}.reading-workspace .result-bar{align-items:flex-start}.reading-workspace .drop-zone{padding:20px 12px}}
 @media(prefers-reduced-motion:reduce){.reading-workspace *{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
+
+/* ---------- T4 长稿阅读器 ---------- */
+.reading-workspace .reader-block{position:relative;padding:13px 8px 13px 12px;border-bottom:1px solid #e3e8d9;font-size:15px;line-height:1.8;color:#3c5433}
+.reading-workspace .reader-block:hover{background:#f4f7ee}
+.reading-workspace .reader-text{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}
+.reading-workspace .reader-time{display:inline-block;margin:0 0 6px;padding:0;border:0;background:none;font-size:12px;color:#587748;cursor:pointer}
+.reading-workspace .reader-time:hover{text-decoration:underline}
+.reading-workspace .reader-select{position:absolute;top:10px;right:6px;padding:4px 9px;font-size:12px;border:1px solid #c6d4bc;border-radius:6px;background:#f6f8f1;color:#4c663e;cursor:pointer}
+.reading-workspace .reader-block.reader-selected{background:#e9f0df;border-left:3px solid #52764a;border-radius:4px}
+.reading-workspace .reader-block.reader-active{background:#f2f6ea}
+.reading-workspace .reader-block.reader-located{box-shadow:inset 0 0 0 2px #78986a;border-radius:6px}
+.reading-workspace .reader-search-hit{background:#ffe9a8;border-radius:3px;padding:0 1px}
+.reading-workspace .reader-search-hit.reader-search-current{background:#f5c14e;outline:2px solid #b68a1f}
+.reading-workspace .reader-spacer{line-height:0}
+.reading-workspace .transcript-toolbar{flex-wrap:wrap;gap:10px}
+.reading-workspace .transcript-search{display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:1;min-width:220px}
+.reading-workspace .transcript-search-input{min-width:180px;flex:1;padding:7px 10px;border:1px solid #c6d4bc;border-radius:7px;font-size:13px;background:#fbfcf6}
+.reading-workspace .transcript-match-count{font-size:12px;color:#6b7c60;min-width:52px}
+.reading-workspace #transcriptFollowBtn[aria-pressed="true"]{background:#dfe8d4;color:#365b2d;border-color:#b3c8a4}
+.reading-workspace .evidence-source p{white-space:pre-wrap;font-size:12px}
+.reading-workspace .evidence-actions{display:inline-flex;gap:8px;flex-wrap:wrap;align-items:center}
+.reading-workspace .evidence-note{font-size:12px;color:#8a6d3b}
+.reading-workspace .media-panel.is-collapsed .media-player{display:none}
+@media(max-width:600px){.reading-workspace .reader-select{position:static;margin:6px 0 0}}

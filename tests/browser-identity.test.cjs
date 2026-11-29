@@ -366,7 +366,7 @@ for (const storageFailure of ["getItem", "setItem"]) {
 
     assert.deepEqual(browser.requests.filter(({ path }) => /^\/(uploads|tasks)/.test(path)).map(({ path }) => path), [
       "/uploads/config", "/uploads", "/uploads/" + uploadId + "/chunks/0", "/uploads/" + uploadId + "/complete",
-      "/tasks/" + uploadId + "/events", "/tasks/" + uploadId,
+      "/tasks/" + uploadId + "/events?view=reading", "/tasks/" + uploadId + "?view=reading",
     ]);
     const ids = new Set(browser.requests.map(({ headers }) => headers.get("X-Client-Id")));
     assert.equal(ids.size, 1);

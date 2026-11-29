@@ -193,7 +193,7 @@ assert full_response.json()['result']['transcript'] == result.transcript
 
 **Interfaces:** Consumes TaskDocument、Task 1 workspace。Produces `VideoReader.create({root,scrollRoot,media,onSelection,onActiveBlock}) -> {load(document),getText(),search(query),nextMatch(delta),locate(anchor,{seekMedia:false}),setFollowing(bool),setScrollRoot(Window|HTMLElement),dispose()}`。`onSelection` 返回当前块 DocumentAnchor，`onActiveBlock` 返回 `{block_id,seconds}`。`VideoEvidence.decorate` 增加 `onLocate(anchor)`，保留旧 `onSeek(seconds)`；legacy 源无可验证锚点时不触发定位。
 
-- [ ] **Step 1: 写失败测试 [RF3/RF5]。** 全文搜索安全处理 `<img>`、`[.*]`、emoji 和跨窗口命中，空查询清除；10000 块首屏 ≤100，定位尾块后目标可见；原文拼接不受窗口影响。没有播放时间时只定位文本；定位保留播放／暂停状态；手动滚动或搜索停止跟随。严格完整方括号引用，旧源无版本只展开快照，刷新历史重算无效引用提示。
+- [x] **Step 1: 写失败测试 [RF3/RF5]。** 全文搜索安全处理 `<img>`、`[.*]`、emoji 和跨窗口命中，空查询清除；10000 块首屏 ≤100，定位尾块后目标可见；原文拼接不受窗口影响。没有播放时间时只定位文本；定位保留播放／暂停状态；手动滚动或搜索停止跟随。严格完整方括号引用，旧源无版本只展开快照，刷新历史重算无效引用提示。
 
 ```javascript
 assert.equal(reader.getText(), document.blocks.map(b=>b.text).join('\n'));
@@ -203,11 +203,11 @@ assert.equal(media.playCalls, 0);
 assert.equal(legacySourceLocateCalls, 0);
 ```
 
-- [ ] **Step 2: 运行失败测试。** `node --test tests/reader.test.cjs tests/evidence.test.cjs`；浏览器登记 `reader` 检查，尾块和真实 WAV seek/paused 检查应先失败。
-- [ ] **Step 3: 实现 reader。** 内存持完整文档，搜索结果索引用完整字符串和块 ID，安全 mark 节点高亮。高度缓存加前／后占位实现 ≤100 块窗口，以 ResizeObserver 修正变高并保留当前视觉锚点；搜索／引用把目标加入窗口后滚动。桌面监听内容滚动区，窄屏使用 window；不在手机上额外创建全文固定高度滚动框。整块操作用真实按钮，不把正文点击绑定为播放动作。
-- [ ] **Step 4: 集成媒体和每轮引用。** 取消 `seekTranscript` 里的自动 play；播放器可折叠，音频替代和缺媒体状态沿现有能力。引用先展开，再分别定位原文／播放；匹配 task/version/block 才可定位。更新 normalize 使当前源保留元数据，旧缓存不猜锚点；旧 onSeek 仍可兼容调用。切换任务销毁监听器和观察器。
-- [ ] **Step 5: 验证。** Node 专项、Ego `reader` 和此前检查通过，覆盖高度变化、尾部、缺媒体和无时间戳。
-- [ ] **Step 6: 提交。** `feat: add bounded transcript reader and source navigation`。
+- [x] **Step 2: 运行失败测试。** `node --test tests/reader.test.cjs tests/evidence.test.cjs`；浏览器登记 `reader` 检查，尾块和真实 WAV seek/paused 检查应先失败。
+- [x] **Step 3: 实现 reader。** 内存持完整文档，搜索结果索引用完整字符串和块 ID，安全 mark 节点高亮。高度缓存加前／后占位实现 ≤100 块窗口，以 ResizeObserver 修正变高并保留当前视觉锚点；搜索／引用把目标加入窗口后滚动。桌面监听内容滚动区，窄屏使用 window；不在手机上额外创建全文固定高度滚动框。整块操作用真实按钮，不把正文点击绑定为播放动作。
+- [x] **Step 4: 集成媒体和每轮引用。** 取消 `seekTranscript` 里的自动 play；播放器可折叠，音频替代和缺媒体状态沿现有能力。引用先展开，再分别定位原文／播放；匹配 task/version/block 才可定位。更新 normalize 使当前源保留元数据，旧缓存不猜锚点；旧 onSeek 仍可兼容调用。切换任务销毁监听器和观察器。
+- [x] **Step 5: 验证。** Node 专项（16 passed）、Ego `reader` 和此前检查通过（shell,import,document-transport,reader），覆盖高度变化、尾部、缺媒体和无时间戳；Python 专项 47 passed。
+- [x] **Step 6: 提交。** `feat: add bounded transcript reader and source navigation`。
 
 ### Task 5: 附原文追问与异步隔离
 
