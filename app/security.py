@@ -86,7 +86,7 @@ async def auth_middleware(request: Request, call_next) -> Response:
     expected = settings.auth_token
     account_enabled = login_required()
     account = session_account(request)
-    if account_enabled and (request.url.path in {"/", "/comments", "/account"} or request.url.path.startswith("/view/")) and not account:
+    if account_enabled and (request.url.path in {"/", "/notes", "/comments", "/account"} or request.url.path.startswith("/view/")) and not account:
         return RedirectResponse("/login", status_code=303)
     if expected is None and not account_enabled:
         return await call_next(request)

@@ -1,0 +1,30 @@
+/* 笔记工作台：编辑弹层与全局/本片列表。由 notes.js 渲染，工作台根类限定。 */
+.reading-workspace #notesView{display:none;max-width:860px;margin:0 auto}
+.reading-workspace[data-view="notes"] #notesView{display:block}
+.reading-workspace[data-view="notes"] #queueDashboard,
+.reading-workspace[data-view="notes"] #importHero,
+.reading-workspace[data-view="notes"] .workspace-grid{display:none}
+
+.reading-workspace .notes-header{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:18px 0 14px;border-bottom:1px solid #dce3d3}
+.reading-workspace .notes-header h2{margin:0;font-family:Georgia,'SimSun',serif;font-size:24px;color:#3c5b34}
+.reading-workspace .notes-header input[type="search"]{flex:1;min-width:200px;padding:8px 12px;border:1px solid #c6d4bc;border-radius:7px;font-size:13px;background:#fbfcf6}
+.reading-workspace .notes-list{display:flex;flex-direction:column;gap:10px;padding:14px 0}
+.reading-workspace .notes-row{display:flex;justify-content:space-between;gap:14px;align-items:flex-start;padding:13px 15px;border:1px solid #dce3d3;border-radius:9px;background:#fbfcf6}
+.reading-workspace .notes-row h3{margin:0 0 5px;font-size:15px;color:#3c5433}
+.reading-workspace .notes-row-meta{margin:0;font-size:12px;color:#74856a;line-height:1.6}
+.reading-workspace .notes-row-actions{display:flex;gap:7px;flex-wrap:wrap;flex-shrink:0}
+.reading-workspace .notes-list-status{font-size:13px;color:#74856a;padding:8px 2px}
+.reading-workspace #notesMoreBtn{margin:6px auto 20px;display:block}
+
+.note-editor-dialog{width:min(620px,94vw);max-height:88vh;overflow:auto;padding:22px;border:1px solid #cdd9c2;border-radius:14px;background:#fbfcf6;color:#344d2c}
+.note-editor-dialog::backdrop{background:#17301d60;backdrop-filter:blur(3px)}
+.note-editor-dialog label{display:block;font-size:13px;color:#5c7450;margin:12px 0 5px}
+.note-editor-dialog input[type="text"],.note-editor-dialog input:not([type]),.note-editor-dialog #noteTitle{width:100%;padding:8px 10px;border:1px solid #c6d4bc;border-radius:7px;font-size:14px}
+.note-editor-dialog textarea{width:100%;min-height:150px;padding:10px;border:1px solid #c6d4bc;border-radius:7px;font-size:15px;line-height:1.8;resize:vertical}
+.note-editor-dialog .note-counter{display:block;font-size:11px;color:#8a9a7f;text-align:right;margin-top:3px}
+.note-editor-dialog .note-quote{margin:10px 0;padding:10px 12px;border-left:3px solid #b3c8a4;background:#f0f4e7;font-size:12px;color:#47623d;line-height:1.7;max-height:150px;overflow:auto}
+.note-editor-dialog .note-quote-block{margin:0 0 7px;white-space:pre-wrap;overflow-wrap:anywhere}
+.note-editor-dialog .note-quote-answer{font-style:italic;color:#6b7c60}
+.note-editor-dialog .note-quote-hint{color:#8a9a7f;margin:0}
+.note-editor-dialog .note-save-status{min-height:18px;font-size:12px;color:#8a6d3b;margin:8px 0}
+.note-editor-dialog .btn,.note-editor-dialog .btn-secondary{margin-right:9px}

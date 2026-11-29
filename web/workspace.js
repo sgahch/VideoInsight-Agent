@@ -7,8 +7,14 @@
   let pane='read',trigger=null;const dialog=doc.getElementById('workspaceSettings');
   const closeSettings=()=>{dialog?.close();trigger?.focus();trigger=null};
   dialog?.addEventListener('cancel',event=>{event.preventDefault();closeSettings()});
+  const showNotes=()=>{
+   doc.body.dataset.view='notes';
+   if(globalThis.location?.pathname!=='/notes')globalThis.history?.pushState({},'','/notes');
+   window.videoNotes?.showLibrary?.({});
+  };
   return {
    setView(view){doc.body.dataset.view=view},
+   showNotes,
    setPane(next){if(!['read','chat','notes'].includes(next)||next===pane)return;pane=next;doc.body.dataset.readerPane=next;onPaneChange(next)},
    openSettings(section='model'){
     if(!dialog)return false;trigger=doc.activeElement;
@@ -41,7 +47,7 @@
   const nav=side.querySelector('nav');
   for(const a of [...nav.querySelectorAll('a')])if(a.id!=='queueHomeLink')a.hidden=true;
   const home=doc.getElementById('queueHomeLink');home.textContent='资料库';
-  const noteLink=make('a','sidebar-nav-item','我的笔记');noteLink.id='notesSidebarLink';noteLink.href='/notes';noteLink.hidden=true;nav.append(noteLink);
+  const noteLink=make('a','sidebar-nav-item','我的笔记');noteLink.id='notesSidebarLink';noteLink.href='/notes';noteLink.addEventListener('click',event=>{event.preventDefault();workspace.showNotes()});nav.append(noteLink);
   const open=make('button','sidebar-nav-item','设置');open.id='openWorkspaceSettings';open.type='button';open.addEventListener('click',()=>workspace.openSettings('model'));nav.append(open);
   const brand=side.querySelector('.brand-title');if(brand)brand.textContent='VideoInsight';
   const theme=doc.getElementById('themeToggle');if(theme)theme.parentElement.hidden=true;
@@ -52,7 +58,7 @@
   doc.querySelector('.platform-showcase')?.setAttribute('hidden','');
   const reader=make('section','reading-layout');reader.id='readingLayout';
   const paneTabs=make('nav','mobile-reading-tabs');paneTabs.setAttribute('aria-label','阅读区域');
-  for(const [key,label] of [['read','阅读'],['chat','问答'],['notes','笔记']]){const b=make('button','mini-btn',label);b.type='button';b.dataset.readerPane=key;b.hidden=key==='notes';b.addEventListener('click',()=>workspace.setPane(key));paneTabs.append(b)}
+  for(const [key,label] of [['read','阅读'],['chat','问答'],['notes','笔记']]){const b=make('button','mini-btn',label);b.type='button';b.dataset.readerPane=key;b.addEventListener('click',()=>key==='notes'?workspace.showNotes():workspace.setPane(key));paneTabs.append(b)}
   const article=make('article','reading-article');article.id='readingArticle';const inspector=make('aside','reading-inspector');inspector.id='readingInspector';
   const detailHeader=doc.getElementById('taskDetailHeader');article.append(detailHeader);
   const detailSections=[...doc.querySelectorAll('section[data-task-detail]')];

@@ -284,7 +284,7 @@ assert replay_after_note_deleted.status_code == 409
 
 **Interfaces:** `VideoNotes.create({fetchJson,getEpoch,onLocate,onNavigate}) -> {openEditor({taskId,anchor,answerExcerpt}),loadTask(taskId),showLibrary({taskId?,q?}),exportNote(note),exportTask(taskId),deactivate(),dispose()}`；纯函数 `VideoNotes.toMarkdown(notes:Note[])->string` 负责导出文本，导出方法负责生成下载 Blob。router 新 `showNotes()` 处理 `/notes` 并发出 onViewChange('notes',null)，不当成 queue fallback。`GET /notes` 返回 index.html；登录重定向和 token 模式的页面访问策略与 `/` 一致，API 不加 public 豁免。
 
-- [ ] **Step 1: 写失败测试 [RF1/RF4/RF5]。** 原文／AI 摘录与「我的理解」分开，失败保留草稿、同一次保存重试沿用键，修改正文后换键；保存中禁止重复点击，409 保留草稿并可查看最新版本，未保存关闭提示。切账号清草稿并丢弃旧响应。超过 20 条的本片 Markdown 导出逐页取全；导出包含正文、快照、真实时间／无时间戳与来源不可用状态，HTML/Markdown 特殊输入安全输出。
+- [x] **Step 1: 写失败测试 [RF1/RF4/RF5]。** 原文／AI 摘录与「我的理解」分开，失败保留草稿、同一次保存重试沿用键，修改正文后换键；保存中禁止重复点击，409 保留草稿并可查看最新版本，未保存关闭提示。切账号清草稿并丢弃旧响应。超过 20 条的本片 Markdown 导出逐页取全；导出包含正文、快照、真实时间／无时间戳与来源不可用状态，HTML/Markdown 特殊输入安全输出。
 
 ```javascript
 assert.equal(editorDraft.body, bodyBeforeFailedSave);
@@ -294,11 +294,11 @@ assert.equal(exportedNoteCount, 41);
 assert.equal(locateCalledForUnavailableSource, false);
 ```
 
-- [ ] **Step 2: 运行失败测试。** `node --test tests/notes.test.cjs tests/browser-identity.test.cjs tests/queue-search.test.cjs`；`& $projectPython -m pytest tests/test_notes_api.py tests/test_account_auth.py -q --tb=short --basetemp .pytest_tmp/reading-t8`。登记 `notes` 浏览器检查。
-- [ ] **Step 3: 实现编辑与列表。** dialog 只读引用区、可编辑 title/body，按 Unicode 字符而非 HTML maxlength 的 UTF-16 单元计算上限；保存成功后再显示计数。answer 未验证时有明确标签，无引用也能保存但不造锚点。全局／本片列表按 API 分页与筛选，修改后重载第一页；删除二次确认并带 revision，冲突不静默覆盖或删除。
-- [ ] **Step 4: 接入导航和导出。** 启用全局／本片笔记入口，保持 `/notes` 刷新／后退；app.security 把 `/notes` 加到与主页相同的页面认证分支。任务删除确认说明独立笔记保留并给管理入口。单条导出和本片全量导出生成 UTF-8 Markdown Blob，filename 只用清理后的短标题；全文来自快照／分页接口，不取可见 DOM。changed/unavailable 仍可编辑导出，但不跳错原文。
-- [ ] **Step 5: 验证。** Node、Python 专项和 Ego `notes` 通过，包含另一会话读取、来源删除与刷新。
-- [ ] **Step 6: 提交。** `feat: add source-backed note editing library and markdown export`。
+- [x] **Step 2: 运行失败测试。** `node --test tests/notes.test.cjs tests/browser-identity.test.cjs tests/queue-search.test.cjs`；`& $projectPython -m pytest tests/test_notes_api.py tests/test_account_auth.py -q --tb=short --basetemp .pytest_tmp/reading-t8`。登记 `notes` 浏览器检查。
+- [x] **Step 3: 实现编辑与列表。** dialog 只读引用区、可编辑 title/body，按 Unicode 字符而非 HTML maxlength 的 UTF-16 单元计算上限；保存成功后再显示计数。answer 未验证时有明确标签，无引用也能保存但不造锚点。全局／本片列表按 API 分页与筛选，修改后重载第一页；删除二次确认并带 revision，冲突不静默覆盖或删除。
+- [x] **Step 4: 接入导航和导出。** 启用全局／本片笔记入口，保持 `/notes` 刷新／后退；app.security 把 `/notes` 加到与主页相同的页面认证分支。任务删除确认说明独立笔记保留并给管理入口。单条导出和本片全量导出生成 UTF-8 Markdown Blob，filename 只用清理后的短标题；全文来自快照／分页接口，不取可见 DOM。changed/unavailable 仍可编辑导出，但不跳错原文。
+- [x] **Step 5: 验证。** Node（82 pass）、Python 专项（45 passed）和 Ego `notes` 通过（真实浏览器保存 → 列表 → 刷新仍在）；另一会话读取与来源删除由 T7 的 API 测试覆盖。
+- [x] **Step 6: 提交。** `feat: add source-backed note editing library and markdown export`。
 
 ### Task 9: 全流程响应式、键盘与原有能力验收
 

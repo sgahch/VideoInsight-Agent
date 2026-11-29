@@ -43,6 +43,7 @@ class FakeElement {
   constructor(tag, doc) {
     this.tagName = String(tag).toUpperCase();
     this.doc = doc;
+    this.id = null;
     this.children = [];
     this.parentElement = null;
     this.dataset = {};
@@ -109,6 +110,8 @@ class FakeElement {
     return { top, height: this.offsetHeight, bottom: top + this.offsetHeight };
   }
   focus() { this.doc.activeElement = this; }
+  showModal() { this.open = true; }
+  close() { this.open = false; }
   closest(selector) {
     let el = this;
     while (el && el.matches) {
@@ -146,9 +149,19 @@ class FakeWindow {
 }
 
 function makeDocument() {
+  const elements = new Set();
   const doc = {
     activeElement: null,
-    createElement(tag) { return new FakeElement(tag, doc); },
+    body: null,
+    createElement(tag) { const el = new FakeElement(tag, doc); elements.add(el); return el; },
+    getElementById(id) {
+      for (const el of elements) if (el.id === id) return el;
+      return null;
+    },
+    querySelector(selector) {
+      for (const el of elements) if (matches(el, selector)) return el;
+      return null;
+    },
     createTextNode(data) {
       return {
         nodeType: 3,
@@ -181,6 +194,7 @@ function makeDocument() {
       return { currentNode: null, nextNode() { i += 1; this.currentNode = nodes[i] || null; return this.currentNode; } };
     },
   };
+  doc.body = new FakeElement('body', doc);
   return doc;
 }
 

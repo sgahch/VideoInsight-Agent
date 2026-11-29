@@ -307,6 +307,7 @@
       }
 
       function route() {
+        if (location.pathname === "/notes") { options.onViewChange?.("notes", null); return; }
         const match = location.pathname.match(/^\/view\/([a-zA-Z0-9_-]+)\/?$/);
         if (match) options.openTask(decodeURIComponent(match[1]));
         else showHome(false);

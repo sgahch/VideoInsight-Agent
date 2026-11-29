@@ -285,6 +285,11 @@ def web_app() -> FileResponse:
     return FileResponse(WEB_DIR / "index.html")
 
 
+@app.get("/notes", include_in_schema=False)
+def notes_page() -> FileResponse:
+    return FileResponse(WEB_DIR / "index.html")
+
+
 @app.get("/view/{task_id}", include_in_schema=False)
 def task_view(task_id: str) -> FileResponse:
     return FileResponse(WEB_DIR / "index.html")

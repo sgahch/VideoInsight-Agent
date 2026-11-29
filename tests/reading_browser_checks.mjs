@@ -162,5 +162,29 @@ export const checks = {
   await page.waitForTimeout(1200);
   const hidden=await page.evaluate(()=>document.querySelector('#restoreReadingBanner').hidden);
   assert.ok(hidden,'未读过的任务不应出现恢复提示');
+ },
+ async notes(page,fixture){
+  await page.goto(fixture.base_url);
+  await page.evaluate(()=>localStorage.setItem('videoinsight_client_id','reading-browser'));
+  await page.goto(fixture.base_url+'/view/'+fixture.tasks.timed);
+  await page.waitForFunction(()=>document.querySelectorAll('#transcriptOutput .reader-block').length>0,undefined,{timeout:15000});
+  await page.evaluate(()=>document.querySelector('#transcriptOutput .reader-select').click());
+  await page.waitForFunction(()=>!document.querySelector('#chatFocusCard').hidden,undefined,{timeout:5000});
+  await page.evaluate(()=>document.querySelector('#noteFromSelectionBtn').click());
+  await page.waitForFunction(()=>document.querySelector('#noteEditorDialog')?.open===true,undefined,{timeout:5000});
+  const quote=await page.evaluate(()=>document.querySelector('#noteQuote').textContent);
+  assert.ok(/\[S\d+\]/.test(quote),'引用区应显示所选块');
+  await page.fill('#noteTitle','Ego 验收笔记');
+  await page.fill('#noteBody','这是一条通过真实浏览器保存的笔记。');
+  await page.evaluate(()=>document.querySelector('#noteSaveBtn').click());
+  await page.waitForFunction(()=>document.querySelector('#noteEditorDialog')?.open!==true,undefined,{timeout:10000});
+  await page.evaluate(()=>document.querySelector('#notesSidebarLink').click());
+  await page.waitForFunction(()=>document.querySelectorAll('.notes-row').length>0,undefined,{timeout:10000});
+  const rows=await page.evaluate(()=>[...document.querySelectorAll('.notes-row h3')].map(h=>h.textContent));
+  assert.ok(rows.includes('Ego 验收笔记'),'我的笔记列表应包含新笔记');
+  await page.goto(fixture.base_url+'/notes');
+  await page.waitForFunction(()=>document.querySelectorAll('.notes-row').length>0,undefined,{timeout:10000});
+  const afterReload=await page.evaluate(()=>[...document.querySelectorAll('.notes-row h3')].map(h=>h.textContent));
+  assert.ok(afterReload.includes('Ego 验收笔记'),'刷新后笔记仍在');
  }
 };

@@ -262,6 +262,8 @@
     currentDocumentVersion: null, // 当前任务已加载文档的版本
     loadedDocumentKey: null, // 已加载文档的 task:version 键，避免轮询快照重复重建 reader
     readingPosition: null, // 阅读位置同步模块实例
+    notes: null, // 笔记模块实例
+    pendingLocate: null, // 从笔记库定位到未打开任务时暂存的锚点
   };
 
   /* ======================================================================
@@ -443,6 +445,13 @@
         retry.addEventListener("click", () => retryChat(taskId));
         bubble.append(retry);
       }
+      const saveNote = document.createElement("button");
+      saveNote.type = "button";
+      saveNote.className = "mini-btn";
+      saveNote.textContent = "保存笔记";
+      saveNote.title = "把这条回答保存为笔记（AI 回答摘录按客户端内容保存）";
+      saveNote.addEventListener("click", () => saveAnswerNote(taskId, message.content, message.sources || []));
+      bubble.append(saveNote);
     }
   }
 
@@ -954,7 +963,23 @@
       updateFocusCard();
       els.chatInput.focus();
     });
-    card.append(label, text, remove);
+    const note = document.createElement("button");
+    note.type = "button";
+    note.id = "noteFromSelectionBtn";
+    note.className = "mini-btn";
+    note.textContent = "记笔记";
+    note.title = "把所选原文块保存为笔记";
+    note.addEventListener("click", () => {
+      const task = state.currentTask;
+      if (!task || !anchor) return;
+      state.notes?.openEditor({
+        taskId: task.task_id,
+        anchor: { document_version: anchor.document_version, block_ids: anchor.block_ids },
+        anchorBlocks: blocks,
+        answerExcerpt: "",
+      });
+    });
+    card.append(label, text, remove, note);
   }
 
   function buildChatFocusCard() {
@@ -1208,6 +1233,12 @@
           syncTranscriptToolbar();
           state.readingPosition?.activate({taskId: task.task_id, epoch: accountStateEpoch, document: doc});
           offerRestorePrompt(task.task_id, doc, accountStateEpoch);
+          if (state.pendingLocate && state.pendingLocate.document_version === doc.document_version) {
+            const anchor = state.pendingLocate;
+            state.pendingLocate = null;
+            activateTranscriptTab();
+            reader.locate(anchor);
+          }
         }
         const text=state.transcriptText || doc.blocks.map(b=>b.text).join('\n');
         task={...task,result:{...task.result,transcript:text}};
@@ -2602,6 +2633,13 @@
         const warning=document.createElement("p"); warning.className="evidence-warning";
         warning.textContent="部分引用编号未通过来源校验，请展开原文核对。"; thinking.append(warning);
       }
+      if (!thinking.querySelector(".save-note-btn")) {
+        const saveNote=document.createElement("button");
+        saveNote.type="button"; saveNote.className="mini-btn save-note-btn"; saveNote.textContent="保存笔记";
+        saveNote.title="把这条回答保存为笔记（AI 回答摘录按客户端内容保存）";
+        saveNote.addEventListener("click",()=>saveAnswerNote(task.task_id, answer, reply.sources || []));
+        thinking.append(saveNote);
+      }
       reply.content = answer.slice(0, 20000);
       saveChatMessages(task.task_id, messages);
       scrollChatToBottom();
@@ -2672,6 +2710,18 @@
     if (target) {
       target.scrollIntoView({ behavior: "smooth", block: "start" });
     }
+  }
+
+  /** 把 AI 回答保存为笔记：取第一个可验证锚点，无锚点也允许保存。 */
+  function saveAnswerNote(taskId, content, sources) {
+    const anchored = (Array.isArray(sources) ? sources : [])
+      .find((s) => s && Array.isArray(s.block_ids) && s.block_ids.length && typeof s.document_version === "string");
+    state.notes?.openEditor({
+      taskId,
+      anchor: anchored ? { document_version: anchored.document_version, block_ids: anchored.block_ids } : null,
+      anchorBlocks: null,
+      answerExcerpt: String(content || "").slice(0, 8000),
+    });
   }
 
   /** 手动重试上一个中断的问题：保留原问题与选段，重新发起一次流式请求。 */
@@ -3296,6 +3346,18 @@
       reader: () => ensureReader(),
       onStatus: (message) => { if (state.currentTaskId) copyFeedback(state.currentTaskId, message); },
     });
+    state.notes = window.VideoNotes?.create({
+      fetchJson,
+      getEpoch: () => accountStateEpoch,
+      onLocate: ({ taskId, anchor }) => {
+        if (state.currentTaskId === taskId) { locateEvidence(anchor); return; }
+        state.pendingLocate = anchor;
+        openHistoryTask(taskId).catch(() => { state.pendingLocate = null; });
+      },
+      onNavigate: (taskId) => { openHistoryTask(taskId).catch(() => {}); },
+      onStatus: (message) => { if (state.currentTaskId) copyFeedback(state.currentTaskId, message); },
+    });
+    if (state.notes) window.videoNotes = state.notes;
     window.addEventListener("pagehide", () => { state.readingPosition?.flush(); });
     const agentHeader = document.getElementById("agent")?.querySelector?.(".agent-chat-header");
     if (agentHeader && typeof agentHeader.querySelector === "function" && !agentHeader.querySelector(".chat-local-note")) {
@@ -3425,7 +3487,10 @@
       try{const full=await fetchJson(`/tasks/${task.task_id}`,{},15000);if(epoch===accountStateEpoch&&state.currentTaskId===task.task_id)els.rawOutput.textContent=JSON.stringify(full,null,2)}catch(error){if(epoch===accountStateEpoch)els.rawOutput.textContent=error.message}
     },{capture:true});
     queueView = window.VideoQueue.create({
-      onViewChange: (view) => window.readingWorkspace?.setView(view),
+      onViewChange: (view) => {
+        window.readingWorkspace?.setView(view);
+        if (view === "notes") state.notes?.showLibrary({});
+      },
       fetchJson,
       openTask: openHistoryTask,
       stopWatching: stopPolling,
