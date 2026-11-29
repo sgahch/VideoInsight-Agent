@@ -1,4 +1,10 @@
 import assert from 'node:assert/strict';
+// 搜索框可能随页面滚出视口，fill 会拒绝；用页面内赋值+input 事件代替。
+const searchIn = (page, text) => page.evaluate((value) => {
+  const input = document.querySelector('#transcriptSearch');
+  input.value = value;
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+}, text);
 export const checks = {
  async shell(page, fixture) {
   await page.goto(fixture.base_url);
@@ -74,19 +80,26 @@ export const checks = {
   await page.goto(fixture.base_url+'/view/'+fixture.tasks.timed);
   await page.waitForFunction(id=>document.querySelector('#taskId')?.textContent===id,fixture.tasks.timed,{timeout:15000});
   await page.waitForFunction(()=>document.querySelectorAll('#transcriptOutput .reader-block').length>0,undefined,{timeout:15000});
+  const first=await page.evaluate(()=>({
+   blocks:document.querySelectorAll('#transcriptOutput .reader-block').length,
+   selects:document.querySelectorAll('#transcriptOutput .reader-select').length,
+  }));
+  assert.ok(first.blocks>=1&&first.blocks<=100,`timed 首屏块数异常: ${first.blocks}`);
+  assert.ok(first.selects>=1,'整块选择必须是真实按钮');
+  // 搜索把尾块带入渲染窗口后再验证时间按钮与不自动播放
+  await searchIn(page, '第40句');
+  await page.waitForFunction(()=>document.querySelector('#transcriptOutput mark')!==null,undefined,{timeout:5000});
   const timed=await page.evaluate(()=>({
    blocks:document.querySelectorAll('#transcriptOutput .reader-block').length,
    times:document.querySelectorAll('#transcriptOutput .reader-time').length,
-   selects:document.querySelectorAll('#transcriptOutput .reader-select').length,
   }));
-  assert.ok(timed.blocks>=2&&timed.blocks<=100,`timed 任务块数异常: ${timed.blocks}`);
+  assert.ok(timed.blocks>=2,'搜索应把尾块加入窗口');
   assert.equal(timed.times,timed.blocks,'每个带时间块应有时间按钮');
-  assert.ok(timed.selects>=1,'整块选择必须是真实按钮');
   await page.evaluate(()=>{const buttons=document.querySelectorAll('#transcriptOutput .reader-time');buttons[buttons.length-1].click();});
   const media=await page.evaluate(()=>{const a=document.querySelector('#mediaAudio');return {paused:a.paused,currentTime:a.currentTime};});
   assert.equal(media.paused,true,'时间定位不能自动播放');
   assert.ok(media.currentTime>10,'时间按钮应真实定位到块起点');
-  await page.fill('#transcriptSearch','停止条件');
+  await searchIn(page, '停止条件');
   const search=await page.evaluate(()=>({count:document.querySelector('#transcriptMatchCount').textContent,marks:document.querySelectorAll('#transcriptOutput mark').length}));
   assert.equal(search.count,'1/1','字面搜索应命中一次');
   assert.ok(search.marks>=1,'命中应高亮');
@@ -95,7 +108,7 @@ export const checks = {
   await page.waitForFunction(()=>document.querySelectorAll('#transcriptOutput .reader-block').length>0,undefined,{timeout:15000});
   const initial=await page.evaluate(()=>document.querySelectorAll('#transcriptOutput .reader-block').length);
   assert.ok(initial>=1&&initial<=100,`长稿首屏块数异常: ${initial}`);
-  await page.fill('#transcriptSearch','第60段');
+  await searchIn(page, '第60段');
   await page.waitForFunction(()=>document.querySelector('#transcriptOutput mark')!==null,undefined,{timeout:5000});
   const tail=await page.evaluate(()=>({
    rendered:document.querySelectorAll('#transcriptOutput .reader-block').length,
@@ -108,7 +121,7 @@ export const checks = {
   const untimed=await page.evaluate(()=>({times:document.querySelectorAll('#transcriptOutput .reader-time').length,blocks:document.querySelectorAll('#transcriptOutput .reader-block').length}));
   assert.equal(untimed.times,0,'无时间戳不得显示时间按钮');
   assert.equal(untimed.blocks,1);
-  await page.fill('#transcriptSearch','工具');
+  await searchIn(page, '工具');
   assert.ok(await page.evaluate(()=>document.querySelectorAll('#transcriptOutput mark').length)>=1,'无时间戳任务仍可定位文本');
   await page.goto(fixture.base_url+'/view/'+fixture.tasks.no_media);
   await page.waitForFunction(()=>document.querySelectorAll('#transcriptOutput .reader-block').length>0,undefined,{timeout:15000});
@@ -145,7 +158,7 @@ export const checks = {
   await page.evaluate(()=>localStorage.setItem('videoinsight_client_id','reading-browser'));
   await page.goto(fixture.base_url+'/view/'+fixture.tasks.timed);
   await page.waitForFunction(()=>document.querySelectorAll('#transcriptOutput .reader-block').length>0,undefined,{timeout:15000});
-  await page.fill('#transcriptSearch','第40句');
+  await searchIn(page, '第40句');
   await page.waitForFunction(()=>document.querySelector('#transcriptOutput mark')!==null,undefined,{timeout:5000});
   await page.waitForTimeout(5600);
   await page.goto(fixture.base_url+'/view/'+fixture.tasks.timed);
