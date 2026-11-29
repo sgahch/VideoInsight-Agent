@@ -64,7 +64,8 @@
                     download = defaultDownload, confirm = (message) => globalThis.confirm?.(message) ?? false } = {}) {
     const state = { epoch: getEpoch(), taskFilter: null, query: '', cursor: null,
                     dirty: false, saving: false, mode: 'create', note: null,
-                    currentKey: null, lastSavedContent: null, disposed: false };
+                    currentKey: null, lastSavedContent: null, disposed: false,
+                    confirmDiscard: false };
 
     function root() {
       let container = doc.getElementById('notesView');
@@ -114,13 +115,23 @@
       cancel.textContent = '取消';
       dialog.append(titleLabel, title, titleCount, quote, bodyLabel, body, bodyCount, status, save, cancel);
       doc.body.append(dialog);
-      const markDirty = () => { state.dirty = true; syncCounters(); };
+      const markDirty = () => { state.dirty = true; state.confirmDiscard = false; syncCounters(); };
       title.addEventListener('input', markDirty);
       body.addEventListener('input', markDirty);
       save.addEventListener('click', () => void saveDraft());
       cancel.addEventListener('click', () => closeEditor());
+      let escapeHandled = false;
+      dialog.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          escapeHandled = true;
+          closeEditor();
+          setTimeout(() => { escapeHandled = false; }, 0);
+        }
+      });
       dialog.addEventListener('cancel', (event) => {
         event.preventDefault();
+        if (escapeHandled) { escapeHandled = false; return; }
         closeEditor();
       });
     }
@@ -142,7 +153,7 @@
       const quote = doc.getElementById('noteQuote');
       const status = doc.getElementById('noteSaveStatus');
       state.dirty = false; state.saving = false; state.currentKey = null;
-      state.lastSavedContent = null;
+      state.lastSavedContent = null; state.confirmDiscard = false;
       quote.textContent = '';
       status.textContent = '';
       if (note) {
@@ -190,9 +201,14 @@
 
     function closeEditor() {
       const dialog = doc.getElementById('noteEditorDialog');
-      if (state.dirty && !confirm('有未保存的修改，放弃草稿？')) return;
+      if (state.dirty && !state.confirmDiscard) {
+        state.confirmDiscard = true;
+        const status = doc.getElementById('noteSaveStatus');
+        if (status) status.textContent = '有未保存的修改：再次按 Escape 或点击取消将放弃草稿。';
+        return;
+      }
       if (dialog?.open) dialog.close();
-      state.dirty = false; state.saving = false; state.currentKey = null;
+      state.dirty = false; state.saving = false; state.currentKey = null; state.confirmDiscard = false;
     }
 
     async function saveDraft() {

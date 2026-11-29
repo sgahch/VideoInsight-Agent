@@ -2676,6 +2676,8 @@
           if (event === "done") {
             reply.complete = Boolean(answer.trim());
             reply.invalidCitations=data.diagnostics?.invalid_citation_ids || [];
+            const aria = document.getElementById("chatAriaStatus");
+            if (aria) aria.textContent = reply.complete ? "回答完成" : "回答中断";
           }
           return event === "done";
         },
@@ -3365,6 +3367,15 @@
       note.className = "chat-local-note";
       note.textContent = "问答历史仅保存在本机浏览器。";
       agentHeader.append(note);
+    }
+    const agentCard = document.getElementById("agent");
+    if (agentCard && !document.getElementById("chatAriaStatus")) {
+      const aria = document.createElement("p");
+      aria.id = "chatAriaStatus";
+      aria.className = "chat-aria-status";
+      aria.setAttribute("role", "status");
+      aria.setAttribute("aria-live", "polite");
+      agentCard.append(aria);
     }
 
     els.refreshHistory.addEventListener("click", loadHistory);

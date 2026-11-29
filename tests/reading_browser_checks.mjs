@@ -186,5 +186,56 @@ export const checks = {
   await page.waitForFunction(()=>document.querySelectorAll('.notes-row').length>0,undefined,{timeout:10000});
   const afterReload=await page.evaluate(()=>[...document.querySelectorAll('.notes-row h3')].map(h=>h.textContent));
   assert.ok(afterReload.includes('Ego 验收笔记'),'刷新后笔记仍在');
+ },
+ async 'responsive-a11y'(page,fixture){
+  await page.goto(fixture.base_url);
+  await page.evaluate(()=>localStorage.setItem('videoinsight_client_id','reading-browser'));
+  await page.goto(fixture.base_url+'/view/'+fixture.tasks.timed);
+  await page.waitForFunction(()=>document.querySelectorAll('#transcriptOutput .reader-block').length>0,undefined,{timeout:15000});
+  for(const width of [1440,1280,820,390]){
+   await page.cdp('Emulation.setDeviceMetricsOverride',{width,height:900,deviceScaleFactor:1,mobile:false});
+   await page.waitForTimeout(500);
+   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false,`overflow at ${width}`);
+   const path=`C:/Users/Ynchen/Desktop/VideoInsight Agent/.worktrees/reading-workspace/output/reading-workspace-screens/t9-${width}.png`;
+   try{
+    const shot=await page.screenshot({path});
+    console.log(`t9 screenshot ${width}: ${shot}`);
+   }catch{
+    console.log(`t9 screenshot ${width}: retrying after capture failure`);
+    const shot=await page.screenshot({path});
+    console.log(`t9 screenshot ${width}: ${shot}`);
+   }
+  }
+  // 手机：问答显示时原文隐藏，切回阅读恢复
+  await page.cdp('Emulation.setDeviceMetricsOverride',{width:390,height:900,deviceScaleFactor:1,mobile:false});
+  await page.waitForTimeout(500);
+  assert.equal(await page.evaluate(()=>innerWidth),390,'视口应缩到 390');
+  await page.evaluate(()=>window.readingWorkspace.setPane('chat'));
+  await page.waitForFunction(()=>document.body.dataset.readerPane==='chat',undefined,{timeout:5000});
+  assert.ok(await page.evaluate(()=>getComputedStyle(document.querySelector('.reading-article')).display==='none'),'手机问答显示时原文应隐藏');
+  await page.evaluate(()=>window.readingWorkspace.setPane('read'));
+  await page.waitForFunction(()=>document.body.dataset.readerPane==='read',undefined,{timeout:5000});
+  assert.ok(await page.evaluate(()=>getComputedStyle(document.querySelector('.reading-article')).display!=='none'),'切回阅读应恢复原文');
+  // 设置弹层焦点往返 + Escape
+  await page.cdp('Emulation.clearDeviceMetricsOverride');
+  await page.click('#openWorkspaceSettings');
+  await page.waitForFunction(()=>document.querySelector('#workspaceSettings').open===true,undefined,{timeout:5000});
+  await page.press('#workspaceSettings','Escape');
+  await page.waitForFunction(()=>document.querySelector('#workspaceSettings').open===false,undefined,{timeout:5000});
+  assert.equal(await page.evaluate(()=>document.activeElement.id),'openWorkspaceSettings','关闭设置后焦点应返回触发点');
+  // 笔记弹层脏草稿保护：第一次 Escape 不丢，第二次放弃
+  await page.evaluate(()=>{
+   window.videoNotes.openEditor({taskId:null,anchor:null,answerExcerpt:''});
+   document.querySelector('#noteTitle').value='未保存标题';
+   document.querySelector('#noteBody').value='未保存正文';
+   document.querySelector('#noteTitle').dispatchEvent(new Event('input'));
+   document.querySelector('#noteBody').dispatchEvent(new Event('input'));
+  });
+  await page.waitForFunction(()=>document.querySelector('#noteEditorDialog')?.open===true,undefined,{timeout:5000});
+  await page.press('#noteEditorDialog','Escape');
+  await page.waitForFunction(()=>document.querySelector('#noteSaveStatus').textContent.includes('放弃草稿'),undefined,{timeout:5000});
+  assert.equal(await page.evaluate(()=>document.querySelector('#noteEditorDialog').open),true,'第一次 Escape 不得丢草稿');
+  await page.press('#noteEditorDialog','Escape');
+  await page.waitForFunction(()=>document.querySelector('#noteEditorDialog').open===false,undefined,{timeout:5000});
  }
 };

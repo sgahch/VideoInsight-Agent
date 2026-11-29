@@ -144,6 +144,23 @@ test("saving is disabled while a request is in flight", async () => {
   assert.equal(posts.length, 1, "保存中禁止重复点击");
 });
 
+test("escape protects a dirty draft and a second escape discards it", async () => {
+  const harness = editorHarness();
+  harness.notes.openEditor({ taskId: "t", anchor: null, answerExcerpt: "" });
+  const title = harness.doc.getElementById("noteTitle");
+  title.value = "未保存标题";
+  title.dispatchEvent("input");
+  const body = harness.doc.getElementById("noteBody");
+  body.value = "未保存正文";
+  body.dispatchEvent("input");
+  const dialog = harness.doc.getElementById("noteEditorDialog");
+  dialog.dispatchEvent("cancel");
+  assert.equal(dialog.open, true, "第一次取消不能丢草稿");
+  assert.ok(harness.doc.getElementById("noteSaveStatus").textContent.includes("放弃草稿"), "要提示再按一次");
+  dialog.dispatchEvent("cancel");
+  assert.equal(dialog.open, false, "第二次取消确认放弃");
+});
+
 test("exportTask paginates through every page", async () => {
   const doc = makeDocument();
   const pages = [

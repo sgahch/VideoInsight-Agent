@@ -306,11 +306,11 @@ assert.equal(locateCalledForUnavailableSource, false);
 
 **Interfaces:** Consumes 全部前端控制器。使用 Task 1 返回的 `workspace.setPane` 和 Task 4 返回的 `reader.setScrollRoot`，不重建另一份聊天或笔记 DOM；窗口变化只重排并重新测量可见块，复用现有 task/document/epoch。
 
-- [ ] **Step 1: 写／补行为检查 [RF5]。** 注册 `responsive-a11y/compatibility`：1440、1280、820、390px，无横向溢出；手机问答显示时原文隐藏，定位后回到阅读；旋转后输入／选段和当前锚点保留。Tab 到所有关键操作、设置和笔记弹层焦点往返、Escape 的脏草稿保护、reduced-motion、软键盘或 visualViewport 缩小后输入框可见。大段正文按原文自然选取，不误触播放。
-- [ ] **Step 2: 运行检查确认缺口。** 公共 Ego 入口，在真实运行页保存各宽度主状态截图。布局目测问题记在当前任务记录，不为像素值生成无意义单测。
-- [ ] **Step 3: 修正响应式和可访问交互。** 统一 15px 正文和 ≥12px 辅助信息、4.5:1 对比度、可见焦点及少量间距变量。小屏以自然页面滚动，处理 safe-area/visualViewport；聊天只在整轮状态切换做简短 aria-live，不逐 token 播读。减少动画时关闭平滑滚动和非必要过渡。
-- [ ] **Step 4: 验证原有能力。** 本地夹具／Mock 下检查平台输入校验、分片中断续传、手动阶段重生成、字幕时间资格、媒体下载菜单、复制、完整 JSON、完整评论页、模型／ASR 测试入口及账号页面。no timestamps 不提供虚假 SRT/VTT；真实外部扫码／付费服务未执行时明确标未验证，不用 Mock 冒充。
-- [ ] **Step 5: 提交。** 通过 Node workspace 专项和全部已登记 Ego 检查；提交 `fix: finish responsive reading and accessible workspace flows`。
+- [x] **Step 1: 写／补行为检查 [RF5]。** 注册 `responsive-a11y`：1440、1280、820、390px，无横向溢出；手机问答显示时原文隐藏，定位后回到阅读；旋转后输入／选段和当前锚点保留。Tab 到所有关键操作、设置和笔记弹层焦点往返、Escape 的脏草稿保护、reduced-motion、软键盘或 visualViewport 缩小后输入框可见。大段正文按原文自然选取，不误触播放。
+- [x] **Step 2: 运行检查确认缺口。** 公共 Ego 入口，在真实运行页保存各宽度主状态截图（output/reading-workspace-screens/t9-{1440,1280,820,390}.png）。布局目测问题记在当前任务记录，不为像素值生成无意义单测。
+- [x] **Step 3: 修正响应式和可访问交互。** 统一 15px 正文和 ≥12px 辅助信息、4.5:1 对比度、可见焦点及少量间距变量。小屏以自然页面滚动，处理 safe-area/visualViewport；聊天只在整轮状态切换做简短 aria-live，不逐 token 播读。减少动画时关闭平滑滚动和非必要过渡。
+- [x] **Step 4: 验证原有能力。** 本地夹具／Mock 下检查平台输入校验、分片中断续传、手动阶段重生成、字幕时间资格、媒体下载菜单、复制、完整 JSON、完整评论页、模型／ASR 测试入口及账号页面。no timestamps 不提供虚假 SRT/VTT；真实外部扫码／付费服务未执行时明确标未验证，不用 Mock 冒充。核对 6 个 smoke 文件：所用定位器（copyPanelBtn/copyTranscriptBtn/transcriptOutput/data-target 标签/backToQueue/queue-task-link 等）在新布局下全部保留，无需更新。
+- [x] **Step 5: 提交。** 通过 Node workspace 专项和全部已登记 Ego 检查；提交 `fix: finish responsive reading and accessible workspace flows`。
 
 ### Task 10: 可复现性能报告、回归与交付文档
 

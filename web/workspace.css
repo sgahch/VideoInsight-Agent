@@ -46,3 +46,6 @@ body.reading-workspace{--bg:#f9f9f3;--surface:#fffef9;--surface-hover:#edf2e6;--
 /* ---------- T6 阅读位置 ---------- */
 .reading-workspace .restore-reading-banner{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:9px 12px;margin:10px 0;border:1px solid #c6d4bc;border-radius:8px;background:#eef4e4;font-size:13px;color:#47623d}
 .reading-workspace .restore-reading-banner span{flex:1;min-width:180px}
+
+/* ---------- T9 可访问性 ---------- */
+.reading-workspace .chat-aria-status{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
