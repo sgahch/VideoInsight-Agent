@@ -14,6 +14,7 @@ from time import perf_counter
 
 from app.adapters.llm import SYSTEM_PROMPT
 from app.prompts import build_chat_prompt
+from app.document import canonical_blocks, document_version
 
 VERSION = 'lexical-v1'
 _INDEX_LOCK = threading.RLock()
@@ -50,46 +51,16 @@ def delete_index(index_dir, task_id):
 
 
 def _chunks(result):
-    timed = result.diagnostics.get('asr_timestamps', True) and bool(result.segments)
-    pieces = []
-    if result.segments:
-        for i, segment in enumerate(result.segments):
-            valid = timed and all(math.isfinite(t) for t in (segment.start, segment.end)) and 0 <= segment.start < segment.end
-            for offset in range(0, len(segment.text), 600):
-                pieces.append((segment.text[offset:offset+600], segment.start if valid else None,
-                               segment.end if valid else None, i, i))
-    else:
-        for offset in range(0, len(result.transcript), 600):
-            pieces.append((result.transcript[offset:offset+600], None, None, offset, offset+600))
-    chunks = []
-    pending = []
-    size = 0
-    def flush():
-        if not pending: return
-        text = '\n'.join(p[0] for p in pending)
-        starts = [p[1] for p in pending if p[1] is not None]
-        ends = [p[2] for p in pending if p[2] is not None]
-        chunks.append(dict(id=f'S{len(chunks)+1}', text=text,
-            start=min(starts) if len(starts)==len(pending) else None,
-            end=max(ends) if len(ends)==len(pending) else None,
-            segment_start=pending[0][3], segment_end=pending[-1][4], tokens=dict(Counter(_tokens(text)))))
-    for piece in pieces:
-        if pending and size + len(piece[0]) > 700:
-            flush(); pending=[]; size=0
-        pending.append(piece); size += len(piece[0])
-    flush()
-    return chunks
+    return [{**block,'tokens':dict(Counter(_tokens(block['text'])))} for block in canonical_blocks(result)]
 
 
 def _load_index(task_id, result, index_dir):
-    content = [VERSION, result.transcript, [[s.start, s.end, s.text] for s in result.segments],
-               result.diagnostics.get('asr_timestamps', True)]
-    version = hashlib.sha256(json.dumps(content, ensure_ascii=False).encode()).hexdigest()
+    version = document_version(result)
     path = _index_path(index_dir, task_id)
     with _INDEX_LOCK:
         try:
             cached = json.loads(path.read_text(encoding='utf-8'))
-            if cached.get('version') == version and isinstance(cached.get('chunks'), list):
+            if isinstance(cached,dict) and cached.get('version') == version and isinstance(cached.get('chunks'), list) and all(isinstance(c,dict) and isinstance(c.get('text'),str) and isinstance(c.get('tokens'),dict) and isinstance(c.get('id'),str) for c in cached['chunks']):
                 return cached['chunks'], version, True
         except (OSError, ValueError): pass
         chunks = _chunks(result)
@@ -184,7 +155,7 @@ def prepare_evidence(task_id, result, question, history, index_dir, *, budget_ch
     if not chunks:
         strategy = 'insufficient'; direct_answer = '该任务没有可检索的逐字稿。'
     context = _render(selected) if selected else ''
-    sources = [{**{k:v for k,v in c.items() if k!='tokens'}, 'task_id':task_id,'version':version} for c in selected]
+    sources = [{**{k:v for k,v in c.items() if k!='tokens'}, 'task_id':task_id,'version':version,'document_version':version,'block_ids':[c['id']]} for c in selected]
     return dict(transcript=context, history=selected_history, sources=sources, direct_answer=direct_answer,
         diagnostics=dict(strategy=strategy, retrieval_version=VERSION, index_version=version,
             index_cache_hit=hit, retrieval_seconds=round(perf_counter()-started,6),

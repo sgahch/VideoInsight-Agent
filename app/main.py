@@ -56,6 +56,8 @@ from app.streaming import STREAM_HEADERS, encode_event
 from app.uploads import UploadInit, UploadOptions, UploadStore
 from app.regeneration import PREFIX as REGENERATION_PREFIX, RegenerateRequest, RegenerationStore, run_regeneration_task
 from app.retrieval import prepare_evidence, delete_index, citation_diagnostics
+from app.document import build_document, readable, reading_state
+from app.schemas import TaskDocument, ReadingTaskState
 
 
 LOGGER = logging.getLogger(__name__)
@@ -715,11 +717,12 @@ def queue_overview(
     }
 
 
-@app.get("/tasks/{task_id}", response_model=TaskRecord)
+@app.get("/tasks/{task_id}", response_model=ReadingTaskState | TaskRecord)
 def get_task(
     task_id: str,
     x_client_id: str | None = Header(default=None, description="客户端身份标识（浏览器持久化 UUID）"),
-) -> TaskRecord:
+    view: Literal['full','reading'] = 'full',
+) -> TaskRecord | ReadingTaskState:
     task = _owned_task(task_id, _client_id_from_header(x_client_id))
     if task is None:
         raise HTTPException(status_code=404, detail="Task not found")
@@ -736,7 +739,17 @@ def get_task(
             task.transcribe_seconds = snap["transcribe_seconds"]
             task.elapsed_seconds = snap["elapsed_seconds"]
             task.estimated_total_seconds = snap["estimated_total_seconds"]
-    return task
+    return reading_state(task) if view == 'reading' else task
+
+
+@app.get('/tasks/{task_id}/document', response_model=TaskDocument)
+def get_document(task_id: str, x_client_id: str | None = Header(default=None)):
+    task = _owned_task(task_id, _client_id_from_header(x_client_id))
+    if task is None:
+        raise HTTPException(404, 'Task not found')
+    if not readable(task):
+        raise HTTPException(422, '该任务尚无完整可读的逐字稿。')
+    return build_document(task_id, task.result)
 
 
 @app.post("/tasks/{task_id}/used")
@@ -754,6 +767,7 @@ def mark_task_used(
 def task_events(
     task_id: str,
     x_client_id: str | None = Header(default=None),
+    view: Literal['full','reading'] = 'full',
 ) -> StreamingResponse:
     initial = get_task(task_id, x_client_id)
 
@@ -764,12 +778,12 @@ def task_events(
         first = True
         while True:
             if task.status in (TaskStatus.succeeded, TaskStatus.failed):
-                yield encode_event("complete", task.model_dump(mode="json"))
+                yield encode_event("complete", (reading_state(task) if view=='reading' else task).model_dump(mode="json"))
                 return
             current_transcript = task.result.transcript if task.result else None
             current_output = task.result.output if task.result else ""
             if first or current_transcript != transcript or not current_output.startswith(output):
-                yield encode_event("snapshot", task.model_dump(mode="json"))
+                yield encode_event("snapshot", (reading_state(task) if view=='reading' else task).model_dump(mode="json"))
                 transcript, output, first = current_transcript, current_output, False
             else:
                 if current_output != output:

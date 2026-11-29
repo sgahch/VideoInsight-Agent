@@ -164,6 +164,30 @@ class TaskSummary(BaseModel):
     queue_position: int | None = None
 
 
+class DocumentBlock(BaseModel):
+    id: str
+    text: str
+    start: float | None = None
+    end: float | None = None
+
+
+class TaskDocument(BaseModel):
+    task_id: str
+    document_version: str
+    blocks: list[DocumentBlock]
+
+
+class DocumentAnchor(BaseModel):
+    document_version: str = Field(min_length=1, max_length=128)
+    block_ids: list[str] = Field(min_length=1, max_length=32)
+
+
+class ReadingTaskState(TaskRecord):
+    result: dict[str, Any] | None = None
+    view: Literal['reading'] = 'reading'
+    document: dict[str, Any] = Field(default_factory=dict)
+
+
 class ChatMessage(BaseModel):
     role: Literal["user", "assistant"]
     content: str = Field(min_length=1, max_length=20000)

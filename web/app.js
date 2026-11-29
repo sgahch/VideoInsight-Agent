@@ -20,6 +20,19 @@
 
   const POLL_INTERVAL_MS = 2000;
   let importController = null;
+  const readingDocuments = new Map();
+  const readingDocumentLoads = new Map();
+
+  function loadReadingDocument(task) {
+    const epoch=accountStateEpoch,key=`${epoch}:${task.task_id}:${task.document.version}`;
+    if(readingDocuments.has(key))return Promise.resolve(readingDocuments.get(key));
+    if(readingDocumentLoads.has(key))return readingDocumentLoads.get(key);
+    const pending=fetchJson(`/tasks/${task.task_id}/document`,{},15000).then(doc=>{
+      if(epoch===accountStateEpoch){readingDocuments.set(key,doc);while(readingDocuments.size>20)readingDocuments.delete(readingDocuments.keys().next().value)}
+      return doc;
+    }).finally(()=>readingDocumentLoads.delete(key));
+    readingDocumentLoads.set(key,pending);return pending;
+  }
   const QR_POLL_INTERVAL_MS = 3000;
   const QR_POLL_MAX_ATTEMPTS = 100; // 约 5 分钟
   const QR_POLL_MAX_ERRORS = 5;
@@ -950,6 +963,19 @@
 
   /** 把后端返回的 TaskRecord 渲染到页面上。 */
   function applyTask(task) {
+    if(task.view==='reading'&&task.document?.available){
+      const epoch=accountStateEpoch,key=`${epoch}:${task.task_id}:${task.document.version}`;
+      const doc=readingDocuments.get(key);
+      if(doc){
+        const text=doc.blocks.map(b=>b.start===null?b.text:`[${b.start}-${b.end}] ${b.text}`).join('\n');
+        task={...task,result:{...task.result,transcript:text}};
+      }else{
+        const currentId=task.task_id;
+        loadReadingDocument(task).then(()=>{if(epoch===accountStateEpoch&&state.currentTaskId===currentId)applyTask(task)}).catch(error=>{
+          if(epoch===accountStateEpoch&&state.currentTaskId===currentId){els.transcriptOutput.textContent=`原文暂未加载：${error.message}。可刷新重试。`}
+        });
+      }
+    }
     task = { ...task, used_at: taskUsedAt(task) };
     const previous = state.currentTask;
     const switched = state.renderedTaskId !== task.task_id;
@@ -985,7 +1011,7 @@
 
     els.taskId.textContent = task.task_id;
     els.taskSource.textContent = isRegeneration(task) ? "复用已有逐字稿生成" : (task.request && task.request.label ? task.request.label : (task.request ? task.request.url : "-"));
-    if (activePanelId() === "rawOutput") els.rawOutput.textContent = JSON.stringify(task, null, 2);
+    if (activePanelId() === "rawOutput" && task.view!=='reading') els.rawOutput.textContent = JSON.stringify(task, null, 2);
 
     const mediaKey = `${task.task_id}:${task.status === "succeeded"}:${task.result?.media?.audio_path || ""}`;
     if (mediaKey !== state.mediaKey) {
@@ -1035,7 +1061,7 @@
         els.summaryOutput.innerHTML = renderMarkdown(output);
       }
       const transcript = String(task.result.transcript || "");
-      if (transcript !== state.transcriptText) renderTranscript(transcript);
+      if ((task.view!=='reading'||task.result.transcript!==undefined) && transcript !== state.transcriptText) renderTranscript(transcript);
       if (switched || previous?.status !== task.status || previous?.result?.comments !== task.result.comments) {
         renderComments(task);
       }
@@ -1348,7 +1374,7 @@
         const controller = new AbortController();
         state.streamController = controller;
         try {
-          await fetchEvents(`/tasks/${taskId}/events`, {}, (event, data) => {
+          await fetchEvents(`/tasks/${taskId}/events?view=reading`, {}, (event, data) => {
             if (!current()) return true;
             failures = 0;
             if (event === "snapshot" || event === "complete") return accept(data);
@@ -1369,7 +1395,7 @@
         }
       }
       try {
-        const task = await fetchJson(`/tasks/${taskId}`, {}, 10000);
+        const task = await fetchJson(`/tasks/${taskId}?view=reading`, {}, 10000);
         if (accept(task)) return;
         failures = 0;
       } catch (error) {
@@ -1747,7 +1773,7 @@
     stopPolling();
     const version = state.watchVersion;
     try {
-      const task = await fetchJson(`/tasks/${taskId}`, {}, 10000);
+      const task = await fetchJson(`/tasks/${taskId}?view=reading`, {}, 10000);
       if (version !== state.watchVersion) return;
       applyTask(task);
       if (task.status === "queued" || task.status === "running") {
@@ -2396,7 +2422,7 @@
   async function pickRecentSucceededTask() {
     try {
       const tasks = await fetchJson("/tasks?limit=1&status=succeeded&view=summary", {}, 10000);
-      return tasks.length ? await fetchJson(`/tasks/${tasks[0].task_id}`) : null;
+      return tasks.length ? await fetchJson(`/tasks/${tasks[0].task_id}?view=reading`) : null;
     } catch (error) {
       return null;
     }
@@ -2484,6 +2510,7 @@
 
   function clearStaleAccountState() {
     accountStateEpoch++;
+    readingDocuments.clear();readingDocumentLoads.clear();
     importController?.reset();
     state.parsedLink=null;
     identityResolved = false;
@@ -3098,6 +3125,13 @@
     if(window.VideoImport)importController=window.VideoImport.mount({document,owner:getClientId(),submitLink:()=>submitLink({preventDefault(){}}),submitFile:()=>submitUpload({preventDefault(){}})});
     setIdentityControls(false);
     bindEvents();
+    document.getElementById('showRawResult')?.addEventListener('click',async event=>{
+      event.stopImmediatePropagation();const task=state.currentTask,epoch=accountStateEpoch;if(!task)return;
+      document.getElementById('taskDiagnostics').open=true;
+      document.querySelector('[data-target="rawOutput"]')?.click();
+      els.rawOutput.textContent='正在加载完整 JSON…';
+      try{const full=await fetchJson(`/tasks/${task.task_id}`,{},15000);if(epoch===accountStateEpoch&&state.currentTaskId===task.task_id)els.rawOutput.textContent=JSON.stringify(full,null,2)}catch(error){if(epoch===accountStateEpoch)els.rawOutput.textContent=error.message}
+    },{capture:true});
     queueView = window.VideoQueue.create({
       onViewChange: (view) => window.readingWorkspace?.setView(view),
       fetchJson,

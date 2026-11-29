@@ -169,7 +169,7 @@ assert.deepEqual(afterTaskCompletes, {path:before.path, focus:before.focus});
 
 **Interfaces:** Produces `document_version(result:AnalysisResult)->str`, `canonical_blocks(result:AnalysisResult)->list[dict]`（现有字段但不含 tokens）, `build_document(task_id:str,result:AnalysisResult)->TaskDocument`, `resolve_anchor(document:TaskDocument,anchor:DocumentAnchor,*,max_blocks:int,max_chars:int)->list[DocumentBlock]`；版本不符抛 `DocumentVersionConflict`，非法块／长度抛 `ValueError`。提供公共 DTO、reading 投影与文档 GET。`reading_env` 返回 `{client,store,config,make_task(owner,status,result)->str}`，覆盖所需模块 settings，禁止真实推理。
 
-- [ ] **Step 1: 写失败测试 [RF3]。** 比较同一稿在文档、检索及旧索引中的 ID/文本/时间/版本完全一致；中文、emoji 跨 600 字符边界、换行和整段 >700 字符不丢字；false/NaN/倒置时间全部变 null；缓存为 JSON 数组时重建。版本变更 409，非法块 422。API 外人访问 404 且不产生索引文件；生成中／失败但转写完整可读，部分失败 422；默认 GET/events 不变，reading 的 snapshot/complete 都不带原文。
+- [x] **Step 1: 写失败测试 [RF3]。** 比较同一稿在文档、检索及旧索引中的 ID/文本/时间/版本完全一致；中文、emoji 跨 600 字符边界、换行和整段 >700 字符不丢字；false/NaN/倒置时间全部变 null；缓存为 JSON 数组时重建。版本变更 409，非法块 422。API 外人访问 404 且不产生索引文件；生成中／失败但转写完整可读，部分失败 422；默认 GET/events 不变，reading 的 snapshot/complete 都不带原文。
 
 ```python
 doc = build_document(task_id, result)
@@ -181,11 +181,11 @@ assert 'segments' not in reading_response.json()['result']
 assert full_response.json()['result']['transcript'] == result.transcript
 ```
 
-- [ ] **Step 2: 运行失败测试。** `& $projectPython -m pytest tests/test_document.py tests/test_document_api.py tests/test_retrieval.py tests/test_retrieval_api.py tests/test_streaming.py -q --tb=short --basetemp .pytest_tmp/reading-t3`。文档／新 view 尚缺时必须失败。
-- [ ] **Step 3: 实现纯文档核心。** 从 `_chunks` 提取分块，保持 lexical-v1 的摘要输入、600 字符切片、700 字符合并及顺序；retrieval 在规范块上计算 tokens，旧缓存按结构校验后复用。所有块选择在服务端解析；版本／块 ID 不从客户端原文推导。main 新文档端点先归属检查，纯 builder 不接触媒体和密钥。
-- [ ] **Step 4: 实现轻量协议与前端过渡。** get_task 的 view 参数加在现有参数后，内部直接调用默认仍取 TaskRecord；task_events 内部仍比较完整任务，仅在发 snapshot/complete 时投影，delta/progress/error 不变。新前端所有状态路径用 reading，按版本缓存 document；summary/comments/media 正常显示，copyTranscript/updateAgentContext/重生成资格改读文档状态，不把缺少 transcript 当空稿清除。完整 JSON 仅用户请求时取 full。网络检查 `document-transport` 断言同版本文档只加载一次、轮询／SSE 不重复携带全文。
-- [ ] **Step 5: 验证。** 专项 Python、`node --test tests/evidence.test.cjs tests/chat-cache.test.cjs tests/queue-search.test.cjs`、Ego 已登记检查通过；对固定长稿比较 reading 与 full 响应字节，记真实值。
-- [ ] **Step 6: 提交。** `feat: share versioned documents across reading and retrieval`。
+- [x] **Step 2: 运行失败测试。** `& $projectPython -m pytest tests/test_document.py tests/test_document_api.py tests/test_retrieval.py tests/test_retrieval_api.py tests/test_streaming.py -q --tb=short --basetemp .pytest_tmp/reading-t3`。文档／新 view 尚缺时必须失败。
+- [x] **Step 3: 实现纯文档核心。** 从 `_chunks` 提取分块，保持 lexical-v1 的摘要输入、600 字符切片、700 字符合并及顺序；retrieval 在规范块上计算 tokens，旧缓存按结构校验后复用。所有块选择在服务端解析；版本／块 ID 不从客户端原文推导。main 新文档端点先归属检查，纯 builder 不接触媒体和密钥。
+- [x] **Step 4: 实现轻量协议与前端过渡。** get_task 的 view 参数加在现有参数后，内部直接调用默认仍取 TaskRecord；task_events 内部仍比较完整任务，仅在发 snapshot/complete 时投影，delta/progress/error 不变。新前端所有状态路径用 reading，按版本缓存 document；summary/comments/media 正常显示，copyTranscript/updateAgentContext/重生成资格改读文档状态，不把缺少 transcript 当空稿清除。完整 JSON 仅用户请求时取 full。网络检查 `document-transport` 断言同版本文档只加载一次、轮询／SSE 不重复携带全文。
+- [x] **Step 5: 验证。** 专项 Python（54 passed）、`node --test tests/evidence.test.cjs tests/chat-cache.test.cjs tests/queue-search.test.cjs`（11 passed）、Ego 已登记检查通过（shell,import,document-transport）；固定长稿（夹具三句稿）reading 与 full 响应字节实测 full=1441、reading=1289。
+- [x] **Step 6: 提交。** `feat: share versioned documents across reading and retrieval`。
 
 ### Task 4: 长稿阅读、搜索、媒体和引用定位
 
