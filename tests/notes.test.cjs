@@ -68,6 +68,32 @@ test("answer notes without a verifiable anchor are labeled", () => {
   assert.ok(markdown.includes("尚无可验证原文引用"));
 });
 
+test("answer notes with citations export both the citation and the excerpt", () => {
+  const markdown = api().toMarkdown([{ ...sampleNote, source_kind: "answer", answer_excerpt: "AI 摘录内容" }]);
+  assert.ok(markdown.includes("AI 回答摘录"));
+  assert.ok(markdown.includes("AI 摘录内容"));
+  assert.ok(markdown.includes("原文 <b>内容</b> 与 emoji 😀"), "引用块按原文输出");
+});
+
+test("an answer note with citations is saved as an answer note", async () => {
+  const harness = editorHarness();
+  harness.notes.openEditor({ taskId: "t",
+    anchor: { document_version: "v1", block_ids: ["S1"] },
+    anchorBlocks: [{ id: "S1", text: "原文", start: 0, end: 4 }],
+    answerExcerpt: "AI 摘录" });
+  const title = harness.doc.getElementById("noteTitle");
+  const body = harness.doc.getElementById("noteBody");
+  title.value = "带引用的回答笔记";
+  body.value = "我的理解";
+  title.dispatchEvent("input");
+  body.dispatchEvent("input");
+  await harness.doc.getElementById("noteSaveBtn").dispatchEvent("click");
+  const sent = harness.requests[0].body;
+  assert.equal(sent.source_kind, "answer", "带引用的 AI 回答仍应是回答类笔记");
+  assert.equal(sent.answer_excerpt, "AI 摘录", "摘录必须随保存一起提交");
+  assert.deepEqual(sent.anchor, { document_version: "v1", block_ids: ["S1"] });
+});
+
 test("failed save keeps the draft and retry reuses the same idempotency key", async () => {
   const harness = editorHarness({ createResponse: { error: "网络失败", status: 0 } });
   harness.notes.openEditor({ taskId: "t", anchor: { document_version: "v1", block_ids: ["S1"] },

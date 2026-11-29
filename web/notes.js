@@ -178,6 +178,8 @@
       state.taskId = taskId || note?.source_task_id || null;
       state.anchor = note ? null : anchor;
       state.answerExcerpt = answerExcerpt;
+      // 笔记类型由来源决定：带引用的 AI 回答仍是回答类笔记，不能因带引用而变成原文类
+      state.sourceKind = note ? note.source_kind : (answerExcerpt ? 'answer' : 'transcript');
       syncCounters();
       dialog.showModal();
       title.focus();
@@ -244,7 +246,7 @@
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               idempotency_key: state.currentKey,
-              source_kind: state.anchor ? 'transcript' : 'answer',
+              source_kind: state.sourceKind || (state.anchor ? 'transcript' : 'answer'),
               anchor: state.anchor || null,
               answer_excerpt: state.answerExcerpt || '',
               title,

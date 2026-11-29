@@ -1222,6 +1222,37 @@
 
   /** 把后端返回的 TaskRecord 渲染到页面上。 */
   function applyTask(task) {
+    task = { ...task, used_at: taskUsedAt(task) };
+    const previous = state.currentTask;
+    const switched = state.renderedTaskId !== task.task_id;
+    if (switched) {
+      if (state.chatController) {
+        state.chatController.abort();
+        state.chatController = null;
+        setChatBusy(false);
+      }
+      els.chatMessages.querySelectorAll(".is-thinking").forEach((node) => {
+        node.classList.remove("is-thinking");
+        node.textContent = "已停止生成。";
+      });
+      if (state.chatSessions.size > 20) state.chatSessions.delete(state.chatSessions.keys().next().value);
+      state.chatController?.abort();
+      state.readingPosition?.deactivate();
+      state.loadedDocumentKey = null;
+      restoreChatMessages(task.task_id);
+      els.chatInput.value = "";
+      state.transcriptText = "";
+      state.summaryText = "";
+      state.selectedAnchor = null;
+      state.reader?.load({ task_id: task.task_id, document_version: "", blocks: [] });
+      renderTranscript("");
+      els.commentsOutput.textContent = "暂无观众评论";
+      els.copyActionMessage.hidden = true;
+      els.copyActionMessage.textContent = "";
+      els.transcriptCopyStatus.textContent = "";
+    }
+    // 文档装载必须在任务切换重置之后：缓存文档的 SPA 站内返回
+    // （A→B→A）先渲染再被重置块抹掉，且没有异步加载兜底，会清空原文。
     if(task.view==='reading'&&task.document?.available){
       const epoch=accountStateEpoch,key=`${epoch}:${task.task_id}:${task.document.version}`;
       const doc=readingDocuments.get(key);
@@ -1252,35 +1283,6 @@
           if(epoch===accountStateEpoch&&state.currentTaskId===currentId){els.transcriptOutput.textContent=`原文暂未加载：${error.message}。可刷新重试。`}
         });
       }
-    }
-    task = { ...task, used_at: taskUsedAt(task) };
-    const previous = state.currentTask;
-    const switched = state.renderedTaskId !== task.task_id;
-    if (switched) {
-      if (state.chatController) {
-        state.chatController.abort();
-        state.chatController = null;
-        setChatBusy(false);
-      }
-      els.chatMessages.querySelectorAll(".is-thinking").forEach((node) => {
-        node.classList.remove("is-thinking");
-        node.textContent = "已停止生成。";
-      });
-      if (state.chatSessions.size > 20) state.chatSessions.delete(state.chatSessions.keys().next().value);
-      state.chatController?.abort();
-      state.readingPosition?.deactivate();
-      state.loadedDocumentKey = null;
-      restoreChatMessages(task.task_id);
-      els.chatInput.value = "";
-      state.transcriptText = "";
-      state.summaryText = "";
-      state.selectedAnchor = null;
-      state.reader?.load({ task_id: task.task_id, document_version: "", blocks: [] });
-      renderTranscript("");
-      els.commentsOutput.textContent = "暂无观众评论";
-      els.copyActionMessage.hidden = true;
-      els.copyActionMessage.textContent = "";
-      els.transcriptCopyStatus.textContent = "";
     }
     state.currentTask = task;
     const regenerateButton=document.getElementById("regenerateBtn");
@@ -1373,7 +1375,11 @@
     for (const [id, format] of [["subtitleSrt", "srt"], ["subtitleVtt", "vtt"]]) {
       const link = document.getElementById(id);
       if (link) {
-        link.hidden = !task.result?.segments?.length || task.result?.diagnostics?.asr_timestamps === false;
+        // reading 视图的投影不携带 segments，改用文档可用性+时间戳标记判断
+        const hasTimedTranscript = task.view === "reading"
+          ? task.document?.available === true && task.result?.diagnostics?.asr_timestamps !== false
+          : Boolean(task.result?.segments?.length) && task.result?.diagnostics?.asr_timestamps !== false;
+        link.hidden = !hasTimedTranscript;
         link.href = `/tasks/${encodeURIComponent(task.task_id)}/subtitles?format=${format}`;
       }
     }

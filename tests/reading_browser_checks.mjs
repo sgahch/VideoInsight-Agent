@@ -86,6 +86,8 @@ export const checks = {
   }));
   assert.ok(first.blocks>=1&&first.blocks<=100,`timed 首屏块数异常: ${first.blocks}`);
   assert.ok(first.selects>=1,'整块选择必须是真实按钮');
+  assert.equal(await page.evaluate(()=>document.querySelector('#subtitleSrt')?.hidden),false,
+    '带时间戳文档应显示字幕下载入口');
   // 搜索把尾块带入渲染窗口后再验证时间按钮与不自动播放
   await searchIn(page, '第40句');
   await page.waitForFunction(()=>document.querySelector('#transcriptOutput mark')!==null,undefined,{timeout:5000});

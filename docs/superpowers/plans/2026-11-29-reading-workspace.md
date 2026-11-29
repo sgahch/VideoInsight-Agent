@@ -340,7 +340,7 @@ assert.equal(Number.isFinite(report.p95.search_ms), true);
 - [x] **Step 6: 整分支审查。** 按 requesting-code-review 做独立代码审查，先修复重要问题，再跑受影响专项；修改涉及全局时才重跑整套。（本会话无子代理工具：按 executing-plans 自审，Critical/Important 无，见 ledger。）
 - [x] **Step 7: 写交付说明。** 用实测结果更新 README、产品说明和项目状态，区分实现／Mock／真实使用／未验证，说明身份和版本锚点、笔记备份／删除、聊天本地历史与预算。简历仅使用已实现与实测事实。
 - [x] **Step 8: 提交。** `test: document reading workspace behavior and measured performance`。
-- [ ] **Step 9: 交付。** 用 verification-before-completion 核对新鲜结果，按 finishing-a-development-branch 交付已验证分支，不自动部署。
+- [x] **Step 9: 交付。** 用 verification-before-completion 核对新鲜结果，按 finishing-a-development-branch 交付已验证分支，不自动部署。分支已推送 origin/codex/reading-workspace；独立验收发现 3 处问题（带引用的 AI 回答保存后类型翻转、SPA 站内 A→B→A 返回缓存任务清空原文、reading 投影隐藏字幕下载入口），已全部修复并回归：pytest 952 passed / 7 skipped、node 89 pass、Ego 8 项全过。
 
 ## 计划自查与范围追踪
 
