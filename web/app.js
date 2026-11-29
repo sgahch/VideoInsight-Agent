@@ -260,6 +260,8 @@
     reader: null, // 长稿阅读器实例（按任务加载文档后重建窗口）
     selectedAnchor: null, // 当前选段锚点（附原文追问/记笔记用）
     currentDocumentVersion: null, // 当前任务已加载文档的版本
+    loadedDocumentKey: null, // 已加载文档的 task:version 键，避免轮询快照重复重建 reader
+    readingPosition: null, // 阅读位置同步模块实例
   };
 
   /* ======================================================================
@@ -829,6 +831,10 @@
         return null;
       },
       onSelection: (anchor) => { state.selectedAnchor = anchor; updateFocusCard(); },
+      onActiveBlock: ({ block_id, seconds }) => {
+        if (!block_id) return;
+        state.readingPosition?.record({ block_id, seconds: Number.isFinite(seconds) && seconds >= 0 ? seconds : undefined, tab: readingTab() });
+      },
       onFollowChange: (enabled) => {
         const button = document.getElementById("transcriptFollowBtn");
         if (button) button.setAttribute("aria-pressed", String(enabled));
@@ -843,6 +849,70 @@
     if (!tab) return;
     if (!tab.classList.contains("active")) tab.click();
     ensureReader()?.refresh();
+  }
+
+  /** 当前阅读标签（用于位置记录）：transcript/summary/comments。 */
+  function readingTab() {
+    const panel = activePanelId();
+    if (panel === "transcriptOutput") return "transcript";
+    if (panel === "commentsOutput") return "comments";
+    return "summary";
+  }
+
+  /** 恢复上次阅读位置提示：普通打开只展示提示，点击才是明确恢复操作。 */
+  function offerRestorePrompt(taskId, doc, epoch) {
+    const banner = document.getElementById("restoreReadingBanner");
+    const position = state.readingPosition;
+    if (!banner || !position || !doc) return;
+    position.peek().then((stored) => {
+      if (epoch !== accountStateEpoch || state.currentTaskId !== taskId || !stored) return;
+      if (stored.document_version !== doc.document_version) return; // 版本变化不提示恢复旧锚点
+      const label = document.getElementById("restoreReadingLabel");
+      if (label) {
+        const block = doc.blocks.find((b) => b.id === stored.block_id);
+        const snippet = block ? block.text.slice(0, 40) : "";
+        label.textContent = `上次读到 ${stored.block_id}${snippet ? `：${snippet}${block.text.length > 40 ? "…" : ""}` : ""}`;
+      }
+      banner.hidden = false;
+    }).catch(() => {});
+  }
+
+  function buildRestoreBanner() {
+    const toolbar = els.transcriptToolbar;
+    if (!toolbar || document.getElementById("restoreReadingBanner")) return;
+    const parent = toolbar.parentElement;
+    if (!parent || typeof parent.insertBefore !== "function") return;
+    const banner = document.createElement("div");
+    banner.id = "restoreReadingBanner";
+    banner.className = "restore-reading-banner";
+    banner.hidden = true;
+    const label = document.createElement("span");
+    label.id = "restoreReadingLabel";
+    const restoreBtn = document.createElement("button");
+    restoreBtn.type = "button";
+    restoreBtn.id = "restoreReadingBtn";
+    restoreBtn.className = "btn btn-secondary";
+    restoreBtn.textContent = "继续上次位置";
+    const dismiss = document.createElement("button");
+    dismiss.type = "button";
+    dismiss.className = "mini-btn";
+    dismiss.textContent = "关闭";
+    restoreBtn.addEventListener("click", async () => {
+      const epoch = accountStateEpoch;
+      const stored = await state.readingPosition?.restore().catch(() => null);
+      if (epoch !== accountStateEpoch) return;
+      banner.hidden = true;
+      if (!stored || stored.stale) return;
+      const target = { transcript: "transcriptOutput", summary: "summaryOutput", comments: "commentsOutput" }[stored.tab];
+      if (target) {
+        const tab = document.querySelector(`.tab-btn[data-target="${target}"]`);
+        if (tab && !tab.classList.contains("active")) tab.click();
+        ensureReader()?.refresh();
+      }
+    });
+    dismiss.addEventListener("click", () => { banner.hidden = true; });
+    banner.append(label, restoreBtn, dismiss);
+    parent.insertBefore(banner, toolbar);
   }
 
   /** 引用「定位原文」：切回原文标签并滚动到锚定块，不改变播放状态。 */
@@ -1129,7 +1199,16 @@
       const doc=readingDocuments.get(key);
       if(doc){
         const reader=ensureReader();
-        if(reader){ reader.load(doc); state.transcriptText=reader.getText(); state.currentDocumentVersion=doc.document_version; syncTranscriptToolbar(); }
+        const docKey=`${task.task_id}:${doc.document_version}`;
+        if(reader && state.loadedDocumentKey!==docKey){
+          reader.load(doc);
+          state.loadedDocumentKey=docKey;
+          state.transcriptText=reader.getText();
+          state.currentDocumentVersion=doc.document_version;
+          syncTranscriptToolbar();
+          state.readingPosition?.activate({taskId: task.task_id, epoch: accountStateEpoch, document: doc});
+          offerRestorePrompt(task.task_id, doc, accountStateEpoch);
+        }
         const text=state.transcriptText || doc.blocks.map(b=>b.text).join('\n');
         task={...task,result:{...task.result,transcript:text}};
       }else{
@@ -1154,6 +1233,8 @@
       });
       if (state.chatSessions.size > 20) state.chatSessions.delete(state.chatSessions.keys().next().value);
       state.chatController?.abort();
+      state.readingPosition?.deactivate();
+      state.loadedDocumentKey = null;
       restoreChatMessages(task.task_id);
       els.chatInput.value = "";
       state.transcriptText = "";
@@ -3117,6 +3198,7 @@
         });
         syncTranscriptToolbar();
         syncResultActions();
+        state.readingPosition?.record({ tab: readingTab() });
       });
     });
   }
@@ -3208,6 +3290,13 @@
     buildTranscriptSearchControls();
     buildMediaCollapse();
     buildChatFocusCard();
+    buildRestoreBanner();
+    state.readingPosition = window.VideoReadingPosition?.create({
+      fetchJson,
+      reader: () => ensureReader(),
+      onStatus: (message) => { if (state.currentTaskId) copyFeedback(state.currentTaskId, message); },
+    });
+    window.addEventListener("pagehide", () => { state.readingPosition?.flush(); });
     const agentHeader = document.getElementById("agent")?.querySelector?.(".agent-chat-header");
     if (agentHeader && typeof agentHeader.querySelector === "function" && !agentHeader.querySelector(".chat-local-note")) {
       const note = document.createElement("p");

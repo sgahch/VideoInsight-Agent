@@ -237,7 +237,7 @@ assert model_calls_after_rejected_requests == 0
 
 **Interfaces:** app/schemas.py 定义 `ReadingPosition` 和 `ReadingPositionWrite(document_version,block_id,seconds,tab)`。`ReadingPositionStore(db_path:Path).get(task_id,owner)->ReadingPosition|None`、`.put(task_id,owner,document_version,block_id,seconds,tab)->ReadingPosition`；读取任务、校验和写入在同一数据库事务内，GET 只需任务归属与位置，不构建全文。前端 `VideoReadingPosition.create({fetchJson,reader,onStatus}) -> {activate({taskId,epoch,document}),restore(),record(position),flush(),deactivate(),dispose()}`；暴露 `restore()` 给继续阅读按钮，不在 activate 时自动执行。
 
-- [ ] **Step 1: 写失败测试 [RF1]。** 重建 store 后可读，同账号另一会话可读，其他身份 404；无记录 204，过期 409、非法块／NaN／不合法 tab 422。API 删除与保留期清理都清位置且保留其他任务。Fake clock 测试持续交互 5 秒内合并写、隐藏只补脏数据；初始化不写、后台不周期写、旧响应不更新新任务；恢复不自动播放。
+- [x] **Step 1: 写失败测试 [RF1]。** 重建 store 后可读，同账号另一会话可读，其他身份 404；无记录 204，过期 409、非法块／NaN／不合法 tab 422。API 删除与保留期清理都清位置且保留其他任务。Fake clock 测试持续交互 5 秒内合并写、隐藏只补脏数据；初始化不写、后台不周期写、旧响应不更新新任务；恢复不自动播放。
 
 ```javascript
 assert.equal(writesBeforeUserInteraction, 0);
@@ -246,11 +246,11 @@ assert.equal(media.playCallsAfterRestore, 0);
 assert.equal(newTaskPositionChangedByOldResponse, false);
 ```
 
-- [ ] **Step 2: 运行失败测试。** `& $projectPython -m pytest tests/test_reading_position.py tests/test_cleanup.py -q --tb=short --basetemp .pytest_tmp/reading-t6`；`node --test tests/reading-position.test.cjs`。
-- [ ] **Step 3: 实现表与路由。** Store 初始化新表、唯一索引及仅位置表的删除触发器；API 使用公共 router factory，PUT 在 BEGIN IMMEDIATE 内检查归属／文稿版本／块。统一服务端 UTC 时间，GET/PUT 不动 tasks.result 和 used_at。
-- [ ] **Step 4: 接入读取与同步。** 页面活跃且实际交互后记录，节流约 5000ms 并合并最新值；隐藏／pagehide 用现有鉴权 fetch 的 keepalive 尽力提交，不用缺自定义身份头的 sendBeacon。失败只提示不同步，不阻止离开；版本变化不恢复旧锚点。首页「继续阅读」点击可视为明确恢复操作，普通打开先展示恢复提示。
-- [ ] **Step 5: 验证。** 注册 `reading-position`：刷新后恢复到尾块、保持暂停、切任务不串位；专项和前序检查通过。
-- [ ] **Step 6: 提交。** `feat: persist scoped reading position with explicit restore`。M2 可交付完整阅读流程。
+- [x] **Step 2: 运行失败测试。** `& $projectPython -m pytest tests/test_reading_position.py tests/test_cleanup.py -q --tb=short --basetemp .pytest_tmp/reading-t6`；`node --test tests/reading-position.test.cjs`。
+- [x] **Step 3: 实现表与路由。** Store 初始化新表、唯一索引及仅位置表的删除触发器；API 使用公共 router factory，PUT 在 BEGIN IMMEDIATE 内检查归属／文稿版本／块。统一服务端 UTC 时间，GET/PUT 不动 tasks.result 和 used_at。
+- [x] **Step 4: 接入读取与同步。** 页面活跃且实际交互后记录，节流约 5000ms 并合并最新值；隐藏／pagehide 用现有鉴权 fetch 的 keepalive 尽力提交，不用缺自定义身份头的 sendBeacon。失败只提示不同步，不阻止离开；版本变化不恢复旧锚点。首页「继续阅读」点击可视为明确恢复操作，普通打开先展示恢复提示。
+- [x] **Step 5: 验证。** 注册 `reading-position`：刷新后恢复到尾块、保持暂停、切任务不串位；专项（node 75 pass、pytest 49 passed）和前序检查全部通过（shell,import,document-transport,reader,chat-focus,reading-position）。
+- [x] **Step 6: 提交。** `feat: persist scoped reading position with explicit restore`。M2 可交付完整阅读流程。
 
 ## M3：笔记与验收
 

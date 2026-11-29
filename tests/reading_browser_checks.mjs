@@ -139,5 +139,28 @@ export const checks = {
   await page.click('#sendChatBtn');
   await page.waitForFunction(()=>document.querySelectorAll('.chat-bubble.user').length>=2,undefined,{timeout:20000});
   assert.ok(true);
+ },
+ async 'reading-position'(page,fixture){
+  await page.goto(fixture.base_url);
+  await page.evaluate(()=>localStorage.setItem('videoinsight_client_id','reading-browser'));
+  await page.goto(fixture.base_url+'/view/'+fixture.tasks.timed);
+  await page.waitForFunction(()=>document.querySelectorAll('#transcriptOutput .reader-block').length>0,undefined,{timeout:15000});
+  await page.fill('#transcriptSearch','第40句');
+  await page.waitForFunction(()=>document.querySelector('#transcriptOutput mark')!==null,undefined,{timeout:5000});
+  await page.waitForTimeout(5600);
+  await page.goto(fixture.base_url+'/view/'+fixture.tasks.timed);
+  await page.waitForFunction(id=>document.querySelector('#taskId')?.textContent===id,fixture.tasks.timed,{timeout:15000});
+  await page.waitForFunction(()=>document.querySelector('#restoreReadingBanner')&&!document.querySelector('#restoreReadingBanner').hidden,undefined,{timeout:10000});
+  const banner=await page.evaluate(()=>document.querySelector('#restoreReadingLabel').textContent);
+  assert.ok(banner.includes('S2'),`恢复提示应指向尾块: ${banner}`);
+  await page.click('#restoreReadingBtn');
+  await page.waitForFunction(()=>[...document.querySelectorAll('#transcriptOutput .reader-block')].some(b=>b.dataset.blockId==='S2'),undefined,{timeout:5000});
+  const paused=await page.evaluate(()=>{const a=document.querySelector('#mediaAudio');return a.paused;});
+  assert.equal(paused,true,'恢复不得自动播放');
+  await page.goto(fixture.base_url+'/view/'+fixture.tasks.no_media);
+  await page.waitForFunction(()=>document.querySelectorAll('#transcriptOutput .reader-block').length>0,undefined,{timeout:15000});
+  await page.waitForTimeout(1200);
+  const hidden=await page.evaluate(()=>document.querySelector('#restoreReadingBanner').hidden);
+  assert.ok(hidden,'未读过的任务不应出现恢复提示');
  }
 };

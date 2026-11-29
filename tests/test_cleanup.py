@@ -225,6 +225,33 @@ def test_prune_expired_tasks_uses_task_retention_setting(tmp_path: Path) -> None
     assert store.get(task.task_id) is None
 
 
+def test_prune_expired_tasks_clears_reading_positions(tmp_path: Path) -> None:
+    """保留期清理删除任务时必须级联清掉阅读位置，且不建笔记级联。"""
+    from app.reading_store import ReadingPositionStore
+    settings = _settings_with_dirs(tmp_path)
+    store = SQLiteTaskStore(settings.db_path)
+    task = store.create(
+        AnalyzeRequest(url="https://example.com/a", mode=AnalysisMode.summary, use_mock=True)
+    )
+    store.set_succeeded(
+        task.task_id,
+        AnalysisResult(
+            mode=AnalysisMode.summary, transcript="位置级联验证文稿。", output="o",
+            media=MediaInfo(source_url=task.request.url),
+        ),
+    )
+    positions = ReadingPositionStore(settings.db_path)
+    from app.document import build_document
+    doc = build_document(task.task_id, store.get(task.task_id).result)
+    assert positions.put(task.task_id, None, doc.document_version, doc.blocks[0].id, 1.0, "transcript").block_id == "S1"
+    _backdate_task(settings, task.task_id, hours=48)
+
+    assert run_cleanup(store, settings, retention_hours=24).tasks_removed == 1
+    with sqlite3.connect(settings.db_path) as conn:
+        remaining = conn.execute("SELECT COUNT(*) FROM reading_positions").fetchone()[0]
+    assert remaining == 0
+
+
 def test_prune_removes_stale_intermediates_of_terminal_tasks(tmp_path: Path) -> None:
     """终态任务里的转写中间 WAV 是纯死重量，应被回收。"""
     settings = _settings_with_dirs(tmp_path)

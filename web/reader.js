@@ -17,10 +17,10 @@
     if (!root) throw new Error('reader root element is required');
     const state = {
       blocks: [], version: '', text: '', offsets: [],
-      heights: new Map(), estimate: 40, totalHeight: 0,
+      heights: new Map(), estimate: 40, totalHeight: 0, prefix: [0],
       matches: [], matchIndex: -1, query: '',
       following: false, selected: new Set(), activeIndex: -1,
-      rendered: new Map(), focusIndex: -1,
+      rendered: new Map(), focusIndex: -1, lastReportedIndex: -1,
       scrollListener: null, mediaListener: null, autoScrollUntil: 0, disposed: false,
     };
 
@@ -37,11 +37,7 @@
       return isWindow(scrollRoot) ? rect.top + scrollTop() : rect.top - scrollRoot.getBoundingClientRect().top + scrollRoot.scrollTop;
     };
 
-    const blockTop = (index) => {
-      let sum = 0;
-      for (let i = 0; i < index; i += 1) sum += state.heights.get(i) ?? state.estimate;
-      return sum;
-    };
+    const blockTop = (index) => state.prefix[index] ?? 0;
 
     function layout() {
       if (state.disposed || !state.blocks.length) return;
@@ -104,9 +100,11 @@
           for (const h of state.heights.values()) { total += h; n += 1; }
           state.estimate = total / n;
         }
-        let total = 0;
-        for (let i = 0; i < count; i += 1) total += state.heights.get(i) ?? state.estimate;
-        state.totalHeight = total;
+        state.prefix = [0];
+        for (let i = 0; i < count; i += 1) {
+          state.prefix.push(state.prefix[i] + (state.heights.get(i) ?? state.estimate));
+        }
+        state.totalHeight = state.prefix[count];
       }
       syncClasses();
     }
@@ -197,6 +195,26 @@
       if (Date.now() < state.autoScrollUntil) return;
       stopFollowing();
       layout();
+      reportVisibleBlock();
+    }
+
+    function reportVisibleBlock() {
+      if (!state.blocks.length) return;
+      const height = viewportHeight();
+      const target = scrollTop() - contentTop() + height * 0.25;
+      let index = -1;
+      for (let i = 0; i < state.blocks.length; i += 1) {
+        const bottom = blockTop(i) + (state.heights.get(i) ?? state.estimate);
+        if (bottom >= target) { index = i; break; }
+      }
+      if (index >= 0) reportBlock(index);
+    }
+
+    function reportBlock(index) {
+      if (index < 0 || index >= state.blocks.length || index === state.lastReportedIndex) return;
+      state.lastReportedIndex = index;
+      const m = currentMedia();
+      onActiveBlock({ block_id: state.blocks[index].id, seconds: m && Number.isFinite(m.currentTime) ? m.currentTime : null });
     }
 
     function onTimeUpdate() {
@@ -309,6 +327,7 @@
       const el = blockElement(match.block_index);
       if (el) scrollToBlock(match.block_index);
       markMatches();
+      reportBlock(match.block_index);
     }
 
     function nextMatch(delta) {
@@ -336,6 +355,7 @@
       }
       const block = state.blocks[index];
       if (seekMedia && typeof block.start === 'number' && block.end > block.start) seekTo(block.start);
+      reportBlock(index);
       return true;
     }
 
@@ -346,7 +366,7 @@
       state.estimate = 40;
       state.totalHeight = state.blocks.length * state.estimate;
       state.matches = []; state.matchIndex = -1; state.query = '';
-      state.selected = new Set(); state.activeIndex = -1; state.focusIndex = -1;
+      state.selected = new Set(); state.activeIndex = -1; state.focusIndex = -1; state.lastReportedIndex = -1;
       state.rendered.forEach((el) => el.remove());
       state.rendered = new Map();
       rebuildIndex();

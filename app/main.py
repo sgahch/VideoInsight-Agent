@@ -57,6 +57,8 @@ from app.uploads import UploadInit, UploadOptions, UploadStore
 from app.regeneration import PREFIX as REGENERATION_PREFIX, RegenerateRequest, RegenerationStore, run_regeneration_task
 from app.retrieval import prepare_evidence, delete_index, citation_diagnostics
 from app.document import build_document, readable, reading_state, DocumentVersionConflict
+from app.reading_api import create_reading_router
+from app.reading_store import ReadingPositionStore
 from app.schemas import TaskDocument, ReadingTaskState
 
 
@@ -133,6 +135,7 @@ def _resume_task(item: PendingTask) -> None:
 def _run_artifact_cleanup() -> None:
     """同步执行一次产物回收，失败只记日志——回收绝不能影响服务启动。"""
     try:
+        ReadingPositionStore(task_store.db_path).init_schema()
         UploadStore(settings).cleanup_expired()
         report = run_cleanup(task_store, settings)
     except Exception as exc:  # noqa: BLE001 - 回收是尽力而为的后台动作
@@ -255,6 +258,10 @@ app.middleware("http")(auth_middleware)
 app.include_router(account_router)
 app.include_router(comments_router)
 app.include_router(helper_router)
+app.include_router(create_reading_router(
+    get_store=lambda: task_store,
+    resolve_owner=_client_id_from_header,
+))
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 WEB_DIR = PROJECT_ROOT / "web"

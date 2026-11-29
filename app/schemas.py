@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import math
 from datetime import datetime
 from enum import Enum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class AnalysisMode(str, Enum):
@@ -186,6 +187,28 @@ class ReadingTaskState(TaskRecord):
     result: dict[str, Any] | None = None
     view: Literal['reading'] = 'reading'
     document: dict[str, Any] = Field(default_factory=dict)
+
+
+class ReadingPositionWrite(BaseModel):
+    document_version: str = Field(min_length=1, max_length=128)
+    block_id: str = Field(min_length=1, max_length=16)
+    seconds: float | None = Field(default=None, description="可空的播放秒数；无对应时间范围时不保存")
+    tab: Literal['transcript', 'summary', 'comments']
+
+    @model_validator(mode='after')
+    def _finite_seconds(self):
+        if self.seconds is not None and (not math.isfinite(self.seconds) or self.seconds < 0):
+            raise ValueError('seconds 必须是有限的非负数。')
+        return self
+
+
+class ReadingPosition(BaseModel):
+    task_id: str
+    document_version: str
+    block_id: str
+    seconds: float | None
+    tab: Literal['transcript', 'summary', 'comments']
+    updated_at: str
 
 
 class ChatMessage(BaseModel):
