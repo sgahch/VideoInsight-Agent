@@ -2699,6 +2699,7 @@
   }
 
   function bindThemeToggle() {
+    if (document.body.classList.contains('reading-workspace')) { applyTheme('light'); return; }
     applyTheme(loadTheme());
     els.themeToggle.addEventListener("click", () => {
       const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
@@ -3082,6 +3083,7 @@
     setIdentityControls(false);
     bindEvents();
     queueView = window.VideoQueue.create({
+      onViewChange: (view) => window.readingWorkspace?.setView(view),
       fetchJson,
       openTask: openHistoryTask,
       stopWatching: stopPolling,

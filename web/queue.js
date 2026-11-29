@@ -43,6 +43,7 @@
         options.stopWatching();
         selectedId = null;
         document.body.dataset.view = "queue";
+        options.onViewChange?.("queue", null);
         delete document.body.dataset.detailLoading;
         $("taskDetailHeader").hidden = true;
         if (push && location.pathname !== "/") history.pushState({}, "", "/");
@@ -55,6 +56,7 @@
       function showDetail(taskId) {
         selectedId = taskId;
         document.body.dataset.view = "detail";
+        options.onViewChange?.("detail", taskId);
         document.body.dataset.detailLoading = "true";
         $("taskDetailHeader").hidden = false;
         $("taskDetailTitle").textContent = "正在加载任务…";

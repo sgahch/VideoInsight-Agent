@@ -126,8 +126,8 @@ ego-browser nodejs -e "await import('$readingCheckUri')"
 
 **Interfaces:** Consumes `VideoQueue.create(options)` 与现有配置表单，给 options 增加可选 `onViewChange(view,taskId)` 回调，由 showHome/showDetail 发出，旧调用不传也可用。Produces `VideoWorkspace.create({onPaneChange}) -> {setView('queue'|'detail'|'notes'),setPane('read'|'chat'|'notes'),openSettings(section):boolean,closeSettings(),dispose()}`；设置 section 为 model/asr/platform/account，成功打开返回 true。app 在 onViewChange 中组装控制器生命周期。保留 `queueHomeLink/backToQueue/taskId/videoUrl/linkSubmit/chatInput/summaryOutput/transcriptOutput/commentsOutput` 及登录助手所需 DOM ID。
 
-- [ ] **Step 1: 建立执行基线。** 按工作树 skill 建分支，记录 Python、Node、Git 版本并按 Task 10 的全套 Python／Node 命令跑原有回归，保存通过数、跳过项和已有失败；不把历史记录代作基线。
-- [ ] **Step 2: 写行为失败测试及其隔离夹具。** 夹具种入有时间戳、无时间戳、失败但完整、失败且不完整、缺媒体任务。`tests/workspace.test.cjs` 验证设置开关保留原表单节点与焦点；检查注册名 `shell` 验证从首页到 `/view/{id}`、刷新、后退仍打开正确任务，模型／ASR／平台／账号入口可达，首次没有未接入的笔记按钮。夹具只用 Mock，不意外调用付费服务。
+- [x] **Step 1: 建立执行基线。** 按工作树 skill 建分支，记录 Python、Node、Git 版本并按 Task 10 的全套 Python／Node 命令跑原有回归，保存通过数、跳过项和已有失败；不把历史记录代作基线。
+- [x] **Step 2: 写行为失败测试及其隔离夹具。** 夹具种入有时间戳、无时间戳、失败但完整、失败且不完整、缺媒体任务。`tests/workspace.test.cjs` 验证设置开关保留原表单节点与焦点；检查注册名 `shell` 验证从首页到 `/view/{id}`、刷新、后退仍打开正确任务，模型／ASR／平台／账号入口可达，首次没有未接入的笔记按钮。夹具只用 Mock，不意外调用付费服务。
 
 ```javascript
 assert.equal(document.querySelectorAll('#chatInput').length, 1);
@@ -136,10 +136,10 @@ assert.equal(document.querySelector('#cookieText'), originalCookieTextNode);
 assert.equal(document.activeElement, settingsTriggerAfterClose);
 ```
 
-- [ ] **Step 3: 运行失败检查。** `node --test tests/workspace.test.cjs`；启动夹具并运行公共 Ego 检查入口。预期新 workspace 模块／布局断言失败；确认不是解释器或夹具失败。
-- [ ] **Step 4: 实现骨架和适配。** 按设计暖白／灰绿与三栏骨架移动已有节点；主区域只留原文、要点、评论，raw JSON／线程池／诊断移入次级入口，设置用可聚焦的 dialog。窄屏使用同区域切换。默认新界面浅色，保留旧主题偏好数据但不启用旧深色规则；独立评论／账号页不被新样式影响。app.js 仅组装 workspace，不重写登录和模型配置逻辑。
-- [ ] **Step 5: 验证。** `node --test tests/workspace.test.cjs tests/asr-settings.test.cjs tests/local-login.test.cjs tests/browser-identity.test.cjs` 通过，Ego `shell` 通过，1440/390px 主视图截图检查。workspace 脚本在 app.js 前加载，新工作台 CSS 最后加载。
-- [ ] **Step 6: 提交。** `feat: add reading workspace shell and settings navigation`。
+- [x] **Step 3: 运行失败检查。** `node --test tests/workspace.test.cjs`；启动夹具并运行公共 Ego 检查入口。预期新 workspace 模块／布局断言失败；确认不是解释器或夹具失败。
+- [x] **Step 4: 实现骨架和适配。** 按设计暖白／灰绿与三栏骨架移动已有节点；主区域只留原文、要点、评论，raw JSON／线程池／诊断移入次级入口，设置用可聚焦的 dialog。窄屏使用同区域切换。默认新界面浅色，保留旧主题偏好数据但不启用旧深色规则；独立评论／账号页不被新样式影响。app.js 仅组装 workspace，不重写登录和模型配置逻辑。
+- [x] **Step 5: 验证。** `node --test tests/workspace.test.cjs tests/asr-settings.test.cjs tests/local-login.test.cjs tests/browser-identity.test.cjs` 通过，Ego `shell` 通过，1440/390px 主视图截图检查。workspace 脚本在 app.js 前加载，新工作台 CSS 最后加载。
+- [x] **Step 6: 提交。** `feat: add reading workspace shell and settings navigation`。
 
 ### Task 2: 统一导入、紧凑任务与失败恢复入口
 
