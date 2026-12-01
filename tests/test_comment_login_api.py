@@ -1,3 +1,4 @@
+import json
 import time
 from dataclasses import replace
 
@@ -5,6 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import app.account_auth as accounts
+import app.adapters.downloader as downloader
 import app.comments_api as proxy
 import app.comment_login as login
 import app.comment_login_api as api
@@ -12,7 +14,7 @@ import app.main as main
 from app.comment_login import LoginManager
 from crawler_service.credentials import CredentialStore
 from tests.test_comment_login import Browser, wait
-from tests.test_local_login import setup, A, B
+from tests.test_local_login import setup, private_path, A, B
 
 
 @pytest.fixture
@@ -50,9 +52,131 @@ def test_local_scan_is_bound_to_signed_account_and_never_returns_cookie(context)
     assert admin.delete(f"/comment-api/login/douyin/{sid}").status_code == 404
     assert CredentialStore(config.db_path).load("account:"+A, "dy")
     assert not CredentialStore(config.db_path).public("account:"+B, "dy")["stored"]
+    assert alice.get("/cookies/status").json()["has_login_cookie"]
+    assert not bob.get("/cookies/status").json()["exists"]
+    assert "synthetic" not in alice.get("/cookies/status").text
     sync = [c for c in calls if c[0] == "PUT"][-1]
     assert sync[2]["params"] == {"owner": "account:"+A}
     assert "synthetic" not in alice.get("/comment-api/login/douyin").text
+
+
+def test_platform_authorization_reuses_comment_session_and_refreshes_download_cookies(context, monkeypatch):
+    config, alice, bob, _, _, manager, calls = context
+    config = replace(config, comment_crawler_url="http://comments.internal", comment_crawler_token="test-token")
+    monkeypatch.setattr(main, "settings", config)
+    monkeypatch.setattr(api, "settings", config)
+    path = private_path(config, A)
+    path.parent.mkdir(parents=True)
+    path.write_text("# Netscape HTTP Cookie File\n.bilibili.com\tTRUE\t/\tFALSE\t0\tSESSDATA\tkeep-me\n", encoding="utf-8")
+
+    assert alice.get("/cookies/status").json()["authorization"]["shared_douyin_login"]
+    started = alice.post("/cookies/qr/start", headers={"Origin": "http://127.0.0.1:8003"})
+    assert started.status_code == 200, started.text
+    session_id = started.json()["session_id"]
+    wait(manager, session_id, "account:" + A, {"confirmed"})
+    assert alice.get(f"/cookies/qr/{session_id}/status").json()["completed"]
+    assert alice.get(f"/comment-api/login/douyin/{session_id}/status").json()["completed"]
+    assert bob.get(f"/cookies/qr/{session_id}/status").status_code == 404
+    assert not bob.get("/cookies/status").json()["exists"]
+    assert config.ytdlp_cookies_file.read_text() == "admin-cookie-preserved"
+    assert "keep-me" in path.read_text() and "sessionid" not in path.read_text()
+    assert alice.get("/cookies/status").json()["has_login_cookie"]
+    monkeypatch.setattr(downloader, "settings", config)
+    with accounts.task_account_scope("account:" + A):
+        header = downloader.DouyinShareDownloader(config.tmp_dir)._douyin_cookie_header()
+    assert header == "sessionid=synthetic=private"
+    assert any(method == "PUT" and url == "/platforms/dy/cookies" and extra["params"] == {"owner": "account:" + A}
+               for method, url, extra in calls)
+
+
+def test_platform_scan_saves_download_cookie_while_comment_service_is_outdated(context, monkeypatch):
+    config, alice, _, _, _, manager, _ = context
+    config = replace(config, comment_crawler_url="http://comments.internal", comment_crawler_token="test-token")
+    monkeypatch.setattr(main, "settings", config)
+    monkeypatch.setattr(api, "settings", config)
+
+    def upstream(method, path, **kwargs):
+        assert (method, path) == ("GET", "/health")
+        return {"account_cookies": False}
+    monkeypatch.setattr(proxy, "service_request", upstream)
+
+    response = alice.post("/cookies/qr/start")
+    assert response.status_code == 200, response.text
+    session_id = response.json()["session_id"]
+    wait(manager, session_id, "account:" + A, {"sync_failed"})
+    assert alice.get("/cookies/status").json()["has_login_cookie"]
+    assert CredentialStore(config.db_path).public("account:" + A, "dy")["status"] == "pending_sync"
+    assert alice.post("/comment-api/login/douyin/sync").status_code == 503
+
+
+def test_video_uses_a_newer_manual_import_until_the_next_scan(context, monkeypatch):
+    config, alice, _, _, _, _, _ = context
+    monkeypatch.setattr(downloader, "settings", config)
+    vault = CredentialStore(config.db_path)
+    owner = "account:" + A
+    old = vault.save(owner, "dy", "sessionid=original-scan", status="pending_sync")
+    response = alice.post("/cookies", files={"file": ("cookies.txt", b"sessionid=new-manual; ttwid=manual")})
+    assert response.status_code == 200, response.text
+    vault.set_status(owner, "dy", "active", old["revision"])
+    client = downloader.DouyinShareDownloader(config.tmp_dir)
+
+    with accounts.task_account_scope(owner):
+        assert client._douyin_cookie_header() == "sessionid=new-manual; ttwid=manual"
+        vault.save(owner, "dy", "sessionid=scan-without-ttwid")
+        assert client._douyin_cookie_header() == "sessionid=new-manual; ttwid=manual"
+        vault.save(owner, "dy", "sessionid=new-scan; ttwid=scan")
+        assert client._douyin_cookie_header() == "sessionid=new-scan; ttwid=scan"
+
+
+def test_existing_encrypted_comment_authorization_is_available_in_platform_settings(context):
+    config, alice, bob, _, _, _, _ = context
+    owner = "account:" + A
+    vault = CredentialStore(config.db_path)
+    vault.save(owner, "dy", "sessionid=existing; ttwid=existing")
+    legacy = vault._cipher().encrypt(json.dumps({
+        "owner": owner, "platform": "dy", "content": "sessionid=existing; ttwid=existing",
+    }).encode())
+    with vault.connect() as db:
+        db.execute("UPDATE platform_credentials SET encrypted=? WHERE owner=? AND platform='dy'", (legacy, owner))
+
+    assert alice.get("/cookies/status").json()["has_login_cookie"]
+    assert not private_path(config, A).exists()
+    assert not bob.get("/cookies/status").json()["has_login_cookie"]
+
+
+def test_online_platform_authorization_uses_signed_admin_without_a_client_id(context, monkeypatch):
+    config, _, _, admin, _, manager, calls = context
+    endpoint = "http://127.0.0.1:19222"
+    config = replace(config, comment_crawler_url="http://comments.internal", comment_crawler_token="test-token",
+                     cookie_login_mode="remote", cookie_qr_browser_url=endpoint)
+    monkeypatch.setattr(main, "settings", config)
+    monkeypatch.setattr(api, "settings", config)
+    config.ytdlp_cookies_file.unlink()
+
+    class AuthorizedBrowser(Browser):
+        def __init__(self, url):
+            assert url == endpoint
+
+        def open(self):
+            pass
+
+    monkeypatch.setattr(login, "BrowserConnection", AuthorizedBrowser)
+    https = TestClient(main.app, base_url="https://testserver", client=("203.0.113.10", 12345))
+    https.cookies.update(admin.cookies)
+    info = https.get("/cookies/status").json()["authorization"]
+    assert info["shared_douyin_login"] and info["mode"] == "remote"
+
+    assert https.post("/cookies/qr/start", headers={"Origin": "https://elsewhere.invalid"}).status_code == 403
+    response = https.post("/cookies/qr/start", headers={"Origin": "https://testserver"})
+    assert response.status_code == 200, response.text
+    session_id = response.json()["session_id"]
+    wait(manager, session_id, "admin:helper-admin", {"confirmed"})
+    assert https.get(f"/cookies/qr/{session_id}/status").json()["completed"]
+    assert https.get("/cookies/status").json()["has_login_cookie"]
+    assert not config.ytdlp_cookies_file.exists()
+    assert CredentialStore(config.db_path).public("admin:helper-admin", "dy")["status"] == "active"
+    sync = [extra for method, path, extra in calls if (method, path) == ("PUT", "/platforms/dy/cookies")]
+    assert len(sync) == 1 and sync[0]["params"] == {}
 
 
 def test_remote_and_cross_origin_cannot_open_local_browser(context):

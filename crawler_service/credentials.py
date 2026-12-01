@@ -92,19 +92,22 @@ class CredentialStore:
             value = json.loads(self._cipher().decrypt(row["encrypted"]))
             if value["owner"] != owner or value["platform"] != platform:
                 raise ValueError()
-            return {**meta, "content": value["content"]}
+            return {**meta, "content": value["content"], "saved_at": value.get("saved_at")}
         except (InvalidToken, ValueError, TypeError, KeyError):
             raise CredentialError("数据库授权无法解密，请重新扫码。") from None
 
     def save(self, owner, platform, content, *, expires_at=None, status="active"):
         if status not in {"active", "pending_sync"}:
             raise ValueError("Invalid credential state")
-        encrypted = self._cipher(create=True).encrypt(json.dumps({"owner": owner, "platform": platform, "content": content}).encode())
+        saved_at = time.time()
+        encrypted = self._cipher(create=True).encrypt(json.dumps({
+            "owner": owner, "platform": platform, "content": content, "saved_at": saved_at,
+        }).encode())
         with self.connect() as db:
             db.execute("""INSERT INTO platform_credentials VALUES(?,?,?,?,?,?,?)
                 ON CONFLICT(owner,platform) DO UPDATE SET encrypted=excluded.encrypted,status=excluded.status,
                 expires=excluded.expires,updated=excluded.updated,revision=excluded.revision""",
-                (owner, platform, encrypted, status, expires_at, time.time(), uuid4().hex))
+                (owner, platform, encrypted, status, expires_at, saved_at, uuid4().hex))
         return self.public(owner, platform)
 
     def expire(self, owner, platform, *, revision=None):

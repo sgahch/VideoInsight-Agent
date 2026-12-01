@@ -295,7 +295,7 @@ class LoginManager:
                     return
                 session.status = "waiting"
                 if session.remote:
-                    session.message = "正在等待抖音二维码或手机确认，授权成功后会自动继续抓取。"
+                    session.message = "正在等待抖音二维码或手机确认。"
                 else:
                     session.message = f"{platform_label}窗口已连接，正在检测登录状态；已登录会自动保存，未登录请扫码并确认。" + ("如未显示二维码，请先点击抖音窗口中的“登录”。" if session.platform == "dy" else "")
             while time.monotonic() < session.deadline:

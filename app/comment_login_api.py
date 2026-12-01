@@ -62,17 +62,29 @@ def remote_douyin_browser(request):
     return None
 
 
+def shared_platform_login_mode(request):
+    if not (settings.comment_crawler_url and settings.comment_crawler_token):
+        return None
+    if remote_douyin_browser(request):
+        return "remote"
+    if settings.cookie_login_mode.strip().lower() in {"auto", "desktop"} and availability(request)["available"]:
+        return "desktop"
+    return None
+
+
 def qr_payload(request, session, *, allow_remote=False):
     if session and not local_request(request) and not (allow_remote and session.get("browser_mode") == "remote"):
         return {key: value for key, value in session.items() if key != "qr_image_url"}
     return session
 
 
-def sync_callback(owner):
+def sync_callback(owner, *, check_health=False):
     from app import comments_api
     config = settings
     params = {"owner": owner} if owner.startswith("account:") else {}
     def sync(content, expires):
+        if check_health:
+            _health_gate()
         comments_api.service_request("PUT", "/platforms/dy/cookies", config=config,
                                     params=params, json={"content": content, "expires_at": expires})
     return sync
@@ -104,28 +116,34 @@ def current(request: Request, response: Response):
             "session": qr_payload(request, login_manager.latest(owner, "dy"), allow_remote=remote)}
 
 
-@router.post("/start")
-def start(request: Request, response: Response):
+def start_douyin_login(request: Request, response: Response, *, for_video=False):
     owner = guard(request, response, mutation=True)
     remote_url = remote_douyin_browser(request)
     if not remote_url:
         require_launch_environment(request)
-    _health_gate()
+    if not for_video:
+        _health_gate()
     def validate():
         # Revalidate the original signed session, including revocation/password changes.
         try:
             return identity(request) == owner
         except HTTPException:
             return False
-    session = login_manager.start(owner, CredentialStore(settings.db_path), sync_callback(owner), validate,
-                                  platform="dy", remote_browser_url=remote_url)
+
+    session = login_manager.start(owner, CredentialStore(settings.db_path), sync_callback(owner, check_health=for_video),
+                                  validate, platform="dy", remote_browser_url=remote_url)
     return qr_payload(request, session, allow_remote=bool(remote_url))
+
+
+@router.post("/start")
+def start(request: Request, response: Response):
+    return start_douyin_login(request, response)
 
 
 @router.post("/sync")
 def sync(request: Request, response: Response):
     owner = guard(request, response, mutation=True)
-    return login_manager.sync(owner, CredentialStore(settings.db_path), sync_callback(owner))
+    return login_manager.sync(owner, CredentialStore(settings.db_path), sync_callback(owner, check_health=True))
 
 
 @router.get("/{session_id}/status")

@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 from urllib.parse import urlsplit
@@ -23,10 +24,17 @@ from app.adapters.audio import resolve_ffmpeg
 from app.adapters.bilibili import is_bilibili_video_url, resolve_bilibili_info
 from app.config import Settings, settings
 from app.account_auth import account_owner
-from app.cookies import cookie_logout_path, is_douyin_domain
+from app.cookies import (
+    cookie_logout_path,
+    is_douyin_domain,
+    normalize_cookie_upload,
+    summarize_cookie_file,
+    summarize_cookie_text,
+)
 from app.errors import ExternalDependencyError, WorkflowError
 from app.media_urls import canonical_media_url, media_hostname, media_platform, resolve_local_douyin_short_url
 from app.url_safety import PublicOnlyTransport, UnsafeURL
+from crawler_service.credentials import CredentialError, CredentialStore
 
 
 LOGGER = logging.getLogger(__name__)
@@ -558,20 +566,22 @@ class DouyinShareDownloader:
         )
 
     def _douyin_cookie_header(self) -> str:
-        """从项目 cookies 文件构造 Cookie 头，只取 douyin.com 域（含 iesdouyin）。
+        """读取当前账号授权，只向抖音分享页发送对应域的 Cookie。
 
         分享页数据只依赖 ttwid；发送其余同名 cookie 无害，但 365yg/amemv 等
         第三方域的 cookie 一律不发送。
         """
-        cookies_file = resolve_cookies_file(settings)
-        if cookies_file is None:
-            return ""
+        text = shared_douyin_cookie_text(settings, for_download=True)
+        if text is None:
+            cookies_file = resolve_cookies_file(settings)
+            if cookies_file is None:
+                return ""
+            try:
+                text = cookies_file.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                return ""
         pairs: dict[str, str] = {}
-        try:
-            lines = cookies_file.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
-            return ""
-        for line in lines:
+        for line in text.splitlines():
             line = line.strip().removeprefix("#HttpOnly_")
             if not line or line.startswith("#"):
                 continue
@@ -738,6 +748,38 @@ def cookie_storage_path(runtime_settings: Settings = settings) -> Path:
         key = hashlib.sha256(owner.encode()).hexdigest()
         return runtime_settings.db_path.parent / "account-cookies" / key / "cookies.txt"
     return runtime_settings.ytdlp_cookies_file or default_cookies_file(runtime_settings)
+
+
+def shared_douyin_cookie_text(runtime_settings: Settings, *, for_download: bool = False) -> str | None:
+    """Read the account's encrypted scan in memory, honoring a newer legacy import."""
+    if not runtime_settings.db_path.is_file():
+        return None
+    owner = account_owner()
+    if not owner:
+        owner = f"admin:{runtime_settings.auth_username}" if runtime_settings.auth_password_hash else "local"
+    try:
+        saved = CredentialStore(runtime_settings.db_path).load(owner, "dy")
+        if not saved:
+            return None
+        text = normalize_cookie_upload(saved["content"].encode("utf-8"))
+    except (AttributeError, CredentialError, OSError, ValueError, sqlite3.Error):
+        return None
+    saved_names = summarize_cookie_text(text)["present_important"]
+    if not saved_names:
+        return None
+    path = cookie_storage_path(runtime_settings)
+    try:
+        legacy_names = summarize_cookie_file(path)["present_important"]
+        if legacy_names:
+            has_ttwid = "ttwid" in saved_names
+            if for_download and has_ttwid != ("ttwid" in legacy_names):
+                return text if has_ttwid else None
+            saved_at = saved["saved_at"]
+            if saved_at is None or path.stat().st_mtime >= saved_at:
+                return None
+    except OSError:
+        pass
+    return text
 
 
 def resolve_cookies_file(runtime_settings: Settings = settings) -> Path | None:

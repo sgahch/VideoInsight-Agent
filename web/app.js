@@ -1991,23 +1991,31 @@
     return { text: `已配置，无登录态（${summary.count} 条）`, cls: "badge-accent" };
   }
 
+  function cookieLoginLabel() {
+    if (state.pendingCookieRetry) return "登录并自动重试该链接";
+    if (state.cookieAuthorization?.shared_douyin_login) {
+      return state.cookieAuthorization.mode === "desktop" ? "打开抖音登录窗口" : "登录抖音";
+    }
+    return "登录/刷新抖音 Cookies";
+  }
+
   function renderCookieAuthorization(capabilities) {
     const previousMode = state.cookieAuthorization?.mode;
     const desktop = capabilities?.mode === "desktop" && capabilities.desktop_available === true;
     const remote = capabilities?.mode === "remote" && capabilities.qr_available === true;
     state.cookieAuthorization = { ...capabilities, mode: remote ? "remote" : desktop ? "desktop" : "import" };
+    const legacyDesktop = desktop && !capabilities?.shared_douyin_login;
     els.cookieAdminControls.hidden = false;
     els.cookieReadOnly.hidden = true;
     els.startQrLogin.hidden = !desktop && !remote;
-    els.checkCookieBrowser.hidden = !desktop;
-    els.desktopCookieActions.hidden = !desktop;
-    els.cookieTextActions.classList.toggle("two", desktop);
-    els.cookieTextActions.classList.toggle("single", !desktop);
+    els.checkCookieBrowser.hidden = !legacyDesktop;
+    els.desktopCookieActions.hidden = !legacyDesktop;
+    els.cookieTextActions.classList.toggle("two", legacyDesktop);
+    els.cookieTextActions.classList.toggle("single", !legacyDesktop);
     els.cookieImportSummary.textContent = desktop || remote ? "手动导入与故障排查" : "导入平台 Cookies";
     els.cookieAuthHint.textContent = !state.accountIsAdmin ? "我的抖音授权 · 仅当前账号使用" : remote ? "管理员抖音授权" : desktop
       ? "本地桌面授权 · 抖音扫码 / 文件导入" : "文件 / 文本导入 · 当前服务无桌面登录窗口";
-    els.startQrLogin.textContent = state.pendingCookieRetry
-      ? "登录并自动重试该链接" : "登录/刷新抖音 Cookies";
+    els.startQrLogin.textContent = cookieLoginLabel();
     if (previousMode !== state.cookieAuthorization.mode) {
       els.cookieImport.open = !desktop && !remote;
     }
@@ -2136,8 +2144,7 @@
     els.qrMobileHint.hidden = true;
     els.qrExpiry.hidden = true;
     els.qrStage.setAttribute("aria-busy", "false");
-    els.startQrLogin.textContent = state.pendingCookieRetry
-      ? "登录并自动重试该链接" : "登录/刷新抖音 Cookies";
+    els.startQrLogin.textContent = cookieLoginLabel();
   }
 
   function scheduleQrPoll() {
@@ -2224,7 +2231,7 @@
       state.qrSessionId = session.session_id;
       state.qrAttempts = 0;
       renderQrSession(session);
-      els.cancelQrLogin.hidden = !remote;
+      els.cancelQrLogin.hidden = !remote && !state.cookieAuthorization.shared_douyin_login;
       els.startQrLogin.textContent = remote ? "刷新二维码" : "重新打开登录窗口";
       await pollQrLogin();
     } catch (error) {
@@ -2253,19 +2260,19 @@
       const status = await fetchJson(`/cookies/qr/${sessionId}/status`, {}, 10000);
       if (state.qrSessionId !== sessionId) return;
       state.qrFailures = 0;
-      if (status.completed) {
+      if (status.completed || status.status === "sync_failed") {
         stopQrPolling();
         els.qrImage.hidden = true;
         els.qrImage.removeAttribute("src");
-        els.qrStage.hidden = true;
-        setQrMessage(status.message || "扫码登录成功，Cookies 已保存。");
-        setCookieMessage(status.message || "扫码登录成功，Cookies 已保存。", "ok");
+        els.qrView.hidden = true;
+        const message = status.message || "扫码登录成功，Cookies 已保存。";
+        setCookieMessage(message, status.completed ? "ok" : "error");
         await refreshCookieStatus();
         await retryPendingCookieTask();
         return;
       }
       renderQrSession(status);
-      if (["expired", "failed", "cancelled"].includes(status.status)) {
+      if (["expired", "failed", "cancelled", "cleanup_failed"].includes(status.status)) {
         stopQrPolling();
         els.qrPlaceholder.textContent = status.status === "expired" ? "二维码已过期" : "二维码不可用";
         els.qrImage.removeAttribute("src");
@@ -3173,13 +3180,8 @@
     try {
       const health = await fetchJson("/health", {}, 8000);
       if (typeof health?.login_required !== "boolean") throw new Error("Invalid health response");
-      const cookieState = health.cookies_file
-        ? "cookies 文件已配置"
-        : health.cookies_from_browser
-          ? `浏览器 cookies：${health.cookies_from_browser}`
-          : "未配置 cookies";
       els.statusDot.classList.remove("is-offline");
-      els.serviceState.textContent = `服务正常 · 默认 ${health.mock_mode ? "Mock" : "真实"} 模式 · ${cookieState}`;
+      els.serviceState.textContent = `服务正常 · 默认 ${health.mock_mode ? "Mock" : "真实"} 模式`;
 
       accountLoginEnabled = health.login_required;
       document.getElementById("accountLogout").hidden = !accountLoginEnabled;

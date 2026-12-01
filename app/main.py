@@ -18,10 +18,18 @@ from app.config import settings
 from app.account_auth import ACCOUNT_OWNER_PREFIX, _check_origin, account_owner, login_required, router as account_router
 from app.comments_api import private_service_params, router as comments_router, service_request
 from app.adapters.asr import format_transcript
-from app.adapters.downloader import YtDlpDownloader, browser_cookie_fallback_allowed, cookie_storage_path, is_douyin_url, resolve_cookies_file, select_downloader
+from app.adapters.downloader import (
+    YtDlpDownloader,
+    browser_cookie_fallback_allowed,
+    cookie_storage_path,
+    is_douyin_url,
+    resolve_cookies_file,
+    select_downloader,
+    shared_douyin_cookie_text,
+)
 from app.adapters.llm import MockLlmAnalyzer, OpenAICompatibleAnalyzer
 from app.browser_cookies import BrowserCookieError, capture_douyin_cookies, cookie_browser_capabilities, cookie_browser_status, start_cookie_browser
-from app.cookies import summarize_cookie_file, write_normalized_cookie_file
+from app.cookies import summarize_cookie_file, summarize_cookie_text, write_normalized_cookie_file
 from app.errors import VideoInsightError
 from app.qr_login import QRLoginError, check_qr_login, start_qr_login
 from app.remote_qr import RemoteQRLoginError, remote_qr_manager
@@ -259,10 +267,9 @@ app.include_router(helper_router)
 # 评论中心扫码登录路由必须直接挂到 app 上：FastAPI 0.141 的 include_router
 # 是惰性嵌套（_IncludedRouter），二级嵌套不会被展开，导致 /comment-api/login/*
 # 全部 404。不要改回在 comments_api 模块尾部嵌套 include。
-from app.comment_login_api import router as comment_login_router
-from app.comment_login_api import bilibili_router as comment_bilibili_login_router
-app.include_router(comment_login_router)
-app.include_router(comment_bilibili_login_router)
+from app import comment_login_api
+app.include_router(comment_login_api.router)
+app.include_router(comment_login_api.bilibili_router)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 WEB_DIR = PROJECT_ROOT / "web"
@@ -604,9 +611,18 @@ def upload_cookies(file: UploadFile = File(...)) -> dict[str, object]:
 @app.get("/cookies/status")
 def get_cookies_status(request: Request, response: Response) -> dict[str, object]:
     response.headers["Cache-Control"] = "private, no-store"
+    shared_mode = comment_login_api.shared_platform_login_mode(request)
+    authorization = (
+        {"mode": shared_mode, "desktop_available": shared_mode == "desktop", "qr_available": shared_mode == "remote",
+         "reason": None, "shared_douyin_login": True}
+        if shared_mode else cookie_browser_capabilities(settings)
+    )
+    shared = shared_douyin_cookie_text(settings)
+    summary = ({"exists": True, **summarize_cookie_text(shared)} if shared is not None
+               else summarize_cookie_file(_cookie_storage_path()))
     return {
-        **summarize_cookie_file(_cookie_storage_path()),
-        "authorization": cookie_browser_capabilities(settings),
+        **summary,
+        "authorization": authorization,
         "scope": "account" if account_owner() else "administrator",
         "local_helper": helper_capabilities(request, settings),
     }
@@ -637,8 +653,10 @@ def clear_cookies(request: Request, response: Response) -> dict[str, object]:
 
 @app.post("/cookies/qr/start")
 def start_qr_cookie_login(
-    response: Response, x_client_id: str | None = Header(default=None),
+    request: Request, response: Response, x_client_id: str | None = Header(default=None),
 ) -> dict[str, object]:
+    if comment_login_api.shared_platform_login_mode(request):
+        return comment_login_api.start_douyin_login(request, response, for_video=True)
     response.headers["Cache-Control"] = "no-store"
     try:
         return start_qr_login(settings, _client_id_from_header(x_client_id))
@@ -650,8 +668,10 @@ def start_qr_cookie_login(
 
 @app.get("/cookies/qr/{session_id}/status")
 def get_qr_cookie_login_status(
-    session_id: str, response: Response, x_client_id: str | None = Header(default=None),
+    session_id: str, request: Request, response: Response, x_client_id: str | None = Header(default=None),
 ) -> dict[str, object]:
+    if comment_login_api.shared_platform_login_mode(request):
+        return comment_login_api.status(session_id, request, response)
     response.headers["Cache-Control"] = "no-store"
     try:
         return check_qr_login(session_id, settings, _client_id_from_header(x_client_id))
@@ -663,8 +683,10 @@ def get_qr_cookie_login_status(
 
 @app.delete("/cookies/qr/{session_id}")
 def cancel_qr_cookie_login(
-    session_id: str, response: Response, x_client_id: str | None = Header(default=None),
+    session_id: str, request: Request, response: Response, x_client_id: str | None = Header(default=None),
 ) -> dict[str, object]:
+    if comment_login_api.shared_platform_login_mode(request):
+        return comment_login_api.cancel(session_id, request, response)
     response.headers["Cache-Control"] = "no-store"
     try:
         return remote_qr_manager.cancel(session_id, _client_id_from_header(x_client_id))
