@@ -91,6 +91,9 @@ class MediaInfo(BaseModel):
     author: str | None = None
     duration: float | None = None
     source_url: str
+    source_kind: str = 'video'
+    image_count: int = 0
+    image_paths: list[str] = Field(default_factory=list)
 
 
 class CommentItem(BaseModel):

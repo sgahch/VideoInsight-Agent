@@ -9,6 +9,7 @@ from app.schemas import TranscriptSegment, AnalyzeRequest
 from app.adapters.multi_asr import ProviderError, pin_provider
 
 def setup_engine(tmp_path,monkeypatch,handler,**changes):
+    monkeypatch.setattr('app.adapters.multi_asr.importlib.util.find_spec', lambda name: True)
     from app.adapters.paid_asr import PaidQwenTranscriber
     source=tmp_path/'speech.wav'
     with wave.open(str(source),'wb') as out:

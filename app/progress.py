@@ -158,6 +158,8 @@ class _Tracker:
     download_done_at: float | None = None
     media_duration: float | None = None
     transcribe_started_at: float | None = None
+    transcribe_waiting: bool = False
+    transcribe_stage: str = 'transcribing'
     transcribe_done: int = 0
     transcribe_total: int = 0
     transcribe_done_at: float | None = None
@@ -201,6 +203,15 @@ class ProgressReporter:
             if media_duration is not None:
                 t.media_duration = media_duration
 
+    def mark_transcribe_waiting(self, media_duration: float | None, total: int) -> None:
+        with _lock:
+            t = _trackers.get(self._task_id)
+            if t is not None:
+                t.transcribe_waiting = True
+                if media_duration and media_duration > 0:
+                    t.media_duration = media_duration
+                t.transcribe_total = max(0, int(total))
+
     def mark_transcribe_started(
         self,
         media_duration: float | None,
@@ -211,6 +222,7 @@ class ProgressReporter:
             t = _trackers.get(self._task_id)
             if t is None:
                 return
+            t.transcribe_waiting = False
             if t.download_done_at is None:
                 # 上传文件没有下载阶段；兼容调用方漏报时也不要显示“下载中”。
                 t.download_done_at = time.monotonic()
@@ -219,6 +231,13 @@ class ProgressReporter:
             if t.transcribe_started_at is None:
                 t.transcribe_started_at = time.monotonic()
             t.transcribe_total = max(0, int(total))
+
+    def mark_image_ocr_started(self, total: int) -> None:
+        self.mark_transcribe_started(None, total)
+        with _lock:
+            tracker = _trackers.get(self._task_id)
+            if tracker is not None:
+                tracker.transcribe_stage = 'reading_images'
 
     def on_transcribe_chunk(self, done: int, total: int) -> None:
         with _lock:
@@ -282,6 +301,8 @@ def get_snapshot(task_id: str, results_dir: str | Path) -> dict[str, Any] | None
             "download_done_at": t.download_done_at,
             "media_duration": t.media_duration,
             "transcribe_started_at": t.transcribe_started_at,
+            "transcribe_waiting": t.transcribe_waiting,
+            "transcribe_stage": t.transcribe_stage,
             "transcribe_done": t.transcribe_done,
             "transcribe_total": t.transcribe_total,
             "transcribe_done_at": t.transcribe_done_at,
@@ -316,6 +337,10 @@ def get_snapshot(task_id: str, results_dir: str | Path) -> dict[str, Any] | None
     if snap["done_at"] is not None:
         return _pack(task_id, "done", 100.0, 0.0, snap, now, estimated_total)
 
+    if snap["transcribe_waiting"]:
+        return _pack(task_id, "waiting_asr", snap["last_progress"],
+                     transcribe_est + analysis_est, snap, now, estimated_total)
+
     # 分析中：前两阶段使用真实耗时，LLM 阶段按历史样本估算推进。
     if snap["analyzing_at"] is not None:
         elapsed_total = max(0.0, now - snap["started_at"])
@@ -341,16 +366,12 @@ def get_snapshot(task_id: str, results_dir: str | Path) -> dict[str, Any] | None
         done = snap["transcribe_done"]
         total = snap["transcribe_total"]
         chunk_frac = clamp(done / total) if total else 0.0
-        elapsed_t = now - snap["transcribe_started_at"]
-        time_frac = clamp(elapsed_t / transcribe_est) if transcribe_est else 0.0
-        frac = max(chunk_frac, time_frac)
-        if done < total:
-            frac = min(frac, 0.995)
-        before = max(0.0, snap["transcribe_started_at"] - snap["started_at"])
-        progress = 100.0 * (before + transcribe_est * frac) / estimated_total
-        remaining_t = max(0.0, transcribe_est * (1.0 - frac))
+        # Only completed chunks advance the bar. Elapsed time adjusts ETA alone.
+        before_progress = 10.0 if snap["download_required"] else 0.0
+        progress = before_progress + (90.0 - before_progress) * chunk_frac
+        remaining_t = max(0.0, transcribe_est * (1.0 - chunk_frac))
         eta = remaining_t + analysis_est
-        return _pack(task_id, "transcribing", progress, eta, snap, now, estimated_total)
+        return _pack(task_id, snap['transcribe_stage'], progress, eta, snap, now, estimated_total)
 
     # 媒体已准备好但 ASR 尚未回调的瞬间，给用户一个明确的转写中状态。
     if snap["download_done_at"] is not None:

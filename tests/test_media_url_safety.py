@@ -41,6 +41,7 @@ def public_dns(monkeypatch):
 
 
 @pytest.mark.parametrize("url, expected", [
+    ("https://www.iesdouyin.com/share/slides/7713289945494775266/?is_slides=1", "https://www.douyin.com/video/7713289945494775266"),
     ("https://m.douyin.com/share/video/123?redirect=http://127.0.0.1", "https://www.douyin.com/video/123"),
     ("https://www.douyin.com/discover?modal_id=123", "https://www.douyin.com/video/123"),
     ("https://www.kuaishou.com/short-video/abc123", "https://www.kuaishou.com/short-video/abc123"),

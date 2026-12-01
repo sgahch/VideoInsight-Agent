@@ -249,7 +249,7 @@ class UploadStore:
                 os.replace(temporary, target)
                 request = AnalyzeRequest(
                     url=f"upload://{row['filename']}", label=row["filename"], client_id=owner,
-                    **options.model_dump(),
+                    **options.model_dump(exclude_unset=True),
                 )
                 from app.adapters.multi_asr import pin_provider
                 request = pin_provider(request, self.settings)

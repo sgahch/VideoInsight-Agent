@@ -34,6 +34,7 @@ SHORT_HOSTS = {
     "xhslink.cn", "www.xhslink.cn",
 }
 _INPUT_ERROR = "普通账号仅支持抖音、快手、B站、小红书和 YouTube 的官方单视频链接。"
+_DOUYIN_SHORT_TARGET_ERROR = "短链接没有指向抖音作品，请从作品页重新复制分享链接。"
 
 
 def media_hostname(raw: str) -> str | None:
@@ -92,7 +93,7 @@ def _canonical_shape(raw: str) -> tuple[str, bool]:
         # Short links identify a video by path, never by a user-supplied next URL.
         return f"https://{host}{path.rstrip('/')}", True
     if platform == "douyin":
-        match = re.fullmatch(r"/(?:share/)?(?:video|note)/([0-9]{1,30})/?", path)
+        match = re.fullmatch(r"/(?:share/)?(?:video|note|slides)/([0-9]{1,30})/?", path)
         video_id = match[1] if match else (
             _parameter(query, "modal_id") if path in {"", "/", "/discover", "/recommend"} else None
         )
@@ -145,20 +146,54 @@ def canonical_media_url(raw: str, *, resolve_short: bool = False) -> str:
     validate_public_url(raw, allow_query=True)
     if not is_short or not resolve_short:
         return canonical
+    return _resolve_short_url(canonical, public_only=True)
+
+
+def resolve_local_douyin_short_url(raw: str) -> str:
+    """Resolve an official Douyin short link using the local app's network."""
+    canonical, is_short = _canonical_shape(raw)
+    if not is_short or media_hostname(canonical) != "v.douyin.com":
+        raise UnsafeURL(_DOUYIN_SHORT_TARGET_ERROR)
+    return _resolve_short_url(canonical, public_only=False)
+
+
+def _get_short_redirect(client: httpx.Client, url: str, *, retry: bool) -> httpx.Response:
+    if retry:
+        try:
+            response = client.get(url)
+        except httpx.TransportError:
+            pass
+        else:
+            if response.status_code not in {502, 503, 504}:
+                return response
+    return client.get(url)
+
+
+def _resolve_short_url(canonical: str, *, public_only: bool) -> str:
     platform = media_platform(canonical)
+    douyin = platform == "douyin"
+    target_error = (_DOUYIN_SHORT_TARGET_ERROR if douyin else
+                    "短链接未指向单个视频，请粘贴作品的完整官方链接。")
     with httpx.Client(
-        transport=PublicOnlyTransport(), trust_env=False, timeout=10, follow_redirects=False,
+        transport=PublicOnlyTransport() if public_only else None,
+        trust_env=False, timeout=10, follow_redirects=False,
     ) as client:
         for _ in range(5):
-            response = client.get(canonical)
+            response = _get_short_redirect(client, canonical, retry=douyin)
             if not response.is_redirect or "location" not in response.headers:
                 response.raise_for_status()
-                raise UnsafeURL("短链接未指向单个视频，请粘贴作品的完整官方链接。")
-            target = str(response.url.join(response.headers["location"]))
-            next_url, is_short = _canonical_shape(target)
+                raise UnsafeURL(target_error)
+            try:
+                target = str(response.url.join(response.headers["location"]))
+                next_url, is_short = _canonical_shape(target)
+            except (UnsafeURL, httpx.InvalidURL) as exc:
+                if douyin:
+                    raise UnsafeURL(target_error) from exc
+                raise
             if media_platform(next_url) != platform:
-                raise UnsafeURL("短链接跳转到了其他平台，已停止访问。")
-            validate_public_url(target, allow_query=True)
+                raise UnsafeURL(target_error if douyin else "短链接跳转到了其他平台，已停止访问。")
+            if public_only:
+                validate_public_url(target, allow_query=True)
             canonical = next_url
             if not is_short:
                 return canonical

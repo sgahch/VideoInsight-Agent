@@ -118,14 +118,22 @@ class BilibiliCollector:
         raise AssertionError("unreachable")
 
     def save(self, raw_items, root=None):
-        rows = []
+        rows, discovered = [], {}
         try:
             for raw in items(raw_items):
-                rows.append(normalized(raw, root))
+                row = normalized(raw, root)
+                rows.append(row)
+                if root is None:
+                    discovered[row["comment_id"]] = None
+                    discovered[row["comment_id"]] = integer(raw.get("rcount"))
         finally:
             # A malformed row must not discard the valid rows preceding it.
             if rows:
-                self.store.save(self.job_id, rows)
+                try:
+                    self.store.save(self.job_id, rows, strict_relations=True,
+                                    discovered_replies=discovered if root is None else None)
+                except ValueError:
+                    raise BilibiliError("malformed") from None
                 self.received += len(rows)
                 if self.first_data is None:
                     self.first_data = time.monotonic() - self.started
@@ -154,7 +162,11 @@ class BilibiliCollector:
             self.checkpoint(stream, {"next_page": 1, "expected": 0, "seen": []}, True)
             return
         page = integer(cursor.get("next_page", 1), positive=True)
+        if page > 1 and "traversed" not in cursor:
+            page, cursor = 1, {"seen": []}
         seen = list(cursor.get("seen", []))
+        traversed = set(cursor.get("traversed", []))
+        previous_size = cursor.get("size")
         while True:
             self.progress("核对回复")
             data = await self.call(self.client.replies, aid, root, page)
@@ -170,15 +182,23 @@ class BilibiliCollector:
                 raise BilibiliError("malformed")
             if count != expected or not rows:
                 raise BilibiliError("count")
+            expected_length = min(size, max(0, count - (num - 1) * size))
+            page_ids = {row["comment_id"] for row in rows}
+            if (len(rows) != expected_length or len(page_ids) != len(rows)
+                    or traversed.intersection(page_ids) or (previous_size is not None and size != previous_size)):
+                raise BilibiliError("count")
+            traversed.update(page_ids)
+            previous_size = size
             digest = signature(row["comment_id"] for row in rows)
             if digest in seen:
                 raise BilibiliError("pagination")
             seen.append(digest)
             done = num * size >= count
             actual = self.store.comment_count(self.job_id, scope="replies", root_id=root)
-            if actual > expected or (done and actual != expected):
+            if actual > expected or (done and (actual != expected or len(traversed) != expected)):
                 raise BilibiliError("count")
-            self.checkpoint(stream, {"next_page": page + 1, "expected": expected, "seen": seen}, done)
+            self.checkpoint(stream, {"next_page": page + 1, "expected": expected, "seen": seen,
+                                     "size": size, "traversed": sorted(traversed)}, done)
             if done:
                 return
             page += 1
@@ -258,6 +278,14 @@ class BilibiliCollector:
         root_end = self.store.checkpoint(self.job_id, ROOT_STREAM)["done"]
         pending = [r["stream"] for r in self.store.checkpoints(self.job_id, "bili_api:v1:") if not r["done"]]
         pending = sorted(set(pending) | self.pending_streams)
+        for thread in self.store.bilibili_threads(self.job_id):
+            stream = REPLY_PREFIX + thread["id"]
+            checkpoint = self.store.checkpoint(self.job_id, stream)
+            expected = thread["expected"]
+            if (expected is None or not checkpoint["done"] or (checkpoint["cursor"] or {}).get("expected") != expected
+                    or self.store.comment_count(self.job_id, scope="replies", root_id=thread["id"]) != expected):
+                if stream not in pending:
+                    pending.append(stream)
         if not root_end and ROOT_STREAM not in pending:
             pending.append(ROOT_STREAM)
         if self.error_kind and self.active_stream not in pending:
@@ -293,6 +321,14 @@ class BilibiliCollector:
                     self.displayed_total = integer(stat["reply"])
                     self.displayed_at = datetime.now(timezone.utc).isoformat()
                 await self.roots(aid)
+                # Root pages can change after a crash; the durable manifest remains authoritative
+                # about every discovered thread that still needs verification.
+                for thread in self.store.bilibili_threads(self.job_id):
+                    state = self.store.checkpoint(self.job_id, REPLY_PREFIX + thread["id"])
+                    if thread["expected"] is None:
+                        raise BilibiliError("count")
+                    if not state["done"] or (state["cursor"] or {}).get("expected") != thread["expected"]:
+                        await self.replies(aid, {"rcount": thread["expected"]}, thread["id"])
                 report = self.report()
                 if report["unfinished_streams"]:
                     raise BilibiliError("count")

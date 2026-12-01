@@ -32,7 +32,24 @@ if not exist "%PY%" (
     exit /b 1
 )
 
+echo Checking the local browser launch environment ...
+"%PY%" -m local_helper.process >nul 2>&1
+if errorlevel 1 (
+    echo Normalizing only the project Python launcher's file integrity label ...
+    icacls "%PY%" /setintegritylevel M >nul 2>&1
+)
+"%PY%" -m local_helper.process
+if errorlevel 1 (
+    echo.
+    echo [ERROR] Open this file from Windows Explorer or a normal PowerShell window.
+    echo Administrator rights are not required. No service was stopped.
+    pause
+    exit /b 1
+)
+
 if exist "%PROJ%.venv-comments\Scripts\python.exe" (
+    "%PROJ%.venv-comments\Scripts\python.exe" -m local_helper.process >nul 2>&1
+    if errorlevel 1 icacls "%PROJ%.venv-comments\Scripts\python.exe" /setintegritylevel M >nul 2>&1
     echo Starting the local MediaCrawler comment service ...
     "%PY%" -m crawler_service.manage start
     if errorlevel 1 echo [WARNING] Comment service failed to start. Check data\logs\comments-service.log.

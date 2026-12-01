@@ -39,5 +39,16 @@
     }
     return sort === "top10" ? rows.slice(0, 10) : rows;
   }
-  globalThis.CommentUtils = {timestamp, formatTime, flatten, select};
+  function engineLabel(job) {
+    if (job.source === "local-browser") return "本机浏览器导入";
+    if (job.engine === "bilibili_api") return "B站 API";
+    return !job.engine || job.engine === "mediacrawler" ? "MediaCrawler" : "未知引擎";
+  }
+  function exportLinks(jobId, format, filters = new URLSearchParams()) {
+    const base = `/comment-api/jobs/${encodeURIComponent(jobId)}/export`;
+    const params = new URLSearchParams(filters);
+    params.delete("offset");params.delete("limit");params.set("format", format);
+    return {all:`${base}?${new URLSearchParams({format})}`,filtered:`${base}?${params}`};
+  }
+  globalThis.CommentUtils = {timestamp, formatTime, flatten, select, engineLabel, exportLinks};
 })();

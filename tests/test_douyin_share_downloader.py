@@ -176,6 +176,49 @@ def test_resolve_video_id_rejects_unresolvable_url(tmp_path: Path) -> None:
         downloader._resolve_video_id("https://www.douyin.com/user/abc")
 
 
+def test_resolve_video_id_from_slides_share_url(tmp_path: Path) -> None:
+    downloader = DouyinShareDownloader(tmp_path)
+    assert downloader._resolve_video_id(
+        f"https://www.iesdouyin.com/share/slides/{VIDEO_ID}/?is_slides=1"
+    ) == VIDEO_ID
+
+
+def test_image_post_downloads_direct_audio_uri_as_mp3(tmp_path, monkeypatch, cookies_env):
+    audio_url = 'https://lf26-music-east.douyinstatic.com/obj/ies-music-hj/track.mp3'
+    item = {**_share_item(), 'aweme_type': 2, 'images': [{'uri': 'one'}, {'uri': 'two'}],
+            'music': {'duration': 71},
+            'video': {'duration': 0, 'play_addr': {'uri': audio_url, 'url_list': []}}}
+    _patch_share_page(monkeypatch, item)
+    _patch_stream(monkeypatch, {audio_url: [_big_bytes()]})
+    result = DouyinShareDownloader(tmp_path).download_audio(
+        f'https://www.douyin.com/note/{VIDEO_ID}', 'image-post')
+    assert result.audio_path.suffix == '.mp3'
+    assert result.audio_path.read_bytes() == _big_bytes()
+    assert result.duration == 71
+    assert result.source_kind == 'image_post_audio'
+    assert result.image_count == 2
+
+
+def test_image_post_audio_is_not_offered_as_source_video(tmp_path, monkeypatch, cookies_env):
+    item = {**_share_item(), 'aweme_type': 2, 'images': [{'uri': 'one'}],
+            'video': {'play_addr': {'uri': 'https://cdn.douyinstatic.com/music.mp3', 'url_list': []}}}
+    _patch_share_page(monkeypatch, item)
+    monkeypatch.setattr(DouyinShareDownloader, '_download_mp4',
+                        lambda *a, **k: pytest.fail('image-post audio was treated as a source video'))
+    with pytest.raises(WorkflowError, match='图文'):
+        DouyinShareDownloader(tmp_path).download_video(
+            f'https://www.douyin.com/note/{VIDEO_ID}', 'image-post')
+
+
+def test_image_post_without_music_still_exposes_all_images(tmp_path, monkeypatch, cookies_env):
+    item = {'desc': '只有图片', 'images': [{'url_list': ['https://cdn.example.com/one']}], 'video': {}}
+    _patch_share_page(monkeypatch, item)
+    result = DouyinShareDownloader(tmp_path).download_audio(
+        f'https://www.douyin.com/note/{VIDEO_ID}', 'image-only')
+    assert result.audio_path is None
+    assert result.image_sources == (('https://cdn.example.com/one',),)
+
+
 # --------------------------------------------------------------------------- cookie header
 
 

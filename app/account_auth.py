@@ -277,7 +277,9 @@ def login(payload: LoginRequest, request: Request, response: Response) -> dict[s
     password_valid = verify_password(payload.password, encoded or DUMMY_PASSWORD_HASH)
     if not password_valid or not (username_valid or user):
         raise HTTPException(status_code=401, detail="账号或密码不正确。")
-    _set_session(request, response, create_session() if username_valid else create_user_session(user))
+    from app.local_login import cancel_for_account
+    with cancel_for_account(request, settings):
+        _set_session(request, response, create_session() if username_valid else create_user_session(user))
     return {"authenticated": True, "username": settings.auth_username if username_valid else user["email"]}
 
 

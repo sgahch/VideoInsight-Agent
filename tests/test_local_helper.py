@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import os
 import threading
+import time
 from urllib.parse import urlencode
 
 import pytest
+import local_helper.core as helper_core
 
 from local_helper.core import (
     SITE, Cancelled, DedicatedBrowser, HelperError, NetworkError,
@@ -13,6 +16,11 @@ from local_helper.core import (
 
 def uri(server=SITE, token="x" * 43):
     return "videoinsight-login://authorize?" + urlencode({"server": server, "token": token})
+
+
+@pytest.fixture(autouse=True)
+def supported_environment_for_unit_fakes(monkeypatch):
+    monkeypatch.setattr(helper_core, "browser_launch_issue", lambda: None)
 
 
 def test_launch_only_accepts_explicit_trusted_origins():
@@ -68,6 +76,43 @@ def test_already_cancelled_browser_never_creates_a_profile(tmp_path):
         browser.open(cancelled)
     assert browser.profile is None and browser.process is None
     assert not (tmp_path / "sessions").exists()
+
+
+def test_unwritable_profile_directory_fails_fast_with_helper_error(tmp_path, monkeypatch):
+    """目录不可写时必须在几秒内以 HelperError 失败，不能进入 mkdtemp 的无界重试。
+
+    回归场景：tempfile.mkdtemp 在 PermissionError 且 os.access 误报可写时，
+    会把同一次失败当成名字冲突重试上亿次，登录会话永远停在「正在打开…」。
+    """
+    import local_helper.core as core
+    browser = DedicatedBrowser(tmp_path)
+    monkeypatch.setattr(core.os, "mkdir", lambda *a, **k: (_ for _ in ()).throw(PermissionError("synthetic denial")))
+    monkeypatch.setattr(core.os, "access", lambda *a, **k: False)
+    started = time.monotonic()
+    with pytest.raises(HelperError) as error:
+        browser.open(threading.Event())
+    assert time.monotonic() - started < 2, "必须快速失败，不能重试"
+    assert "目录" in str(error.value)
+    assert browser.profile is None
+
+
+def test_profile_name_collisions_give_up_with_helper_error(tmp_path, monkeypatch):
+    import local_helper.core as core
+    root = tmp_path / "sessions"
+    root.mkdir()
+    monkeypatch.setattr(core.os, "mkdir", lambda *a, **k: (_ for _ in ()).throw(FileExistsError("synthetic collision")))
+    with pytest.raises(HelperError):
+        core._bounded_mkdtemp(root, prefix="login-")
+
+
+def test_profile_directory_creation_returns_fresh_directory(tmp_path):
+    import local_helper.core as core
+    root = tmp_path / "sessions"
+    root.mkdir()
+    profile = core._bounded_mkdtemp(root, prefix="login-")
+    assert profile.name.startswith("login-")
+    assert str(profile.parent) == str(root)
+    assert profile.is_dir()
 
 
 def test_cleanup_refuses_paths_outside_helper_sessions(tmp_path):

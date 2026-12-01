@@ -27,6 +27,21 @@ def test_summary_prompt_metadata_fallback() -> None:
     assert "未知平台" in prompt
 
 
+def test_image_post_summary_uses_readable_pages_despite_noisy_ocr() -> None:
+    from app.workflow import _build_metadata
+
+    metadata = _build_metadata(title='生活随笔', author=None, duration=71,
+                               url='https://www.douyin.com/note/123', source_kind='image_post', image_count=3)
+    pages = '[图片 1]\n台标\n\n[图片 2]\n我慢慢找回了生活的节奏。\n\n[图片 3]\n未识别到可辨文字'
+    prompt = build_prompt(AnalysisMode.summary, pages, metadata=metadata, comments_text='无关观众留言')
+
+    assert pages in prompt
+    assert '图 N' in prompt
+    assert '## 1. 一句话核心' in prompt
+    assert '歌词/噪音' not in prompt
+    assert '无关观众留言' not in prompt
+
+
 def test_transcript_mode_does_not_use_summary_template() -> None:
     prompt = build_prompt(AnalysisMode.transcript, "raw text here")
 

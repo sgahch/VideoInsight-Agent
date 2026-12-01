@@ -21,7 +21,7 @@ def import_capture(store: Store, owner: str, payload: dict) -> dict:
                      "parent_comment_id": None if root == "0" else root if parent == "0" else parent,
                      "content": c.get("message", ""), "author_nickname": str(c.get("username") or ""),
                      "like_count": int(likes), "create_time": c.get("ctime"), "pictures": c.get("pictures") or []})
-    job = store.create(owner, state["video_url"], reuse_active=False)
+    job = store.create(owner, state["video_url"], reuse_active=False, source="local-browser")
     try:
         store.save(job["id"], rows)
         report.update(started_at=state["started_at"], finished_at=state["finished_at"], title=state["title"])

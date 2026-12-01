@@ -2,7 +2,7 @@
   "use strict";
 
   const STATUS = { queued: "排队中", running: "处理中", succeeded: "已完成", failed: "失败" };
-  const STAGES = { downloading: "下载中", transcribing: "转写中", analyzing: "AI 分析中", done: "已完成" };
+  const STAGES = { downloading: "下载中", waiting_asr: "等待本地转写", transcribing: "转写中", reading_images: "识别图片文字", analyzing: "AI 分析中", done: "已完成" };
   const MODES = { summary: "AI 总结", transcript: "逐字稿", interview: "观点提取" };
   const PLATFORMS = [
     { match: /(^|\.)douyin\.com$/, name: "抖音", file: "douyin.ico" },
@@ -186,6 +186,11 @@
         const actions = element("div", "queue-task-actions");
         if (task.status === "failed" && !task.request?.url?.startsWith("upload://")) {
           actions.append(iconButton("↻", "重新提交", () => options.retry(task)));
+          if (/^ASR \[(configuration|capability|cost_policy|authentication|access)\]/.test(task.error || "")) {
+            const retry = iconButton("换服务重试", "用当前选中的转写服务重试", () => options.retry(task, true));
+            retry.className += " queue-asr-retry";
+            actions.append(retry);
+          }
         }
         if (task.status !== "running") {
           actions.append(iconButton("×", task.status === "queued" ? "移出等待队列" : "删除任务", async () => {

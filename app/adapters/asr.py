@@ -7,6 +7,7 @@ import threading
 import wave
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http import HTTPStatus
+from dataclasses import replace
 from pathlib import Path
 from time import sleep
 from typing import TYPE_CHECKING
@@ -17,7 +18,7 @@ from app.adapters.audio import (
     resolve_ffmpeg,
 )
 from app.config import Settings
-from app.errors import ExternalDependencyError, WorkflowError
+from app.errors import ExternalDependencyError, VideoInsightError, WorkflowError
 from app.schemas import TranscriptSegment
 
 if TYPE_CHECKING:
@@ -107,9 +108,15 @@ class MockTranscriber:
 
 def select_transcriber(
     settings: Settings, use_mock: bool,
-) -> MockTranscriber | ParaformerTranscriber | GroqTranscriber:
+):
     if use_mock:
         return MockTranscriber()
+    if settings.asr_shared_fallback_api_key:
+        return SharedSiliconFlowFallback(settings)
+    return _configured_transcriber(settings)
+
+
+def _configured_transcriber(settings: Settings):
     provider = settings.asr_provider.strip().lower()
     if provider == 'siliconflow_qwen':
         from app.adapters.paid_asr import PaidQwenTranscriber
@@ -126,6 +133,46 @@ def select_transcriber(
         from app.adapters.multi_asr import UnifiedTranscriber
         return UnifiedTranscriber(settings)
     raise ExternalDependencyError("ASR_PROVIDER 配置无效，仅支持 paraformer 或 groq。")
+
+
+class SharedSiliconFlowFallback:
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self.last_duration: float | None = None
+        self.timestamps = True
+        self.diagnostics: dict = {}
+
+    def transcribe(self, audio_path: Path | None, task_id: str, reporter: object | None = None) -> list[TranscriptSegment]:
+        try:
+            adapter = _configured_transcriber(self.settings)
+            segments = adapter.transcribe(audio_path, task_id, reporter=reporter)
+        except VideoInsightError as error:
+            if audio_path is None or getattr(error, "category", None) == "input":
+                raise
+            if self.settings.asr_authorization_check and not self.settings.asr_authorization_check()[1]:
+                raise
+            from app.adapters.multi_asr import SF_MODEL
+
+            fallback_settings = replace(
+                self.settings, asr_provider="siliconflow", asr_require_timestamps=False,
+                asr_free_only=True, siliconflow_api_key=self.settings.asr_shared_fallback_api_key,
+                siliconflow_asr_model=SF_MODEL,
+            )
+            adapter = _configured_transcriber(fallback_settings)
+            try:
+                segments = adapter.transcribe(audio_path, task_id, reporter=reporter)
+            except VideoInsightError as fallback_error:
+                category = getattr(fallback_error, "category", type(fallback_error).__name__)
+                raise WorkflowError(f"所选转写服务和站点硅基流动均失败（兜底错误：{category}）。") from None
+            self.diagnostics.update(
+                asr_requested_provider=self.settings.asr_provider, asr_provider="siliconflow",
+                asr_model=SF_MODEL, asr_fallback_provider="siliconflow",
+                asr_fallback_reason=getattr(error, "category", type(error).__name__),
+            )
+        self.last_duration = adapter.last_duration
+        self.timestamps = getattr(adapter, "timestamps", True)
+        self.diagnostics.update(getattr(adapter, "diagnostics", {}))
+        return segments
 
 
 class ParaformerTranscriber:

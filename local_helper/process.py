@@ -3,7 +3,53 @@ from __future__ import annotations
 
 import ctypes
 import subprocess
+import sys
 from ctypes import wintypes
+
+WINDOWS = sys.platform == "win32"
+LOW_INTEGRITY_MESSAGE = (
+    "本机服务运行在 Windows 低完整性环境中，专用浏览器无法正常加载网页。"
+    "请在资源管理器中双击项目的 restart.bat，或从普通 PowerShell 启动服务后重新扫码；无需管理员权限。"
+)
+
+
+def current_integrity_level() -> int:
+    """Read our own token only; never elevate or change any security setting."""
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    security = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    security.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    security.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    security.GetSidSubAuthorityCount.argtypes = [ctypes.c_void_p]
+    security.GetSidSubAuthorityCount.restype = ctypes.POINTER(ctypes.c_ubyte)
+    security.GetSidSubAuthority.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+    security.GetSidSubAuthority.restype = ctypes.POINTER(wintypes.DWORD)
+    token = wintypes.HANDLE()
+    if not security.OpenProcessToken(kernel.GetCurrentProcess(), 8, ctypes.byref(token)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        needed = wintypes.DWORD()
+        security.GetTokenInformation(token, 25, None, 0, ctypes.byref(needed))
+        if not needed.value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        buffer = ctypes.create_string_buffer(needed.value)
+        if not security.GetTokenInformation(token, 25, buffer, needed, ctypes.byref(needed)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        sid = ctypes.c_void_p.from_buffer(buffer).value
+        count = security.GetSidSubAuthorityCount(sid)[0]
+        return security.GetSidSubAuthority(sid, count-1)[0]
+    finally:
+        kernel.CloseHandle(token)
+
+
+def browser_launch_issue() -> str | None:
+    if not WINDOWS:
+        return None
+    try:
+        return LOW_INTEGRITY_MESSAGE if current_integrity_level() < 0x2000 else None
+    except OSError:
+        return "无法检查本机浏览器的运行环境，请从普通 PowerShell 启动本机服务后重试。"
 
 
 class BasicLimits(ctypes.Structure):
@@ -130,3 +176,9 @@ class OwnedProcess:
         if self.handle:
             self.kernel.CloseHandle(self.handle)
             self.handle = None
+
+
+if __name__ == "__main__":
+    issue = browser_launch_issue()
+    print(issue or "Browser launch environment: OK")
+    raise SystemExit(1 if issue else 0)

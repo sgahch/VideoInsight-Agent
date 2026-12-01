@@ -26,7 +26,7 @@ def test_internal_token_and_platform_cookie_status_do_not_expose_secrets(service
     client,module,pending=service
     assert TestClient(module.app).get("/platforms").status_code==401
     assert TestClient(module.app).get("/health").status_code==200
-    assert client.put("/platforms/dy/cookies",json={"content":"sessionid=secret-value"}).json()=={"saved":True}
+    assert client.put("/platforms/dy/cookies",json={"content":"sessionid=secret-value"}).json()=={"saved":True,"storage":"database"}
     assert "secret-value" not in client.get("/platforms").text
     assert client.get("/platforms").json()[0]["cookies_configured"]
     assert client.delete("/platforms/dy/cookies").status_code==200
@@ -42,7 +42,12 @@ def test_internal_token_and_platform_cookie_status_do_not_expose_secrets(service
 def test_cookie_import_formats_and_domain_filtering(service,platform,content,expected):
     client,module,pending=service
     assert client.put(f"/platforms/{platform}/cookies",json={"content":content}).status_code==200
-    assert (module.STATE/"cookies"/f"{platform}.txt").read_text()==expected
+    if platform == "dy":
+        from crawler_service.credentials import CredentialStore
+        assert CredentialStore(module.STATE/"comments.db").load("", platform)["content"] == expected
+        assert not (module.STATE/"cookies"/"dy.txt").exists()
+    else:
+        assert (module.STATE/"cookies"/f"{platform}.txt").read_text()==expected
 
 
 @pytest.mark.parametrize("content",["", "not a cookie", "a=b\r\nInjected: header", "{invalid}","[]"])
@@ -93,14 +98,16 @@ def test_account_cookie_storage_and_worker_never_fall_back_to_administrator(serv
     assert not client.get("/platforms", params={"owner": a}).json()[0]["cookies_configured"]
     assert client.put("/platforms/dy/cookies", params={"owner": a},
                       json={"content": "sessionid=alice"}).status_code == 200
-    assert cookie_path(module.STATE, "dy", a).read_text() == "sessionid=alice"
+    from crawler_service.credentials import CredentialStore
+    vault = CredentialStore(module.STATE/"comments.db")
+    assert vault.load(a, "dy")["content"] == "sessionid=alice"
     assert not client.get("/platforms", params={"owner": b}).json()[0]["cookies_configured"]
     job = module.store.create(b, "https://www.douyin.com/video/1234567890")
     asyncio.run(run(job["id"]))
     assert module.store.job(job["id"])["status"] == "needs_login"
     client.delete("/platforms/dy/cookies", params={"owner": b}).raise_for_status()
-    assert cookie_path(module.STATE, "dy", a).exists()
-    assert cookie_path(module.STATE, "dy").read_text() == "sessionid=admin"
+    assert vault.load(a, "dy")["content"] == "sessionid=alice"
+    assert vault.load("", "dy")["content"] == "sessionid=admin"
 
 
 def test_browser_import_is_owned_validated_and_not_scheduled(service):

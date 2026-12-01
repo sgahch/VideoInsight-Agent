@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+from urllib.parse import urlsplit
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -24,7 +25,7 @@ from app.config import Settings, settings
 from app.account_auth import account_owner
 from app.cookies import cookie_logout_path, is_douyin_domain
 from app.errors import ExternalDependencyError, WorkflowError
-from app.media_urls import canonical_media_url, media_hostname, media_platform
+from app.media_urls import canonical_media_url, media_hostname, media_platform, resolve_local_douyin_short_url
 from app.url_safety import PublicOnlyTransport, UnsafeURL
 
 
@@ -68,6 +69,9 @@ class DownloadedMedia:
     author: str | None
     duration: float | None
     source_url: str
+    source_kind: str = 'video'
+    image_count: int = 0
+    image_sources: tuple[tuple[str, ...], ...] = ()
 
 
 class MockDownloader:
@@ -400,16 +404,26 @@ class DouyinShareDownloader:
         item = self._fetch_item(video_id)
         task_dir = self.tmp_dir / task_id
         task_dir.mkdir(parents=True, exist_ok=True)
-        audio_path = task_dir / f"douyin-{video_id}.mp4"
+        image_audio = self._is_image_post_audio(item)
+        play_addr = (item.get('video') or {}).get('play_addr') or {}
+        extension = Path(urlsplit(play_addr.get('uri') or '').path).suffix.lower() if image_audio else '.mp4'
+        audio_path = task_dir / f"douyin-{video_id}{extension}"
         # 转写只需要音轨：用低画质档位（默认 480p）大幅减少下载体积与耗时。
-        self._download_mp4(item, audio_path, ratio=self._audio_ratio())
+        if item.get('images') and not (play_addr.get('uri') or play_addr.get('url_list')):
+            audio_path = None
+        else:
+            self._download_mp4(item, audio_path, ratio=self._audio_ratio())
         duration_ms = (item.get("video") or {}).get("duration")
         return DownloadedMedia(
             audio_path=audio_path,
             title=item.get("desc"),
             author=(item.get("author") or {}).get("nickname"),
-            duration=round(duration_ms / 1000, 1) if duration_ms else None,
+            duration=round(duration_ms / 1000, 1) if duration_ms else (item.get('music') or {}).get('duration') if image_audio else None,
             source_url=url,
+            source_kind='image_post_audio' if image_audio else 'video',
+            image_count=len(item.get('images') or []),
+            image_sources=tuple(tuple(image.get('url_list') or image.get('download_url_list') or [])
+                                for image in (item.get('images') or [])),
         )
 
     def download_video(self, url: str, task_id: str) -> Path:
@@ -426,6 +440,8 @@ class DouyinShareDownloader:
             task_dir.mkdir(parents=True, exist_ok=True)
             target = task_dir / f"{video_id}.video.mp4"
             item = self._fetch_item(video_id)
+            if self._is_image_post_audio(item):
+                raise WorkflowError('这是图文作品，平台仅提供图片和配乐，没有可下载的源视频。请使用音轨下载。')
             staged = task_dir / f"{video_id}.{uuid4().hex}.part"
             self._download_mp4(item, staged, ratio=self.DEFAULT_VIDEO_RATIO)
             staged.replace(target)
@@ -435,6 +451,12 @@ class DouyinShareDownloader:
         finally:
             if staged is not None:
                 _best_effort_unlink(staged)
+
+    @staticmethod
+    def _is_image_post_audio(item: dict) -> bool:
+        uri = ((item.get('video') or {}).get('play_addr') or {}).get('uri') or ''
+        return bool(item.get('images') and media_hostname(uri)
+                    and Path(urlsplit(uri).path).suffix.lower() in ('.mp3', '.m4a', '.aac', '.wav'))
 
     def _resolve_video_id(self, url: str) -> str:
         """从任意抖音分享形态解析视频 ID（短链在 normalize_url 内部解析）。"""
@@ -577,10 +599,13 @@ class DouyinShareDownloader:
         ratio = ratio or self.DEFAULT_VIDEO_RATIO
         candidates: list[str] = []
         if uri:
-            candidates.append(self.PLAY_URL.format(uri=uri, ratio=ratio))
+            if media_hostname(uri):
+                candidates.append(uri)
+            else:
+                candidates.append(self.PLAY_URL.format(uri=uri, ratio=ratio))
             # 指定画质不可用时先退回原画质，再不行才用带水印直链：
             # 避免「低画质不存在」直接把任务带崩。
-            if ratio != self.DEFAULT_VIDEO_RATIO:
+            if not media_hostname(uri) and ratio != self.DEFAULT_VIDEO_RATIO:
                 candidates.append(self.PLAY_URL.format(uri=uri, ratio=self.DEFAULT_VIDEO_RATIO))
         candidates += url_list  # playwm 直链做兜底（带水印但可用）
         errors: list[str] = []
@@ -648,7 +673,7 @@ def select_downloader(
 
 _DOUYIN_ITEM_PATTERNS = (
     # /video/<id>、/note/<id>、iesdouyin.com/share/video|note/<id> 统一在此匹配。
-    re.compile(r"/(?:video|note)/(\d+)"),
+    re.compile(r"/(?:video|note|slides)/(\d+)"),
     # 网页端「探索/发现」弹窗形式的分享链接。
     re.compile(r"[?&]modal_id=(\d+)"),
 )
@@ -659,13 +684,13 @@ def normalize_url(value: str) -> str:
     markdown_link = re.fullmatch(r"\[[^\]]+\]\((https?://[^)]+)\)", value)
     if markdown_link:
         value = markdown_link.group(1)
+    if media_hostname(value) == "v.douyin.com":
+        return resolve_douyin_short_url(value)
     if account_owner():
         try:
             return canonical_media_url(value, resolve_short=True)
         except (UnsafeURL, httpx.HTTPError) as exc:
             raise WorkflowError(f"视频链接无法安全解析：{exc}") from exc
-    if media_hostname(value) == "v.douyin.com":
-        value = resolve_douyin_short_url(value)
     return canonicalize_douyin_url(value)
 
 
@@ -686,20 +711,20 @@ def canonicalize_douyin_url(value: str) -> str:
 
 
 def resolve_douyin_short_url(url: str) -> str:
-    if account_owner():
-        try:
-            return canonical_media_url(url, resolve_short=True)
-        except (UnsafeURL, httpx.HTTPError) as exc:
-            raise WorkflowError(f"抖音链接无法安全解析：{exc}") from exc
+    if media_hostname(url) != "v.douyin.com":
+        return url
     try:
-        response = httpx.get(url, follow_redirects=False, timeout=10, trust_env=False)
-    except httpx.HTTPError:
-        return url
-
-    location = response.headers.get("location")
-    if not location:
-        return url
-    return canonicalize_douyin_url(location)
+        if account_owner():
+            return canonical_media_url(url, resolve_short=True)
+        return resolve_local_douyin_short_url(url)
+    except UnsafeURL as exc:
+        raise WorkflowError(f"无法解析抖音短链接。{exc}") from exc
+    except httpx.HTTPStatusError as exc:
+        raise WorkflowError(
+            f"抖音短链接返回 HTTP {exc.response.status_code}，请在抖音打开作品并重新复制链接。"
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise WorkflowError("抖音短链接暂时无法访问，请稍后重试或粘贴作品页的完整链接。") from exc
 
 
 def default_cookies_file(runtime_settings: Settings = settings) -> Path:
@@ -761,6 +786,49 @@ def _best_effort_unlink(path: Path) -> None:
         LOGGER.warning("文件删除失败，已忽略：%s（%s）", path, exc)
 
 
+def _usable_temp_dir(value: str | None) -> bool:
+    """判断环境变量给出的临时目录是否真实存在且可写。
+
+    Windows 的 yt-dlp.exe 是 PyInstaller 单文件打包，bootloader 启动时必须在
+    TMP/TEMP 目录下创建 _MEI<pid>xxxx 解压目录；创建失败 5 次会直接退出并打印
+    "[PYI-<pid>:ERROR] Could not create temporary directory!"。
+    仅检查 is_dir() 不够：TEMP 可能指向一个「同名文件」，此时 GetTempPathW
+    的存在性检查会放行，而 CreateDirectory 必败——这正是该错误的复现条件。
+    """
+    if not value:
+        return False
+    try:
+        path = Path(value)
+        if not path.is_dir():
+            return False
+        probe = path / f".vi-temp-probe-{os.getpid()}"
+        probe.write_text("", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
+def _sanitize_temp_environment(environment: dict[str, str]) -> None:
+    """派生子进程前把临时目录环境变量规范化为真实可写目录。
+
+    服务进程的环境继承自启动它的终端/托管程序，里面的 TMP/TEMP 可能是无效
+    路径（指向文件、已被清理、不可写），会直接打断 yt-dlp.exe 的启动。
+    这里逐项校验，不可用就替换成应用自己的任务临时目录（启动时已确保存在）。
+    """
+    fallback = str(settings.tmp_dir.resolve())
+    checked: dict[str, bool] = {}
+    for name in ("TMP", "TEMP", "TMPDIR"):
+        value = environment.get(name)
+        if value not in checked:
+            checked[value] = _usable_temp_dir(value)
+        if checked[value]:
+            continue
+        if value:
+            LOGGER.warning("子进程临时目录 %s=%s 不可用，改用 %s", name, value, fallback)
+        environment[name] = fallback
+
+
 def _run_yt_dlp(cmd: list[str]) -> subprocess.CompletedProcess[str]:
     """运行 yt-dlp，忽略失效的系统代理，避免本地代理关闭导致下载失败。
 
@@ -774,6 +842,7 @@ def _run_yt_dlp(cmd: list[str]) -> subprocess.CompletedProcess[str]:
         environment.pop(name, None)
     environment["NO_PROXY"] = "*"
     environment["no_proxy"] = "*"
+    _sanitize_temp_environment(environment)
     try:
         return subprocess.run(
             cmd,
@@ -873,6 +942,11 @@ def friendly_download_error(detail: str, *, cookies_configured: bool = False) ->
         return (
             "无法读取本机浏览器 cookies。请在浏览器中导出 Netscape 格式 cookies.txt，"
             "然后在网页左侧“平台 Cookies”区域上传后重试。"
+        )
+    if "could not create temporary directory" in lower:
+        return (
+            "本机临时目录不可用，yt-dlp 无法启动。请检查系统 TMP/TEMP 环境变量是否指向"
+            "有效且可写的目录（或重启本服务后重试）。"
         )
     if "unable to connect to proxy" in lower or "proxyerror" in lower:
         return "本机代理服务不可用，无法连接到配置的代理地址。请启动代理服务或清除 HTTP_PROXY/HTTPS_PROXY 后重试。"

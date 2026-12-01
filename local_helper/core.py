@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import shutil
 import stat
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from itertools import count
@@ -25,11 +25,23 @@ TRUSTED_SERVERS = frozenset({
     SITE, "http://127.0.0.1:8000", "http://localhost:8000", "http://127.0.0.1:8003",
 })
 DOUYIN_URL = "https://www.douyin.com/"
+BILIBILI_LOGIN_URL = "https://passport.bilibili.com/login"
 MAX_RESPONSE = 256 * 1024
 
 
 class HelperError(Exception):
     pass
+
+
+class BrowserEnvironmentError(HelperError):
+    pass
+
+
+def browser_launch_issue() -> str | None:
+    if sys.platform != "win32":
+        return None
+    from local_helper.process import browser_launch_issue as check
+    return check()
 
 
 class Cancelled(HelperError):
@@ -155,10 +167,81 @@ def douyin_login_cookies(items: list[dict]) -> list[dict]:
     return result
 
 
+def bilibili_login_cookies(items: list[dict]) -> list[dict]:
+    """只保留 bilibili.com 域下未过期的 Cookie，且必须包含 SESSDATA。
+
+    B站登录态以 SESSDATA 为准；DedeUserID/bili_jct/buvid3 等用于接口风控，
+    一并保留由抓取侧自行组合。
+    """
+    now = time.time()
+    result = []
+    for item in items:
+        domain = str(item.get("domain") or "").lstrip(".").lower()
+        if domain != "bilibili.com" and not domain.endswith(".bilibili.com"):
+            continue
+        if not item.get("name") or not item.get("value"):
+            continue
+        expires = float(item.get("expires", -1))
+        if expires > 0 and expires <= now:
+            continue
+        result.append({key: item[key] for key in (
+            "name", "value", "domain", "path", "secure", "httpOnly", "expires",
+        ) if key in item})
+    if not any(item["name"] == "SESSDATA" for item in result):
+        return []
+    return result
+
+
+def bilibili_cookie_valid(content: str) -> bool:
+    """用 B站 nav 接口校验 SESSDATA 是否有效。
+
+    直连不经过代理、不跟随重定向；任何异常都视为无效（宁可让用户重扫，
+    也不保存一份抓取侧必然拒绝的登录态）。
+    """
+    try:
+        opener = build_opener(NoRedirects(), ProxyHandler({}))
+        request = Request(
+            "https://api.bilibili.com/x/web-interface/nav",
+            headers={
+                "Cookie": content,
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                              "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                "Referer": "https://www.bilibili.com/",
+            },
+        )
+        with opener.open(request, timeout=10) as response:
+            data = json.loads(response.read(MAX_RESPONSE + 1))
+        return isinstance(data, dict) and data.get("code") == 0 and bool((data.get("data") or {}).get("isLogin"))
+    except Exception:
+        return False
+
+
+def _bounded_mkdtemp(root: Path, prefix: str, attempts: int = 100) -> Path:
+    """在 root 下创建一个 `prefix` 开头的临时目录，尝试次数有界。
+
+    不用 tempfile.mkdtemp：它在 PermissionError 且 `os.access(dir, W_OK)`
+    误报可写时会当成「名字冲突」重试上亿次（TMP_MAX），登录线程永远
+    卡在「正在打开登录窗口…」。这里直接 os.mkdir：权限错误立即失败，
+    名字冲突最多重试 attempts 次。
+    """
+    for _ in range(attempts):
+        path = root / (prefix + secrets.token_hex(8))
+        try:
+            path.mkdir(mode=0o700)
+        except FileExistsError:
+            continue
+        return path
+    raise HelperError("无法创建登录窗口临时目录，请清理后重试。")
+
+
 class DedicatedBrowser:
     """Own a fresh profile and ephemeral loopback CDP port for one handoff."""
-    def __init__(self, home: Path | None = None):
-        self.home = home or private_home()
+    def __init__(self, home: Path | None = None, url: str = DOUYIN_URL):
+        # Chromium must receive an absolute user-data-dir. Relative application
+        # data paths can otherwise open an existing Edge window without CDP.
+        # Keep symlinks unresolved so the cleanup boundary checks can reject them.
+        self.home = Path(os.path.abspath(home or private_home()))
+        self.url = url
         self.profile: Path | None = None
         self.process = None
         self.ws = None
@@ -168,15 +251,23 @@ class DedicatedBrowser:
         return [
             executable, "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0",
             "--user-data-dir=" + str(self.profile), "--no-first-run", "--no-default-browser-check",
-            "--disable-default-apps", "--new-window", DOUYIN_URL,
+            "--disable-default-apps", "--new-window", self.url,
         ]
 
     def open(self, cancelled: threading.Event):
         if cancelled.is_set():
             raise Cancelled("已取消登录。")
+        issue = browser_launch_issue()
+        if issue:
+            raise BrowserEnvironmentError(issue)
         root = self.home / "sessions"
-        root.mkdir(parents=True, exist_ok=True)
-        self.profile = Path(tempfile.mkdtemp(prefix="login-", dir=root))
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+            self.profile = _bounded_mkdtemp(root, prefix="login-")
+        except PermissionError as exc:
+            raise HelperError("登录窗口目录不可写，请检查磁盘权限后重试。") from exc
+        except FileExistsError as exc:
+            raise HelperError("登录窗口目录创建失败：路径被文件占用，请清理后重试。") from exc
         arguments = self.arguments(find_browser())
         if sys.platform == "win32":
             from local_helper.process import OwnedProcess
@@ -205,12 +296,15 @@ class DedicatedBrowser:
                 continue
         raise HelperError("登录窗口连接超时，请关闭助手后重试。")
 
-    def call(self, method: str, params: dict | None = None) -> dict:
+    def call(self, method: str, params: dict | None = None, *, session_id: str | None = None) -> dict:
         if self.ws is None:
             raise HelperError("登录窗口尚未连接。")
         message_id = next(self.ids)
         try:
-            self.ws.send(json.dumps({"id": message_id, "method": method, "params": params or {}}))
+            command = {"id": message_id, "method": method, "params": params or {}}
+            if session_id is not None:
+                command["sessionId"] = session_id
+            self.ws.send(json.dumps(command))
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline:
                 message = json.loads(self.ws.recv())

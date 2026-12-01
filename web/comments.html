@@ -4,10 +4,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>评论中心 · VideoInsight</title>
-  <link rel="stylesheet" href="/static/comments.css?v=20261105">
-  <script defer src="/static/comment-utils.js?v=20261105"></script>
+  <link rel="stylesheet" href="/static/comments.css?v=20261201-export">
+  <script defer src="/static/comment-utils.js?v=20261201-export"></script>
   <script defer src="/static/client-identity.js?v=20261127"></script>
-  <script defer src="/static/comments.js?v=20261127-client-identity1"></script>
+  <script defer src="/static/comment-login.js?v=20261130-bili"></script>
+  <script defer src="/static/comments.js?v=20261201-export"></script>
 </head>
 <body>
   <header class="topbar"><a class="brand" href="/">V<span>VideoInsight</span></a><a href="/">← 返回视频分析</a></header>
@@ -18,6 +19,16 @@
     <section class="panel" aria-labelledby="loginTitle">
       <div class="section-head"><h2 id="loginTitle">平台登录</h2><span class="muted">Cookies 仅保存在服务器，不回传浏览器</span></div>
       <div id="platforms" class="platforms"></div>
+      <div class="douyin-login">
+        <div class="row"><button id="loginDouyin" type="button" disabled>登录抖音</button><button id="cancelDouyinLogin" class="secondary" type="button" hidden>取消登录</button><button id="syncDouyinLogin" class="secondary" type="button" hidden>重试同步评论服务</button></div>
+        <p id="douyinLoginStatus" class="scope" role="status" aria-live="polite">正在检查抖音授权…</p>
+        <p class="muted">本机打开独立无痕窗口，已登录则直接自动保存，未登录请扫码，保存后自动关闭。Cookies 加密保存在当前账号数据库，过期后需重新扫码，无需浏览器插件。</p>
+      </div>
+      <div class="bilibili-login">
+        <div class="row"><button id="loginBilibili" type="button" disabled>登录B站</button><button id="cancelBilibiliLogin" class="secondary" type="button" hidden>取消登录</button></div>
+        <p id="bilibiliLoginStatus" class="scope" role="status" aria-live="polite">正在检查B站登录状态…</p>
+        <p class="muted">本机打开独立无痕窗口，在 B站 登录页扫码确认后自动保存。Cookies 保存在当前账号下，抓取评论时自动使用。</p>
+      </div>
       <details id="cookieDetails">
         <summary>导入或更新平台 Cookies</summary>
         <p class="muted">在浏览器登录对应平台，按 F12 → 网络，打开该平台的请求，复制请求标头中的 Cookie 值。也支持 Netscape cookies.txt 和浏览器导出的 JSON。</p>
@@ -49,7 +60,7 @@
           <div class="section-head"><h2 id="detailTitle">评论与进度</h2><span id="jobStatus" class="badge"></span></div>
           <a id="sourceUrl" target="_blank" rel="noopener noreferrer" class="source-url"></a>
           <div id="stats" class="stats"></div><p id="jobMessage" class="scope"></p>
-          <div class="row actions"><button id="retry" type="button">继续抓取</button><button id="cancel" class="secondary" type="button">停止抓取</button><a id="export" class="button secondary">导出全部 JSONL</a><a id="exportFiltered" class="button secondary">导出当前筛选</a></div>
+          <div class="row actions"><button id="retry" type="button">继续抓取</button><button id="cancel" class="secondary" type="button">停止抓取</button><label class="export-format" for="exportFormat">导出格式<select id="exportFormat"><option value="xlsx">Excel（.xlsx）</option><option value="csv">CSV 表格（.csv）</option><option value="txt">纯文本（.txt）</option><option value="json">JSON（.json）</option><option value="jsonl">JSONL（.jsonl）</option></select></label><a id="export" class="button secondary">导出全部 XLSX</a><a id="exportFiltered" class="button secondary">导出当前筛选</a></div>
           <div class="comment-filters">
             <label for="commentSort">排序<select id="commentSort"><option value="likes">最热 · 点赞数</option><option value="newest">最新 · 发布时间</option><option value="top10">热评前 10</option><option value="collected">采集顺序</option></select></label>
             <label for="commentScope">范围<select id="commentScope"><option value="roots">一级评论</option><option value="all">全部评论</option><option value="replies">仅子评论</option></select></label>

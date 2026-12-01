@@ -11,6 +11,8 @@ from typing import Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from crawler_service.engines import ENGINES
+
 PLATFORMS = {"dy": "抖音", "ks": "快手", "bili": "B站", "xhs": "小红书"}
 DOMAINS = {"dy": {"douyin.com", "www.douyin.com", "v.douyin.com", "m.douyin.com"}, "ks": {"kuaishou.com", "www.kuaishou.com", "v.kuaishou.com", "v.gifshow.com"}, "bili": {"bilibili.com", "www.bilibili.com", "m.bilibili.com", "b23.tv"}, "xhs": {"xiaohongshu.com", "www.xiaohongshu.com", "xhslink.com", "www.xhslink.com"}}
 CommentSort = Literal["collected", "likes", "newest"]
@@ -60,7 +62,14 @@ class Store:
                 CREATE TABLE IF NOT EXISTS checkpoints(job_id TEXT NOT NULL, stream TEXT NOT NULL,
                     cursor TEXT NOT NULL, done INTEGER NOT NULL, PRIMARY KEY(job_id,stream));
                 CREATE TABLE IF NOT EXISTS capture_reports(job_id TEXT PRIMARY KEY, report TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS crawl_reports(job_id TEXT PRIMARY KEY, report TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS bilibili_threads(job_id TEXT NOT NULL,root_id TEXT NOT NULL,expected INTEGER,
+                    PRIMARY KEY(job_id,root_id));
             """)
+            if "engine" not in {r["name"] for r in db.execute("PRAGMA table_info(jobs)")}:
+                db.execute("ALTER TABLE jobs ADD COLUMN engine TEXT NOT NULL DEFAULT 'mediacrawler'")
+            if "source" not in {r["name"] for r in db.execute("PRAGMA table_info(jobs)")}:
+                db.execute("ALTER TABLE jobs ADD COLUMN source TEXT")
             if "pictures" not in {r["name"] for r in db.execute("PRAGMA table_info(comments)")}:
                 db.execute("ALTER TABLE comments ADD COLUMN pictures TEXT NOT NULL DEFAULT '[]'")
             if "created_ts" not in {r["name"] for r in db.execute("PRAGMA table_info(comments)")}:
@@ -69,6 +78,24 @@ class Store:
                     db.execute("UPDATE comments SET created_ts=? WHERE rowid=?", (comment_timestamp(row["created"]), row["rowid"]))
             db.execute("CREATE INDEX IF NOT EXISTS comments_job_likes ON comments(job_id,likes DESC,created_ts DESC,id)")
             db.execute("CREATE INDEX IF NOT EXISTS comments_job_time ON comments(job_id,created_ts DESC,id)")
+            # Older API jobs saved rcount only in reply checkpoints. Backfill missing
+            # manifests without replacing counts observed by a newer collection run.
+            historical = db.execute("""SELECT c.job_id,c.id,p.cursor FROM comments c
+                JOIN jobs j ON j.id=c.job_id
+                LEFT JOIN bilibili_threads t ON t.job_id=c.job_id AND t.root_id=c.id
+                LEFT JOIN checkpoints p ON p.job_id=c.job_id AND p.stream='bili_api:v1:reply:'||c.id
+                WHERE c.root IS NULL AND j.platform='bili' AND j.engine='bilibili_api'
+                    AND COALESCE(j.source,'')<>'local-browser' AND t.root_id IS NULL""").fetchall()
+            for row in historical:
+                try:
+                    cursor = json.loads(row["cursor"]) if row["cursor"] else None
+                except (ValueError, TypeError):
+                    cursor = None
+                expected = cursor.get("expected") if isinstance(cursor, dict) else None
+                if type(expected) is not int or not 0 <= expected <= 9223372036854775807:
+                    expected = None
+                db.execute("INSERT OR IGNORE INTO bilibili_threads VALUES(?,?,?)",
+                           (row["job_id"], row["id"], expected))
 
     @contextmanager
     def connect(self):
@@ -80,15 +107,21 @@ class Store:
         finally:
             db.close()
 
-    def create(self, owner: str, url: str, *, reuse_active: bool = True) -> dict:
+    def create(self, owner: str, url: str, *, reuse_active: bool = True, engine: str = "mediacrawler", source: str | None = None) -> dict:
         platform = platform_for_url(url)
+        if engine not in ENGINES or (platform != "bili" and engine != "mediacrawler"):
+            raise ValueError("该平台不支持指定的评论引擎。")
+        if source not in (None, "local-browser"):
+            raise ValueError("无效的评论来源。")
         with self.connect() as db:
-            active = db.execute("SELECT id FROM jobs WHERE owner=? AND url=? AND status IN ('queued','running')", (owner, url)).fetchone()
+            # Serialize lookup + insertion across API threads as well as processes.
+            db.execute("BEGIN IMMEDIATE")
+            active = db.execute("SELECT id FROM jobs WHERE owner=? AND url=? AND status IN ('queued','running') AND COALESCE(source,'')<>'local-browser'", (owner, url)).fetchone()
             if active and reuse_active:
                 return self.job(active["id"], owner)
             job_id = uuid4().hex
             now = time.time()
-            db.execute("INSERT INTO jobs(id,owner,url,platform,status,created,updated) VALUES(?,?,?,?,?,?,?)", (job_id, owner, url, platform, "queued", now, now))
+            db.execute("INSERT INTO jobs(id,owner,url,platform,status,created,updated,engine,source) VALUES(?,?,?,?,?,?,?,?,?)", (job_id, owner, url, platform, "queued", now, now, engine, source))
         return self.job(job_id, owner)
 
     def job(self, job_id: str, owner: str | None = None) -> dict | None:
@@ -97,12 +130,17 @@ class Store:
             if not row:
                 return None
             result = dict(row)
+            if result.get("source") is None:
+                result.pop("source", None)
             counts = db.execute("SELECT COUNT(*) total,SUM(CASE WHEN root IS NULL THEN 1 ELSE 0 END) roots FROM comments WHERE job_id=?", (job_id,)).fetchone()
             result.update(total=counts["total"], roots=counts["roots"] or 0, replies=counts["total"] - (counts["roots"] or 0))
             capture = db.execute("SELECT report FROM capture_reports WHERE job_id=?", (job_id,)).fetchone()
             if capture:
                 result["capture_report"] = json.loads(capture["report"])
                 result["source"] = "local-browser"
+            crawl = db.execute("SELECT report FROM crawl_reports WHERE job_id=?", (job_id,)).fetchone()
+            if crawl:
+                result["crawl_report"] = json.loads(crawl["report"])
             return result
 
     def list_jobs(self, owner: str) -> list[dict]:
@@ -110,27 +148,79 @@ class Store:
             ids = [r["id"] for r in db.execute("SELECT id FROM jobs WHERE owner=? ORDER BY created DESC LIMIT 50", (owner,))]
         return [self.job(job_id, owner) for job_id in ids]
 
-    def status(self, job_id: str, status: str, message: str = ""):
+    def status(self, job_id: str, status: str, message: str = "", *, expected: tuple[str, ...] | None = None) -> bool:
         with self.connect() as db:
-            db.execute("UPDATE jobs SET status=?,message=?,updated=? WHERE id=?", (status, message[:1000], time.time(), job_id))
+            condition = " AND status IN (" + ",".join("?" for _ in expected) + ")" if expected is not None else ""
+            return bool(db.execute("UPDATE jobs SET status=?,message=?,updated=? WHERE id=?" + condition,
+                                   (status, message[:1000], time.time(), job_id, *(expected or ()))).rowcount)
 
     def checkpoint(self, job_id: str, stream: str) -> dict:
         with self.connect() as db:
             row = db.execute("SELECT cursor,done FROM checkpoints WHERE job_id=? AND stream=?", (job_id, stream)).fetchone()
         return {"cursor": json.loads(row["cursor"]), "done": bool(row["done"])} if row else {"cursor": None, "done": False}
 
-    def save_checkpoint(self, job_id: str, stream: str, cursor, done: bool):
+    def save_checkpoint(self, job_id: str, stream: str, cursor, done: bool, *, expected: tuple[str, ...] | None = None) -> bool:
         with self.connect() as db:
+            condition = " AND status IN (" + ",".join("?" for _ in expected) + ")" if expected is not None else ""
+            # Take the write lock and recheck status in the same transaction as the cursor.
+            if not db.execute("UPDATE jobs SET pages=pages+1,updated=? WHERE id=?" + condition,
+                              (time.time(), job_id, *(expected or ()))).rowcount:
+                return False
             db.execute("INSERT OR REPLACE INTO checkpoints VALUES(?,?,?,?)", (job_id, stream, json.dumps(cursor), int(done)))
-            db.execute("UPDATE jobs SET pages=pages+1,updated=? WHERE id=?", (time.time(), job_id))
+            return True
 
-    def save(self, job_id: str, rows: list[dict]):
+    def save(self, job_id: str, rows: list[dict], *, strict_relations: bool = False, discovered_replies: dict | None = None):
         with self.connect() as db:
-            db.executemany("INSERT INTO comments(job_id,id,parent,root,content,nickname,likes,created,pictures,created_ts) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(job_id,id) DO UPDATE SET parent=excluded.parent,root=excluded.root,content=excluded.content,nickname=excluded.nickname,likes=excluded.likes,created=excluded.created,pictures=excluded.pictures,created_ts=excluded.created_ts", [(job_id, r["comment_id"], r.get("parent_comment_id"), r.get("root_comment_id"), r.get("content") or "", r.get("author_nickname"), r.get("like_count") or 0, str(r.get("create_time") or ""), json.dumps(r.get("pictures") or [], ensure_ascii=False), comment_timestamp(r.get("create_time"))) for r in rows])
+            if strict_relations:
+                db.execute("BEGIN IMMEDIATE")
+                roles = {}
+                for row in rows:
+                    cid, root = row["comment_id"], row.get("root_comment_id")
+                    if row.get("parent_comment_id") == cid or root == cid:
+                        raise ValueError("评论回复关系自指。")
+                    existing = db.execute("SELECT root FROM comments WHERE job_id=? AND id=?", (job_id, cid)).fetchone()
+                    if (existing and existing["root"] != root) or (cid in roles and roles[cid] != root):
+                        raise ValueError("评论所属根发生冲突。")
+                    roles[cid] = root
+            db.executemany("INSERT INTO comments(job_id,id,parent,root,content,nickname,likes,created,pictures,created_ts) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(job_id,id) DO UPDATE SET parent=CASE WHEN excluded.root IS NULL AND comments.root IS NOT NULL THEN comments.parent ELSE excluded.parent END,root=COALESCE(excluded.root,comments.root),content=excluded.content,nickname=excluded.nickname,likes=excluded.likes,created=excluded.created,pictures=excluded.pictures,created_ts=excluded.created_ts", [(job_id, r["comment_id"], r.get("parent_comment_id"), r.get("root_comment_id"), r.get("content") or "", r.get("author_nickname"), r.get("like_count") or 0, str(r.get("create_time") or ""), json.dumps(r.get("pictures") or [], ensure_ascii=False), comment_timestamp(r.get("create_time"))) for r in rows])
+            if discovered_replies is not None:
+                db.executemany("INSERT INTO bilibili_threads VALUES(?,?,?) ON CONFLICT(job_id,root_id) DO UPDATE SET expected=excluded.expected",
+                               [(job_id, root, count) for root, count in discovered_replies.items()])
+
+    def bilibili_threads(self, job_id: str) -> list[dict]:
+        with self.connect() as db:
+            rows = db.execute("SELECT c.id,t.expected FROM comments c LEFT JOIN bilibili_threads t ON t.job_id=c.job_id AND t.root_id=c.id WHERE c.job_id=? AND c.root IS NULL", (job_id,)).fetchall()
+        return [dict(row) for row in rows]
+
+    def requeue(self, job_id: str, *, rescan: bool = False) -> bool:
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if not rescan:
+                # An unknown historical count cannot be repaired by resuming past
+                # that root. An explicit retry must revisit it using the same engine.
+                rescan = db.execute("""SELECT 1 FROM jobs j JOIN comments c ON c.job_id=j.id
+                    LEFT JOIN bilibili_threads t ON t.job_id=c.job_id AND t.root_id=c.id
+                    WHERE j.id=? AND j.engine='bilibili_api' AND c.root IS NULL
+                        AND t.expected IS NULL LIMIT 1""", (job_id,)).fetchone() is not None
+            if not db.execute("UPDATE jobs SET status='queued',message=?,updated=? WHERE id=? AND status NOT IN ('queued','running','completed')",
+                              ("从时间排序起点重新核对，已有评论保留并去重。" if rescan else "从已保存的翻页位置继续。", time.time(), job_id)).rowcount:
+                return False
+            if rescan:
+                db.execute("DELETE FROM checkpoints WHERE job_id=? AND stream='bili_api:v1:roots:time'", (job_id,))
+            return True
 
     def save_capture_report(self, job_id: str, report: dict):
         with self.connect() as db:
             db.execute("INSERT OR REPLACE INTO capture_reports VALUES(?,?)", (job_id, json.dumps(report, ensure_ascii=False)))
+
+    def save_crawl_report(self, job_id: str, report: dict):
+        with self.connect() as db:
+            db.execute("INSERT OR REPLACE INTO crawl_reports VALUES(?,?)", (job_id, json.dumps(report, ensure_ascii=False)))
+
+    def checkpoints(self, job_id: str, prefix: str) -> list[dict]:
+        with self.connect() as db:
+            rows = db.execute("SELECT stream,cursor,done FROM checkpoints WHERE job_id=? AND substr(stream,1,?)=?", (job_id, len(prefix), prefix)).fetchall()
+        return [{"stream": row["stream"], "cursor": json.loads(row["cursor"]), "done": bool(row["done"])} for row in rows]
 
     @staticmethod
     def comment_filter(job_id: str, scope: CommentScope, root_id: str | None):

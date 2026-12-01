@@ -15,7 +15,7 @@ const source = (file) => fs.readFileSync("web/" + file, "utf8");
 const json = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json" } });
 const sha = (text) => createHash("sha256").update(text).digest("hex");
 
-function page({ records = new Map(), account, storageFailure, handler = () => null, comments = false } = {}) {
+function page({ records = new Map(), account, storageFailure, handler = () => null, comments = false, accountModels = new Map() } = {}) {
   const requests = [];
   const storageReads = [];
   const navigations = [];
@@ -32,9 +32,12 @@ function page({ records = new Map(), account, storageFailure, handler = () => nu
       style: {}, dataset: {}, classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
       addEventListener(event, fn) { this.listeners[event] = fn; },
       querySelectorAll: () => [], setAttribute() {}, focus() {}, scrollIntoView() {},
-      appendChild(child) { child.parentElement = this; },
+      closest() { return null; },
+      children: [],
+      get selectedOptions() { return this.children.filter(child => child.value === this.value); },
+      appendChild(child) { child.parentElement = this; this.children.push(child); },
       append(...children) { for (const child of children) this.appendChild(child); },
-      replaceChildren() {},
+      replaceChildren(...children) { this.children = children; },
     };
   }
   function node(id) {
@@ -53,7 +56,7 @@ function page({ records = new Map(), account, storageFailure, handler = () => nu
   math.random = () => (++randomCalls) / 1000;
 
   const context = vm.createContext({
-    document, console, Response, Headers, AbortController, URLSearchParams, TextDecoder, Math: math,
+    document, console, Response, Headers, AbortController, URL, URLSearchParams, TextDecoder, Math: math,
     CommentUtils: {}, setInterval(fn) { this.commentPoll = fn; },
     localStorage: {
       getItem(key) {
@@ -77,12 +80,23 @@ function page({ records = new Map(), account, storageFailure, handler = () => nu
     clearTimeout(id) { timers.delete(id); },
     fetch: async (path, options = {}) => {
       const headers = new Headers(options.headers || {});
-      requests.push({ path, headers, body: options.body });
+      requests.push({ path, headers, body: options.body, method: options.method || "GET" });
       const custom = handler(path, options);
       if (custom) return custom;
       if (path === "/health") return json({ login_required: Boolean(account), mock_mode: false });
       if (path === "/auth/me") return json(account);
-      if (path === "/config") return json({ llm: { configured: true, provider: "deepseek", model: "server-model" } });
+      const fallback = { configured: true, provider: "deepseek", base_url: "https://api.deepseek.com/v1", model: "server-model", protocol: "chat_completions", credential_saved: false, source: "server", sync_scope: account ? "account" : "browser" };
+      if (path === "/config") return json({ llm: accountModels.get(account?.account_id || "browser") || fallback });
+      if (path === "/llm/settings") {
+        const owner = account?.account_id || "browser";
+        if (options.method === "PUT") {
+          const body = JSON.parse(options.body);
+          accountModels.set(owner, { configured: true, provider: body.provider, base_url: body.base_url, model: body.model, protocol: body.protocol, credential_saved: true, source: "account", sync_scope: account ? "account" : "browser" });
+        }
+        if (options.method === "DELETE") accountModels.delete(owner);
+        return json(accountModels.get(owner) || fallback);
+      }
+      if (path === "/llm/models") return json({ models: [{ id: "listed-model", name: "Listed Model" }], endpoint: "https://api.deepseek.com/v1/models", has_more: false });
       if (path === "/auth/logout" || path === "/cookies/status" || path === "/llm/test") return json({});
       if (path === "/analyze") return json({ task_id: "submitted" });
       if (path.startsWith("/comment-api/")) return json([]);
@@ -114,7 +128,7 @@ function page({ records = new Map(), account, storageFailure, handler = () => nu
     ].join("\n")), context);
     ready = context.ready;
   }
-  return { node, requests, storageReads, navigations, listeners, context, ready, details, retryTask(task) {return queueOptions.retry(task);} };
+  return { node, requests, storageReads, navigations, listeners, context, ready, details, retryTask(...args) {return queueOptions.retry(...args);} };
 }
 
 test('regeneration navigates through the detail router and queue retries use the snapshot endpoint',async()=>{
@@ -164,6 +178,27 @@ test('ordinary and cookie-login retries retain the original ASR destination', as
   assert.equal(bodies.length, 2);
   assert.ok(bodies.every(b => b.asr_provider === 'faster_whisper' && b.asr_require_timestamps === true));
 });
+
+test('an unavailable default blocks new tasks and switching retry uses the chosen provider', async () => {
+  const browser = page({ handler: path => path === '/config' ? json({ asr: {
+    default: 'faster_whisper', providers: [
+      { id: 'faster_whisper', configured: false, configuration_issue: '服务器尚未部署离线 Whisper 模型' },
+      { id: 'siliconflow', configured: true },
+    ],
+  } }) : null });
+  await browser.ready;
+  const failed = { status: 'failed', request: { url: link.url, mode: 'transcript', use_mock: false, asr_provider: 'faster_whisper' } };
+  await browser.context.testApi.startLinkAnalysis({ ...link, mode: 'transcript' });
+  await browser.retryTask(failed, true);
+  assert.ok(!browser.requests.some(r => r.path === '/analyze'));
+  assert.match(browser.node('asrProviderIssue').textContent, /Whisper 模型/);
+
+  browser.node('asrProvider').value = 'siliconflow';
+  await browser.retryTask(failed, true);
+  const body = JSON.parse(browser.requests.find(r => r.path === '/analyze').body);
+  assert.equal(body.asr_provider, 'siliconflow');
+  assert.equal(body.asr_require_timestamps, false);
+});
 const analyzeBody = (browser) => JSON.parse(browser.requests.find(({ path }) => path === "/analyze").body);
 const chatBody = (browser) => JSON.parse(browser.requests.find(({ path }) => path.endsWith("/chat/stream")).body);
 const chooseTask = (browser) => {
@@ -188,30 +223,41 @@ test("model settings, analysis and chat wait for the authenticated identity", as
   assert.equal(browser.node("saveModelConfig").disabled, false);
 });
 
-test("logout removes A's model configuration and B's form and requests use only B's configuration", async () => {
+test("model configuration follows the account across browsers without storing or returning its key", async () => {
   const records = new Map([[KEY, config("old-unknown-key")]]);
-  const first = page({ account: ACCOUNT_A, records });
+  const accountModels = new Map();
+  const first = page({ account: ACCOUNT_A, records, accountModels });
   await first.ready;
   assert.equal(first.node("llmApiKey").value, "");
   assert.equal(records.has(KEY), false);
   assert.match(first.node("modelMessage").textContent, /重新配置/);
 
   first.node("llmApiKey").value = "synthetic-key-A";
-  first.node("saveModelConfig").listeners.click();
-  assert.ok(records.get(KEY + ":account:a").includes("synthetic-key-A"));
-  const reloaded = page({ account: ACCOUNT_A, records });
+  first.node("llmModel").value = "account-a-model";
+  first.node("llmModel").listeners.input();
+  await first.node("saveModelConfig").listeners.click();
+  assert.ok(!records.has(KEY + ":account:a"));
+  assert.equal(first.node("llmApiKey").value, "");
+  assert.equal(JSON.parse(first.requests.find(r => r.path === "/llm/settings").body).api_key, "synthetic-key-A");
+  const reloaded = page({ account: ACCOUNT_A, accountModels });
   await reloaded.ready;
-  assert.equal(reloaded.node("llmApiKey").value, "synthetic-key-A");
+  assert.equal(reloaded.node("llmApiKey").value, "");
+  assert.equal(reloaded.node("llmModel").value, "account-a-model");
   assert.doesNotMatch(reloaded.node("modelMessage").textContent, /重新配置/);
   chooseTask(reloaded);
   await reloaded.context.testApi.startLinkAnalysis(link);
   await reloaded.context.testApi.sendChat("A");
-  assert.equal(analyzeBody(reloaded).llm_api_key, "synthetic-key-A");
-  assert.equal(chatBody(reloaded).llm_api_key, "synthetic-key-A");
+  assert.equal(analyzeBody(reloaded).llm_api_key, undefined);
+  assert.equal(chatBody(reloaded).llm_api_key, undefined);
+  reloaded.node("regenerateMode").value = "summary";
+  await reloaded.context.testApi.regenerateCurrentTask();
+  assert.equal(JSON.parse(reloaded.requests.find(r => r.path.endsWith("/regenerate")).body).llm_api_key, undefined);
 
   await first.node("accountLogout").listeners.click();
   assert.equal(first.node("llmApiKey").value, "");
   assert.equal(records.has(KEY + ":account:a"), false);
+  assert.ok(accountModels.has("account:a"));
+  assert.ok(!first.requests.some(r => r.path === "/llm/settings" && r.method === "DELETE"));
   assert.deepEqual(first.navigations, ["/login"]);
   // A separate browser tab may have retained A's scope before a logout or session change.
   records.set(KEY + ":account:a", config("synthetic-key-A"));
@@ -219,11 +265,12 @@ test("logout removes A's model configuration and B's form and requests use only 
   const next = page({ account: ACCOUNT_B, records });
   await next.ready;
   chooseTask(next);
-  assert.equal(next.node("llmApiKey").value, "synthetic-key-B");
+  assert.equal(next.node("llmApiKey").value, "");
+  assert.equal(next.node("migrateModelConfig").hidden, false);
   await next.context.testApi.startLinkAnalysis(link);
   await next.context.testApi.sendChat("B");
-  assert.equal(analyzeBody(next).llm_api_key, "synthetic-key-B");
-  assert.equal(chatBody(next).llm_api_key, "synthetic-key-B");
+  assert.equal(analyzeBody(next).llm_api_key, undefined);
+  assert.equal(chatBody(next).llm_api_key, undefined);
   assert.equal(decodeURIComponent(next.requests.find(({ path }) => path === "/analyze").headers.get("X-VideoInsight-Account-Id")), "account:b");
   assert.equal(decodeURIComponent(next.requests.find(({ path }) => path.endsWith("/chat/stream")).headers.get("X-VideoInsight-Account-Id")), "account:b");
 });
@@ -238,6 +285,164 @@ test("an invalid health response leaves identity and model settings unresolved",
     assert.equal(browser.node("llmApiKey").value, "");
     assert.equal(browser.node("saveModelConfig").disabled, true);
     assert.deepEqual(browser.requests.map(({ path }) => path), ["/health"]);
+  }
+});
+
+test("model discovery selects an API model and preserves a manual model fallback", async () => {
+  const browser = page({ account: ACCOUNT_A });
+  await browser.ready;
+  await browser.node("refreshModelList").listeners.click();
+  const request = browser.requests.find(r => r.path === "/llm/models");
+  assert.deepEqual(JSON.parse(request.body), { provider: "deepseek", base_url: "https://api.deepseek.com/v1", protocol: "chat_completions" });
+  const list = browser.node("llmModelSelect");
+  assert.ok(list.children.some(o => o.value === "listed-model" && o.textContent.includes("Listed Model")));
+  list.value = "listed-model";
+  list.listeners.change();
+  assert.equal(browser.node("llmModel").value, "listed-model");
+  browser.node("llmModel").value = "private-model";
+  browser.node("llmModel").listeners.input();
+  await browser.node("saveModelConfig").listeners.click();
+  const body = JSON.parse(browser.requests.find(r => r.path === "/llm/settings").body);
+  assert.equal(body.model, "private-model");
+  assert.equal(body.api_key, undefined);
+});
+
+test("changing a model endpoint clears the draft key and ignores late discovery responses", async () => {
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  const browser = page({ account: ACCOUNT_A, handler: path => path === "/llm/models" ? pending : null });
+  await browser.ready;
+  browser.node("llmApiKey").value = "synthetic-draft";
+  const discovery = browser.node("refreshModelList").listeners.click();
+  assert.equal(browser.node("refreshModelList").disabled, true);
+  browser.node("llmBaseUrl").value = "https://other.test/v1";
+  browser.node("llmBaseUrl").listeners.input();
+  assert.equal(browser.node("llmApiKey").value, "");
+  release(json({ models: [{ id: "stale-model", name: "Stale" }], has_more: false }));
+  await discovery;
+  assert.ok(!browser.node("llmModelSelect").children.some(o => o.value === "stale-model"));
+  await browser.node("refreshModelList").listeners.click();
+  assert.equal(browser.requests.filter(r => r.path === "/llm/models").length, 1);
+  assert.match(browser.node("modelMessage").textContent, /Key/);
+});
+
+test("provider and protocol changes discard discovery choices and unsaved keys", async () => {
+  const browser = page({ account: ACCOUNT_A });
+  await browser.ready;
+  for (const [id, value] of [["llmProvider", "openai"], ["llmProtocol", "responses"]]) {
+    browser.node("llmApiKey").value = "synthetic-draft";
+    await browser.node("refreshModelList").listeners.click();
+    browser.node(id).value = value;
+    browser.node(id).listeners.change();
+    assert.equal(browser.node("llmApiKey").value, "");
+    assert.ok(!browser.node("llmModelSelect").children.some(o => o.value === "listed-model"));
+  }
+});
+
+test("model discovery reports empty lists and failures without removing manual entry", async () => {
+  for (const response of [json({ models: [], has_more: false }), json({ detail: "discovery unavailable" }, 502)]) {
+    const browser = page({ account: ACCOUNT_A, handler: path => path === "/llm/models" ? response : null });
+    await browser.ready;
+    await browser.node("refreshModelList").listeners.click();
+    assert.equal(browser.node("refreshModelList").disabled, false);
+    assert.ok(browser.node("modelListStatus").textContent);
+    assert.equal(browser.node("llmModel").disabled, false);
+    assert.equal(browser.node("llmModel").value, "server-model");
+  }
+});
+
+test("deleting model settings calls the server and restores its default without a key", async () => {
+  const accountModels = new Map([["account:a", { configured: true, provider: "custom", base_url: "https://account.test/v1", model: "account-model", protocol: "responses", credential_saved: true, source: "account", sync_scope: "account" }]]);
+  const browser = page({ account: ACCOUNT_A, accountModels });
+  await browser.ready;
+  assert.equal(browser.node("llmModel").value, "account-model");
+  assert.equal(browser.node("llmApiKey").value, "");
+  browser.node("llmModel").value = "next-model";
+  await browser.node("testModelConfig").listeners.click();
+  const testBody = JSON.parse(browser.requests.find(r => r.path === "/llm/test").body);
+  assert.equal(testBody.llm_model, "next-model");
+  assert.equal(testBody.llm_api_key, undefined);
+  await browser.node("clearModelConfig").listeners.click();
+  assert.ok(browser.requests.some(r => r.path === "/llm/settings" && r.method === "DELETE"));
+  assert.equal(accountModels.has("account:a"), false);
+  assert.equal(browser.node("llmModel").value, "server-model");
+});
+
+test("initial model metadata does not overwrite a draft entered while config was loading", async () => {
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  const browser = page({ account: ACCOUNT_A, handler: path => path === "/config" ? pending : null });
+  await new Promise(setImmediate);
+  browser.node("llmModel").value = "draft-model";
+  browser.node("llmModel").listeners.input();
+  browser.node("llmApiKey").value = "draft-key";
+  browser.node("llmApiKey").listeners.input();
+  release(json({ llm: { configured: true, provider: "openai", base_url: "https://api.openai.com/v1", model: "saved-model", protocol: "responses", credential_saved: true, source: "account", sync_scope: "account" } }));
+  await browser.ready;
+  assert.equal(browser.node("llmModel").value, "draft-model");
+  assert.equal(browser.node("llmApiKey").value, "draft-key");
+});
+
+test("a late initial config cannot replace a configuration saved after boot began", async () => {
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  const browser = page({ account: ACCOUNT_A, handler: path => path === "/config" ? pending : null });
+  await new Promise(setImmediate);
+  browser.node("llmModel").value = "newly-saved-model";
+  browser.node("llmModel").listeners.input();
+  browser.node("llmApiKey").value = "new-key";
+  browser.node("llmApiKey").listeners.input();
+  await browser.node("saveModelConfig").listeners.click();
+  release(json({ llm: { configured: false, source: "none", credential_saved: false, sync_scope: "account" } }));
+  await browser.ready;
+  assert.equal(browser.node("llmModel").value, "newly-saved-model");
+  await browser.context.testApi.startLinkAnalysis(link);
+  assert.ok(browser.requests.some(r => r.path === "/analyze"));
+});
+
+test("first-time discovery sends the typed key without storing it", async () => {
+  const records = new Map();
+  const browser = page({ records, account: ACCOUNT_A, handler: path => path === "/config"
+    ? json({ llm: { configured: false, source: "none", credential_saved: false, sync_scope: "account" } }) : null });
+  await browser.ready;
+  browser.node("llmProvider").value = "custom";
+  browser.node("llmProvider").listeners.change();
+  browser.node("llmBaseUrl").value = "https://models.test/v1";
+  browser.node("llmBaseUrl").listeners.input();
+  browser.node("llmApiKey").value = "new-discovery-key";
+  browser.node("llmApiKey").listeners.input();
+  await browser.node("refreshModelList").listeners.click();
+  const body = JSON.parse(browser.requests.find(r => r.path === "/llm/models").body);
+  assert.deepEqual(body, { provider: "custom", base_url: "https://models.test/v1", protocol: "chat_completions", api_key: "new-discovery-key" });
+  assert.equal(records.has(KEY + ":account:a"), false);
+});
+
+test("account migration uses only the signed-in account's legacy key", async () => {
+  const records = new Map([[KEY, config("unknown-shared-key")], [KEY + ":account:a", config("key-a")], [KEY + ":account:b", config("key-b")]]);
+  const browser = page({ records, account: ACCOUNT_B });
+  await browser.ready;
+  await browser.node("migrateModelConfig").listeners.click();
+  assert.equal(JSON.parse(browser.requests.find(r => r.path === "/llm/settings").body).api_key, "key-b");
+  assert.equal(records.has(KEY), false);
+  assert.equal(records.has(KEY + ":account:b"), false);
+  assert.equal(records.has(KEY + ":account:a"), true);
+  assert.equal(browser.node("llmApiKey").value, "");
+});
+
+test("late model saves and discovery cannot repopulate an account that was reset", async () => {
+  for (const action of ["saveModelConfig", "refreshModelList"]) {
+    let release;
+    const pending = new Promise(resolve => { release = resolve; });
+    const browser = page({ account: ACCOUNT_A, handler: path => (path === "/llm/settings" || path === "/llm/models") ? pending : null });
+    await browser.ready;
+    browser.node("llmApiKey").value = "synthetic-key";
+    const operation = browser.node(action).listeners.click();
+    for (const listener of browser.listeners.pageshow) listener({ persisted: true });
+    release(json({ configured: true, credential_saved: true, provider: "custom", model: "late-model", models: [{ id: "late-model" }] }));
+    await operation;
+    assert.equal(browser.node("llmApiKey").value, "");
+    assert.equal(browser.node("saveModelConfig").disabled, true);
+    assert.ok(!browser.node("llmModelSelect").children.some(o => o.value === "late-model"));
   }
 });
 
@@ -310,14 +515,18 @@ test("login keeps existing resumable upload records available", async () => {
   assert.match(browser.node("uploadResumeHint").textContent, /pending\.mp4/);
 });
 
-test("anonymous analysis still reads the browser's original model configuration", async () => {
+test("legacy browser configuration is migrated only by an explicit action", async () => {
   const records = new Map([[KEY, config("synthetic-anonymous-key")]]);
   const browser = page({ records });
   await browser.ready;
-  assert.equal(browser.node("llmApiKey").value, "synthetic-anonymous-key");
+  assert.equal(browser.node("llmApiKey").value, "");
   assert.ok(records.has(KEY));
   await browser.context.testApi.startLinkAnalysis(link);
-  assert.equal(analyzeBody(browser).llm_api_key, "synthetic-anonymous-key");
+  assert.equal(analyzeBody(browser).llm_api_key, undefined);
+  assert.ok(!browser.requests.some(r => r.path === "/llm/settings"));
+  await browser.node("migrateModelConfig").listeners.click();
+  assert.equal(JSON.parse(browser.requests.find(r => r.path === "/llm/settings").body).api_key, "synthetic-anonymous-key");
+  assert.equal(records.has(KEY), false);
 });
 
 test("an account change response clears a stale page before reloading it", async () => {
@@ -326,7 +535,7 @@ test("an account change response clears a stale page before reloading it", async
   ]), handler: (path) => path === "/analyze" ?
     json({ detail: "account changed", code: "account_changed" }, 409) : null });
   await browser.ready;
-  assert.equal(browser.node("llmApiKey").value, "synthetic-key-A");
+  assert.equal(browser.node("llmApiKey").value, "");
   await browser.context.testApi.startLinkAnalysis(link);
   assert.equal(browser.node("llmApiKey").value, "");
   assert.equal(browser.node("saveModelConfig").disabled, true);

@@ -78,12 +78,13 @@ def test_network_timeout_is_classified_and_not_repeated(tmp_path):
 
 def test_local_timeout_stops_process_without_cloud_fallback(tmp_path,monkeypatch):
     import subprocess
+    monkeypatch.setattr('app.adapters.multi_asr.importlib.util.find_spec', lambda name: True)
     model=tmp_path/'model';model.mkdir();(model/'model.bin').touch()
     e=engine(tmp_path,'faster_whisper',lambda r:pytest.fail('offline ASR made HTTP request'),faster_whisper_model_path=str(model))
     def stop(args,**kwargs):
         assert kwargs['env']['HF_HUB_OFFLINE']=='1' and kwargs['timeout']>0
         raise subprocess.TimeoutExpired(args,1)
-    monkeypatch.setattr(subprocess,'run',stop)
+    monkeypatch.setattr('app.adapters.multi_asr._run_local_worker',stop)
     with pytest.raises(ProviderError) as error:e.transcribe(audio(tmp_path),'job')
     assert error.value.category=='timeout'
 
@@ -94,13 +95,15 @@ def test_strict_free_mode_blocks_legacy_paid_or_unverified_cloud():
         with pytest.raises(ExternalDependencyError,match='免费'):
             select_transcriber(replace(Settings(),asr_provider=provider,asr_free_only=True,groq_free_tier_confirmed=False),False)
 
-def test_default_provider_is_pinned_before_later_config_changes():
+def test_default_provider_is_pinned_before_later_config_changes(tmp_path):
     from app.adapters.multi_asr import pin_provider
     from app.schemas import AnalyzeRequest
     request=AnalyzeRequest(url='upload://speech.wav')
-    first=pin_provider(request,replace(Settings(),asr_provider='faster_whisper'))
+    settings = Settings(db_path=tmp_path / "tasks.db", auth_password_hash=None,
+                        asr_shared_siliconflow_enabled=False)
+    first=pin_provider(request,replace(settings,asr_provider='faster_whisper'))
     assert first.asr_provider=='faster_whisper' and request.asr_provider is None
-    assert pin_provider(first,replace(Settings(),asr_provider='siliconflow')).asr_provider=='faster_whisper'
+    assert pin_provider(first,replace(settings,asr_provider='siliconflow')).asr_provider=='faster_whisper'
 
 def test_semaphore_wait_is_subtracted_from_process_timeout(tmp_path,monkeypatch):
     import app.adapters.multi_asr as module
@@ -111,6 +114,6 @@ def test_semaphore_wait_is_subtracted_from_process_timeout(tmp_path,monkeypatch)
     def run(*args,**kwargs):
         assert kwargs['timeout']==1.0
         return SimpleNamespace(returncode=0,stdout=b'{"segments":[]}')
-    monkeypatch.setattr(module.subprocess,'run',run)
+    monkeypatch.setattr(module,'_run_local_worker',run)
     e=engine(tmp_path,'faster_whisper',lambda r:pytest.fail('cloud request'))
     e._recognize(None,audio(tmp_path),10)

@@ -27,6 +27,7 @@ from typing import Protocol, runtime_checkable
 
 from app.adapters.downloader import normalize_url
 from app.config import Settings
+from app.errors import WorkflowError
 from app.media_urls import media_hostname, media_platform
 from app.schemas import CommentItem
 
@@ -406,7 +407,12 @@ def fetch_comments_for_url(
     fetcher = backend if backend is not None else get_comment_fetcher(settings)
 
     # 抖音短链（v.douyin.com/xxx）必须先归一化成 /video/<id>，否则抽不到原生 ID。
-    normalized = normalize_url(url)
+    try:
+        normalized = normalize_url(url)
+    except WorkflowError as exc:
+        if not force:
+            return [], f"已跳过评论抓取。{exc}"
+        normalized = url
     mc_platform, video_id = extract_platform_video_id(normalized)
     if video_id is None:
         if not force:

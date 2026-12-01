@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from contextlib import asynccontextmanager, suppress
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -26,7 +27,7 @@ from app.qr_login import QRLoginError, check_qr_login, start_qr_login
 from app.remote_qr import RemoteQRLoginError, remote_qr_manager
 from app.link_parser import parse_share_text
 from app.local_login import cancel_for_account, capabilities as helper_capabilities, router as helper_router
-from app.media_urls import canonical_media_url
+from app.media_urls import canonical_media_url, media_hostname
 from app.url_safety import UnsafeURL
 from app.schemas import (
     AnalysisMode,
@@ -50,12 +51,13 @@ from app.security import (
 )
 from app.task_store import task_store
 from app.task_queue import PendingTask, TaskQueue, TaskQueueFull, TaskRunning, reconcile_interrupted_tasks
-from app.workflow import detect_platform, format_duration, run_analysis_task, run_file_analysis_task
+from app.workflow import _build_metadata, detect_platform, format_duration, run_analysis_task, run_file_analysis_task
 from app.progress import get_snapshot
 from app.streaming import STREAM_HEADERS, encode_event
 from app.uploads import UploadInit, UploadOptions, UploadStore
 from app.regeneration import PREFIX as REGENERATION_PREFIX, RegenerateRequest, RegenerationStore, run_regeneration_task
 from app.retrieval import prepare_evidence, delete_index, citation_diagnostics
+from app.llm_settings import LlmSettingsStore, ModelProfile, analyzer_for, credentials_for, model_catalog
 
 
 LOGGER = logging.getLogger(__name__)
@@ -254,6 +256,14 @@ app.include_router(account_router)
 app.include_router(comments_router)
 app.include_router(helper_router)
 
+# 评论中心扫码登录路由必须直接挂到 app 上：FastAPI 0.141 的 include_router
+# 是惰性嵌套（_IncludedRouter），二级嵌套不会被展开，导致 /comment-api/login/*
+# 全部 404。不要改回在 comments_api 模块尾部嵌套 include。
+from app.comment_login_api import router as comment_login_router
+from app.comment_login_api import bilibili_router as comment_bilibili_login_router
+app.include_router(comment_login_router)
+app.include_router(comment_bilibili_login_router)
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 WEB_DIR = PROJECT_ROOT / "web"
 
@@ -332,13 +342,39 @@ def delete_auth_session(response: Response) -> dict[str, object]:
 @app.get("/config")
 def public_model_config(x_client_id: Annotated[str | None, Header()] = None) -> dict[str, object]:
     """Authenticated UI configuration; credentials never leave the server."""
-    provider = settings.llm_provider.lower()
-    key = settings.deepseek_api_key if provider == "deepseek" else settings.openai_api_key if provider == "openai" else settings.deepseek_api_key or settings.openai_api_key
     from app.asr_settings import public_settings
     from app.adapters.multi_asr import provider_catalog
     owner = _client_id_from_header(x_client_id)
     asr = public_settings(settings, owner) if owner or settings.auth_password_hash else {"default": settings.asr_provider, "providers": provider_catalog(settings)}
-    return {"asr": asr, "llm": {"configured": bool(key) and provider != "mock", "provider": provider, "base_url": settings.llm_base_url, "model": settings.llm_model, "protocol": settings.llm_protocol}}
+    return {"asr": asr, "llm": LlmSettingsStore(settings).public(owner)}
+
+
+@app.get('/llm/settings')
+def get_llm_settings(x_client_id: str | None = Header(default=None)):
+    return LlmSettingsStore(settings).public(_client_id_from_header(x_client_id))
+
+
+@app.put('/llm/settings')
+def save_llm_settings(payload: ModelProfile, request: Request, x_client_id: str | None = Header(default=None)):
+    _check_origin(request)
+    try:return LlmSettingsStore(settings).save(_client_id_from_header(x_client_id),payload)
+    except ValueError as error:raise HTTPException(422,str(error)) from None
+    except VideoInsightError as error:raise HTTPException(502,str(error)) from None
+
+
+@app.delete('/llm/settings')
+def delete_llm_settings(request: Request, x_client_id: str | None = Header(default=None)):
+    _check_origin(request)
+    try:return LlmSettingsStore(settings).clear(_client_id_from_header(x_client_id))
+    except ValueError as error:raise HTTPException(422,str(error)) from None
+
+
+@app.post('/llm/models')
+def list_llm_models(payload: ModelProfile, request: Request, x_client_id: str | None = Header(default=None)):
+    _check_origin(request)
+    try:return model_catalog(settings,_client_id_from_header(x_client_id),payload)
+    except ValueError as error:raise HTTPException(422,str(error)) from None
+    except VideoInsightError as error:raise HTTPException(502,str(error)) from None
 
 
 @app.get("/asr/settings")
@@ -437,7 +473,7 @@ def submit_file_analysis(
     mode: AnalysisMode = Form(AnalysisMode.summary),
     use_mock: bool | None = Form(None),
     asr_provider: str | None = Form(None),
-    asr_require_timestamps: bool = Form(True),
+    asr_require_timestamps: bool | None = Form(None),
     asr_paid_authorized: bool | None = Form(None),
     asr_fallback_authorized: bool | None = Form(None),
     llm_provider: str | None = Form(None),
@@ -448,7 +484,7 @@ def submit_file_analysis(
     x_client_id: str | None = Header(default=None, description="客户端身份标识（浏览器持久化 UUID）"),
 ) -> AnalyzeResponse:
     request = AnalyzeRequest(
-        asr_provider=asr_provider, asr_require_timestamps=asr_require_timestamps,
+        asr_provider=asr_provider,
         asr_paid_authorized=asr_paid_authorized, asr_fallback_authorized=asr_fallback_authorized,
         url=f"upload://{file.filename or 'uploaded-media'}",
         label=file.filename,
@@ -460,6 +496,7 @@ def submit_file_analysis(
         llm_model=llm_model,
         llm_api_key=llm_api_key,
         llm_protocol=llm_protocol,
+        **({"asr_require_timestamps": asr_require_timestamps} if asr_require_timestamps is not None else {}),
     )
     from app.adapters.multi_asr import pin_provider
     request = pin_provider(request, settings)
@@ -580,7 +617,7 @@ def clear_cookies(request: Request, response: Response) -> dict[str, object]:
     _check_origin(request)
     response.headers["Cache-Control"] = "private, no-store"
     try:
-        with cancel_for_account(request, settings):
+        with cancel_for_account(request, settings, clear_comment_credentials=True):
             removed = remote_qr_manager.clear_cookies(settings, account_owner())
     except (OSError, ValueError):
         raise HTTPException(500, "登录态清除失败，请稍后重试；原有任务未受影响。") from None
@@ -876,7 +913,8 @@ def _prepare_task_chat(task_id: str, request: ChatRequest, x_client_id: str | No
             protocol=request.llm_protocol,
         )
     else:
-        llm = MockLlmAnalyzer() if use_mock else OpenAICompatibleAnalyzer(settings)
+        saved=LlmSettingsStore(settings).load(_client_id_from_header(x_client_id))
+        llm = analyzer_for(settings,_client_id_from_header(x_client_id)) if saved or not use_mock else MockLlmAnalyzer()
     metadata = _chat_metadata(task.result)
     evidence = None
     if request.retrieval:
@@ -932,12 +970,14 @@ def stream_task_chat(
 
 
 @app.post("/llm/test")
-def test_llm_config(request: LlmTestRequest) -> dict[str, object]:
+def test_llm_config(request: LlmTestRequest, x_client_id: str | None = Header(default=None)) -> dict[str, object]:
     """模型配置连通性自检：用一条极短请求验证 Base URL / 模型 / Key / 协议是否可用。
 
-    不写入任何任务记录，Key 用完即弃（与对话链路一致，服务端不保存）。
+    不写入任务记录，可使用当前账号已保存的配置。
     """
-    if not request.llm_api_key.strip() and not public_model_config()["llm"]["configured"]:
+    owner=_client_id_from_header(x_client_id)
+    saved=LlmSettingsStore(settings).load(owner)
+    if not request.llm_api_key.strip() and not LlmSettingsStore(settings).public(owner)['configured']:
         raise HTTPException(status_code=422, detail="请先填写 API Key。")
     llm = OpenAICompatibleAnalyzer(
         settings,
@@ -947,6 +987,14 @@ def test_llm_config(request: LlmTestRequest) -> dict[str, object]:
         api_key=request.llm_api_key,
         protocol=request.llm_protocol,
     ) if request.llm_api_key.strip() else OpenAICompatibleAnalyzer(settings)
+    if not request.llm_api_key.strip() and saved:
+        try:
+            config=credentials_for(settings,owner,ModelProfile(provider=request.llm_provider or saved['provider'],
+                base_url=request.llm_base_url or saved['base_url'],model=request.llm_model or saved['model'],
+                protocol=request.llm_protocol or saved['protocol']))
+        except ValueError as error:raise HTTPException(422,str(error)) from None
+        llm=OpenAICompatibleAnalyzer(settings,provider=config['provider'],base_url=config['base_url'],
+            model=config['model'],api_key=config['api_key'],protocol=config['protocol'])
     try:
         result = llm.probe()
     except VideoInsightError as exc:
@@ -965,12 +1013,8 @@ def _task_transcript(result: AnalysisResult) -> str:
 
 def _chat_metadata(result: AnalysisResult) -> dict[str, str]:
     media = result.media
-    return {
-        "video_title": media.title or "未知标题",
-        "author": media.author or "未知作者",
-        "platform": detect_platform(media.source_url),
-        "duration": format_duration(media.duration),
-    }
+    return _build_metadata(title=media.title, author=media.author, duration=media.duration,
+                           url=media.source_url, source_kind=media.source_kind, image_count=media.image_count)
 
 
 def _remove_task_files(task_id: str) -> None:
@@ -998,6 +1042,28 @@ def export_subtitles(task_id: str, format: Literal["srt", "vtt"] = "srt",
                     headers={"Content-Disposition": f'attachment; filename="{task_id}.{format}"'})
 
 
+@app.get('/tasks/{task_id}/images/{number}')
+def get_task_image(task_id: str, number: int,
+                   x_client_id: str | None = Header(default=None),
+                   client_cookie: str | None = Cookie(default=None, alias=CLIENT_COOKIE_NAME)) -> FileResponse:
+    task = _owned_task(task_id, _client_id_from_media_request(x_client_id, client_cookie))
+    if task is None or task.result is None:
+        raise HTTPException(404, 'Image not found')
+    paths = task.result.media.image_paths
+    if not 1 <= number <= len(paths):
+        raise HTTPException(404, 'Image not found')
+    path = Path(paths[number - 1])
+    if not path.is_absolute():
+        path = PROJECT_ROOT / path
+    root = settings.tmp_dir
+    if not root.is_absolute():
+        root = PROJECT_ROOT / root
+    expected = root.resolve() / task_id / 'images' / f'{number:04d}.png'
+    if path.resolve() != expected or not path.is_file():
+        raise HTTPException(404, 'Image not found')
+    return FileResponse(path, media_type='image/png')
+
+
 @app.get("/tasks/{task_id}/media")
 def get_task_media(
     task_id: str,
@@ -1023,6 +1089,8 @@ def get_task_video(
     """返回完整视频；抖音转写缓存按需另取源视频，上传及其他已存视频直接返回。"""
     client_id = _client_id_from_media_request(x_client_id, client_cookie)
     task = _owned_task(task_id, client_id)
+    if task and task.result and task.result.media.source_kind == 'image_post':
+        raise HTTPException(status_code=422, detail='这是图文作品，请在结果页查看原图或下载配乐。')
     stored = _resolve_media_path(task)
     if stored is None:
         raise HTTPException(status_code=404, detail="Media not found")
@@ -1067,6 +1135,11 @@ def _ensure_source_video(task: TaskRecord, stored: Path) -> Path:
     url = str(task.request.url)
     if cached and not is_douyin_url(url):
         return cached[0]
+    if media_hostname(url) == "v.douyin.com" and task_dir.name == task.task_id:
+        # 抖音转写缓存的文件名含已验证的作品 ID，可供旧任务直接复用。
+        match = re.fullmatch(r"douyin-([0-9]{1,30})\.(?:mp4|mp3)", stored.name)
+        if match:
+            url = f"https://www.douyin.com/video/{match[1]}"
     # 抖音链接走分享页下载器（yt-dlp 被 a_bogus 签名墙拦截）；其余平台维持 yt-dlp。
     downloader = select_downloader(url, settings.tmp_dir, use_mock=False)
     if not hasattr(downloader, "download_video"):

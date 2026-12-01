@@ -3,10 +3,19 @@ async (page) => {
   const base = "http://127.0.0.1:8001";
   const errors = [];
   const calls = [];
+  let savedProfile = null;
   page.on("pageerror", (error) => errors.push(error.message));
   await page.route("**/config", (route) => route.fulfill({ json: {
-    llm: { configured: false, provider: "mock" },
+    llm: savedProfile || { configured: false, provider: "mock" },
   } }));
+  await page.route("**/llm/settings", async (route) => {
+    if (route.request().method() === "DELETE") savedProfile = null;
+    else if (route.request().method() === "PUT") {
+      const { api_key, ...profile } = route.request().postDataJSON();
+      savedProfile = { ...profile, configured: true, credential_saved: true, source: "account", sync_scope: "browser" };
+    }
+    await route.fulfill({json: savedProfile || {configured:false,provider:"mock"}});
+  });
   await page.route("**/llm/test", async (route) => {
     const data = route.request().postDataJSON();
     calls.push(data);
@@ -19,13 +28,13 @@ async (page) => {
   await page.goto(base);
   await page.evaluate(() => localStorage.removeItem("videoinsight_llm_config"));
   await page.reload();
-  await page.locator('a[href="#settings"]').click();
-  await page.locator("#llmApiKey").fill("browser-test-key");
+  await page.locator('a.sidebar-nav-item[href="#settings"]').click();
   if (await page.locator("#llmModel").inputValue() !== "deepseek-flash") {
     throw new Error("The default DeepSeek model ID is outdated");
   }
   await page.locator("#llmBaseUrl").fill("https://api.deepseek.com");
   await page.locator("#llmProtocol").selectOption("responses");
+  await page.locator("#llmApiKey").fill("browser-test-key");
   await page.locator("#llmModel").fill("DeepSeek V4 Flash");
   await page.locator("#testModelConfig").click();
   if (!(await page.locator("#modelMessage").textContent()).includes("deepseek-v4-flash")) {
@@ -75,14 +84,16 @@ async (page) => {
     throw new Error("The valid model ID or selected protocol was rewritten");
   }
   await page.locator("#saveModelConfig").click();
+  await page.waitForFunction(() => document.querySelector("#modelMessage").textContent.includes("已按此浏览器身份保存"));
   await page.reload();
-  await page.locator('a[href="#settings"]').click();
+  await page.locator('a.sidebar-nav-item[href="#settings"]').click();
   if (await page.locator("#llmModel").inputValue() !== "deepseek-v4-flash" ||
       await page.locator("#llmProtocol").inputValue() !== "responses") {
     throw new Error("The saved model configuration did not survive reload");
   }
   await page.locator("#llmProvider").selectOption("custom");
   await page.locator("#llmBaseUrl").fill("https://gateway.example/v1");
+  await page.locator("#llmApiKey").fill("browser-test-key");
   await page.locator("#llmModel").fill("DeepSeek V4 Flash");
   await page.locator("#testModelConfig").click();
   await page.waitForFunction(() => document.querySelector("#modelMessage").textContent.includes("1ms"));

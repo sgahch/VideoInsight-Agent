@@ -12,6 +12,7 @@
     const el = Object.fromEntries(ids.map(id => [id, document.getElementById(id)]));
     let config = null, epoch = 0, busy = false;
     const provider = () => el.asrSettingsProvider.value;
+    const providerInfo = () => config?.providers?.find(item => item.id === provider());
     function message(text, ok) {
       el.asrSettingsStatus.textContent = text;
       el.asrSettingsStatus.style.color = ok === false ? "var(--danger, #dc2626)" : "";
@@ -19,6 +20,7 @@
     function lock(value) {
       busy = value;
       for (const id of ["asrSettingsProvider", "asrAccountId", "asrApiKey", "asrFreeConfirmed", "asrPaidAuthorized", "asrFallbackAuthorized", "asrTimeout", "asrMakeDefault", "asrSave", "asrCheck", "asrClear"]) el[id].disabled = value || !config;
+      if (providerInfo()?.offline_unavailable) el.asrMakeDefault.disabled = true;
     }
     function render() {
       const p = provider(), fields = config?.fields?.[p] || {};
@@ -35,12 +37,19 @@
       el.asrAccountId.value = fields.account_id || "";
       el.asrFreeConfirmed.checked = fields.free_tier_confirmed === true;
       el.asrTimeout.value = String(config?.timeout_seconds || 180);
-      const item = config?.providers?.find(item => item.id === p);
-      el.asrSettingsSource.textContent = fields.credential_saved ? "本账号已保存密钥。" : (item?.configured ? "当前使用服务器配置。" : "尚未配置，请填写并保存。付费服务需要单独授权。");
+      const item = providerInfo();
+      const source = fields.credential_saved ? "本账号已保存密钥。" : item?.configured ? "当前使用服务器配置。" : "";
+      const shared = config?.shared_fallback
+        ? p === "siliconflow_qwen"
+          ? "允许免费兜底时，离线转写不可用可改用站点的硅基流动纯文本转写。"
+          : "所选服务失败时，站点的硅基流动可重新转写音频并返回纯文本。"
+        : "";
+      el.asrSettingsSource.textContent = [source, item?.configuration_issue, shared].filter(Boolean).join(" ");
     }
-    function load(value) {
+    function load(value, selected) {
       epoch++;
       config = value;
+      if (value?.providers?.some(item => item.id === selected)) el.asrSettingsProvider.value = selected;
       render();
       lock(false);
       message("");
@@ -62,7 +71,7 @@
         return;
       }
       if (kind === "save") {
-        const body = { timeout_seconds: Number(el.asrTimeout.value), make_default: el.asrMakeDefault.checked };
+        const body = { timeout_seconds: Number(el.asrTimeout.value), make_default: !el.asrMakeDefault.disabled && el.asrMakeDefault.checked };
         if (p !== "faster_whisper" && el.asrApiKey.value.trim()) body[p === "cloudflare" ? "api_token" : "api_key"] = el.asrApiKey.value.trim();
         if (p === "cloudflare") body.account_id = el.asrAccountId.value.trim();
         if (p === "groq") body.free_tier_confirmed = el.asrFreeConfirmed.checked;
@@ -79,8 +88,12 @@
         else {
           config = result;
           render();
-          onChange(result, kind === "save" ? p : null);
-          message(kind === "save" ? "已保存。新任务使用当前选择的服务；未上传音频。" : "已清除本账号的此服务配置，服务器配置保留。", true);
+          const item = providerInfo();
+          const selected = kind === "save" && item?.configured ? p : null;
+          onChange(result, selected);
+          if (kind === "clear") message("已清除本账号的此服务配置。", true);
+          else if (!item?.configured) message(`配置已保存。${item?.configuration_issue || "此服务暂不可用。"}`, true);
+          else message(result.default === p ? "已保存并设为默认转写服务。" : "已保存，并选为本页的转写服务。", true);
         }
       } catch (error) {
         if (version === epoch) message(error.message || "操作失败，请重试。", false);
@@ -89,7 +102,7 @@
       }
     }
     el.asrSettingsForm.addEventListener("submit", event => { event.preventDefault(); return action("save"); });
-    el.asrSettingsProvider.addEventListener("change", () => { render(); message(""); });
+    el.asrSettingsProvider.addEventListener("change", () => { render(); lock(false); message(""); });
     el.asrCheck.addEventListener("click", () => action("check"));
     el.asrClear.addEventListener("click", () => action("clear"));
     reset();

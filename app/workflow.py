@@ -51,13 +51,24 @@ def _build_metadata(
     author: str | None,
     duration: float | None,
     url: str,
+    source_kind: str = 'video',
+    image_count: int = 0,
 ) -> dict[str, str]:
-    return {
+    metadata = {
         "video_title": title or "未知标题",
         "author": author or "未知作者",
         "platform": detect_platform(url),
         "duration": format_duration(duration),
     }
+    if source_kind == 'image_post':
+        metadata['source_kind'] = source_kind
+        metadata['duration'] = f'图文作品，共 {image_count} 张图片'
+        metadata['content_scope'] = (
+            f'来源是抖音图文作品，正文按 {image_count} 张图片的原顺序排列。'
+            '总结只依据可辨图片文字及作品说明。能定位的要点用「图 N」注明来源。'
+            '跳过台标、相机参数和无意义的识别碎片。保留不确定的归属，使用图号而非时间戳。'
+        )
+    return metadata
 
 
 def _discard_transcode_intermediate(audio_path: Path | None, task_id: str) -> None:
@@ -134,7 +145,8 @@ def _select_llm(
             api_key=request.llm_api_key,
             protocol=request.llm_protocol,
         )
-    return OpenAICompatibleAnalyzer(runtime_settings)
+    from app.llm_settings import analyzer_for
+    return analyzer_for(runtime_settings, request.client_id)
 
 
 def _strip_markdown(line: str) -> str:
@@ -313,7 +325,6 @@ def analyze(
     reporter = ProgressReporter(task_id, request.mode.value, bool(use_mock)) if not use_mock else None
 
     downloader = select_downloader(str(request.url), runtime_settings.tmp_dir, use_mock)
-    transcriber = select_transcriber(runtime_settings, bool(use_mock))
     llm = _select_llm(request, use_mock, runtime_settings)
 
     # 观众评论抓取（可选、可降级）：不阻断主链路。
@@ -338,25 +349,37 @@ def analyze(
 
     download_started = perf_counter()
     media = downloader.download_audio(str(request.url), task_id)
+    image_paths = []
+    if getattr(media, 'image_sources', ()):
+        from app.adapters.image_ocr import ImagePostTranscriber, download_post_images
+        image_paths = download_post_images(media.image_sources, runtime_settings.tmp_dir / task_id / 'images')
+        transcriber = ImagePostTranscriber(runtime_settings, image_paths, caption=media.title or '')
+    else:
+        transcriber = select_transcriber(runtime_settings, bool(use_mock))
     download_seconds = perf_counter() - download_started
     if reporter is not None:
-        reporter.mark_download_done(media.duration)
+        reporter.mark_download_done(None if image_paths else media.duration)
     asr_start = perf_counter()
     segments = transcriber.transcribe(media.audio_path, task_id, reporter=reporter)
     transcribe_seconds = perf_counter() - asr_start
     # 视频总时长优先用转写器实测值（ffprobe）：比平台下发的 media.duration 更可靠，
     # 快手等平台 media.duration 常为 None。
-    media_duration = transcriber.last_duration if transcriber.last_duration is not None else media.duration
+    media_duration = None if image_paths else (transcriber.last_duration if transcriber.last_duration is not None else media.duration)
     if reporter is not None:
         reporter.mark_transcribe_done(transcribe_seconds, media_duration)
     _discard_transcode_intermediate(media.audio_path, task_id)
-    transcript = format_transcript(segments, include_timestamps=getattr(transcriber, "timestamps", True))
-    transcript_plain = format_transcript(segments, include_timestamps=False)
+    if image_paths:
+        transcript = transcript_plain = '\n\n'.join(segment.text for segment in segments)
+    else:
+        transcript = format_transcript(segments, include_timestamps=getattr(transcriber, "timestamps", True))
+        transcript_plain = format_transcript(segments, include_timestamps=False)
     metadata = _build_metadata(
         title=media.title,
         author=media.author,
         duration=media.duration,
         url=str(request.url),
+        source_kind='image_post' if image_paths else 'video',
+        image_count=len(image_paths),
     )
 
     if reporter is not None:
@@ -367,6 +390,9 @@ def analyze(
         author=media.author,
         duration=media.duration,
         source_url=media.source_url,
+        source_kind='image_post' if image_paths else 'video',
+        image_count=len(image_paths),
+        image_paths=[str(p) for p in image_paths],
     )
     result = AnalysisResult(
         mode=request.mode,
@@ -388,7 +414,8 @@ def analyze(
             "comment_job_id": comment_job_id,
             "comment_count": len(comments),
             "media_duration_seconds": round(media_duration, 2) if media_duration is not None else None,
-            "transcribe_seconds": round(transcribe_seconds, 2),
+            "transcribe_seconds": 0 if image_paths else round(transcribe_seconds, 2),
+            "ocr_seconds": round(transcribe_seconds, 2) if image_paths else None,
             "total_seconds": round(perf_counter() - t0, 2),
             "asr_speed_x": (
                 round(media_duration / transcribe_seconds, 2)
@@ -397,7 +424,7 @@ def analyze(
             ),
         },
     )
-    _generate_live_output(result, llm, transcript_plain, metadata, on_update, comments_text)
+    _generate_live_output(result, llm, transcript_plain, metadata, on_update, None if image_paths else comments_text)
     result.diagnostics["total_seconds"] = round(perf_counter() - t0, 2)
     result.title = generate_result_title(result.output, request.mode, fallback=media_info.title)
     result_path = _write_result(runtime_settings.results_dir, task_id, result)

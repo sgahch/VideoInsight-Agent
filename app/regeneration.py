@@ -83,9 +83,12 @@ class RegenerationStore:
             result.output = ''
             result.title = ''
             result.artifacts = {}
-            result.media = result.media.model_copy(update={'audio_path': None})
-            # Only public ASR provenance travels; no stale output/artifact paths.
-            result.diagnostics = {k: v for k, v in result.diagnostics.items() if k.startswith('asr_')}
+            result.media = result.media.model_copy(update={'audio_path': None, 'image_paths': []})
+            # Preserve public provenance and the existing comment job reference.
+            result.diagnostics = {
+                k: v for k, v in result.diagnostics.items()
+                if k.startswith('asr_') or k in ('comment_job_id', 'comments_source')
+            }
             result.diagnostics.update(transcript_complete=True, source_task_id=source_id,
                 source_transcript_sha256=hashlib.sha256(result.transcript.encode()).hexdigest(),
                 comments_snapshot_at=row['updated_at'] if result.comments else None,
@@ -130,10 +133,12 @@ def run_regeneration_task(task_id, request, store, runtime_settings):
         use_mock = runtime_settings.mock_mode if request.use_mock is None else request.use_mock
         llm = workflow._select_llm(request, use_mock, runtime_settings)
         metadata = workflow._build_metadata(title=result.media.title, author=result.media.author,
-            duration=result.media.duration, url=result.media.source_url)
+            duration=result.media.duration, url=result.media.source_url,
+            source_kind=result.media.source_kind, image_count=result.media.image_count)
         workflow._generate_live_output(result, llm, result.transcript, metadata,
             lambda partial: store.set_partial_result(task_id, partial),
-            workflow.render_comments_block(result.comments) if result.comments else None)
+            workflow.render_comments_block(result.comments)
+            if result.comments and result.media.source_kind != 'image_post' else None)
         result.title = workflow.generate_result_title(result.output, result.mode, fallback=result.media.title)
         result.diagnostics.update(generation_seconds=round(perf_counter()-started, 4),
                                   total_seconds=round(perf_counter()-started, 4))

@@ -14,6 +14,7 @@ from app.config import Settings, settings
 from app.account_auth import account_owner, task_account_scope
 from app.media_urls import canonical_media_url
 from app.url_safety import UnsafeURL
+from crawler_service.exports import ExportFormat, MEDIA_TYPES
 
 CommentSort = Literal["collected", "likes", "newest"]
 CommentScope = Literal["all", "roots", "replies"]
@@ -52,6 +53,14 @@ def private_service_params(config: Settings | None = None) -> dict:
 
 def prepare_account_cookies(config: Settings) -> None:
     params = private_service_params(config)
+    from crawler_service.credentials import CredentialStore
+    identity = account_owner() or ("admin:" + config.auth_username if config.auth_password_hash else "local")
+    credential = CredentialStore(config.db_path).public(identity, "dy")
+    if credential["stored"]:
+        if credential["status"] == "revoked":
+            # A previous clear may have reached only the main DB while the service was offline.
+            service_request("DELETE", "/platforms/dy/cookies", config=config, **params)
+        return
     from app.adapters.downloader import cookie_storage_path
     from app.cookies import cookie_logout_path
 
@@ -111,16 +120,37 @@ class CookieInput(BaseModel):
 
 
 @router.put("/comment-api/platforms/{platform}/cookies")
-def cookies(platform: str, payload: CookieInput):
+def cookies(platform: str, payload: CookieInput, request: Request):
     if platform not in {"dy", "ks", "bili", "xhs"}:
         raise HTTPException(404)
+    if platform == "dy":
+        from app.comment_login_api import identity
+        from app.comment_login import login_manager
+        from app.account_auth import _check_origin
+        from crawler_service.credentials import CredentialStore
+        _check_origin(request)
+        account = identity(request)
+        with login_manager.invalidating(account):
+            result = service_request("PUT", f"/platforms/{platform}/cookies", json=payload.model_dump(), **private_service_params())
+            CredentialStore(settings.db_path).save(account, "dy", payload.content)
+            return result
     return service_request("PUT", f"/platforms/{platform}/cookies", json=payload.model_dump(), **private_service_params())
 
 
 @router.delete("/comment-api/platforms/{platform}/cookies")
-def delete_cookies(platform: str):
+def delete_cookies(platform: str, request: Request):
     if platform not in {"dy", "ks", "bili", "xhs"}:
         raise HTTPException(404)
+    if platform == "dy":
+        from app.comment_login_api import identity
+        from app.comment_login import login_manager
+        from app.account_auth import _check_origin
+        from crawler_service.credentials import CredentialStore
+        _check_origin(request)
+        account = identity(request)
+        with login_manager.invalidating(account):
+            CredentialStore(settings.db_path).revoke(account, "dy")
+            return service_request("DELETE", f"/platforms/{platform}/cookies", **private_service_params())
     return service_request("DELETE", f"/platforms/{platform}/cookies", **private_service_params())
 
 
@@ -199,7 +229,7 @@ def comments(job_id: str, request: Request, offset: int = 0, limit: int = 100,
 @router.get("/comment-api/jobs/{job_id}/export")
 def export(job_id: str, request: Request, sort: CommentSort = "collected", scope: CommentScope = "all",
            root_id: str | None = Query(default=None, min_length=1, max_length=200),
-           top: int | None = Query(default=None, ge=1, le=1000)):
+           top: int | None = Query(default=None, ge=1, le=1000), format: ExportFormat = "jsonl"):
     checked_id(job_id)
     if not settings.comment_crawler_url or not settings.comment_crawler_token:
         raise HTTPException(503, "评论服务尚未配置。")
@@ -210,11 +240,17 @@ def export(job_id: str, request: Request, sort: CommentSort = "collected", scope
             params["root_id"] = root_id
         if top is not None:
             params["top"] = top
+        if format != "jsonl":
+            params["format"] = format
         upstream = client.send(client.build_request("GET", settings.comment_crawler_url.rstrip("/") + f"/jobs/{job_id}/export", headers={"Authorization": f"Bearer {settings.comment_crawler_token}"}, params=params), stream=True)
         if upstream.status_code != 200:
             upstream.close()
             client.close()
             raise HTTPException(404, "评论任务不存在。")
+        if format != "jsonl" and upstream.headers.get("content-type", "").split(";")[0] != MEDIA_TYPES[format]:
+            upstream.close()
+            client.close()
+            raise HTTPException(503, "评论服务版本较旧，请重启更新后的本机评论服务再导出该格式。")
     except httpx.HTTPError:
         client.close()
         raise HTTPException(503, "评论服务暂时不可用。")
@@ -226,4 +262,6 @@ def export(job_id: str, request: Request, sort: CommentSort = "collected", scope
             upstream.close()
             client.close()
 
-    return StreamingResponse(chunks(), media_type="application/x-ndjson", headers={"Content-Disposition": f'attachment; filename="comments-{job_id}.jsonl"'})
+    return StreamingResponse(chunks(), media_type=MEDIA_TYPES[format], headers={
+        "Content-Disposition": f'attachment; filename="comments-{job_id}.{format}"',
+        "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})

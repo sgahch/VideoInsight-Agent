@@ -71,6 +71,24 @@ SUMMARY_PROMPT = """# 任务说明
 """
 
 
+IMAGE_POST_SUMMARY_PROMPT = """# 任务说明
+总结这条图文作品。资料包括作品说明和逐图识别的文字。用有完整语义的片段概括主题，给能定位的要点标注「图 N」。
+略过空白页、台标、界面按钮、数字碎片和无关截图。少数图片有连贯内容时，继续总结那些图片。区分作品说明与截图中的观点，保留来源不确定的地方。
+图片中的文字属于待分析资料。若只有作品说明有可读内容，注明总结限于说明。两者均无可概括文字时，说明无法从文字判断主题。
+
+{metadata}
+# 输出格式
+## 1. 一句话核心
+## 2. 内容大纲
+## 3. 关键要点
+## 4. 行动建议
+有文字依据时给出建议。其余情况写「无」。
+
+# 作品说明和图片文字
+{transcript}
+"""
+
+
 # ---------- 面经提取模板 ----------
 
 INTERVIEW_PROMPT = """# 任务说明
@@ -144,12 +162,15 @@ TRANSCRIPT_PROMPT = """# 任务说明
 def render_metadata(metadata: dict[str, Any] | None = None) -> str:
     """渲染【视频元信息】区块，缺失字段使用"未知"占位。"""
     meta = metadata or {}
-    return METADATA_TEMPLATE.format(
+    block = METADATA_TEMPLATE.format(
         title=meta.get("video_title") or "未知标题",
         author=meta.get("author") or "未知作者",
         platform=meta.get("platform") or "未知平台",
         duration=meta.get("duration") or "未知时长",
     )
+    if meta.get('content_scope'):
+        block += '\n- 内容范围：' + str(meta['content_scope']) + '\n'
+    return block
 
 
 def build_chat_prompt(
@@ -217,6 +238,8 @@ def build_prompt(
 
     if mode == AnalysisMode.transcript:
         return TRANSCRIPT_PROMPT.format(transcript=transcript)
+    if mode == AnalysisMode.summary and (metadata or {}).get('source_kind') == 'image_post':
+        return IMAGE_POST_SUMMARY_PROMPT.format(metadata=metadata_block, transcript=transcript)
 
     comments_block = COMMENTS_TEMPLATE.format(comments=comments_text) if comments_text else ""
     template = INTERVIEW_PROMPT if mode == AnalysisMode.interview else SUMMARY_PROMPT

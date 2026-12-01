@@ -51,6 +51,8 @@
   const STAGE_TEXT = {
     downloading: "下载中",
     transcribing: "转写中",
+    waiting_asr: "等待本地转写",
+    reading_images: "识别图片文字",
     analyzing: "AI 分析中",
     done: "处理完成",
   };
@@ -138,6 +140,10 @@
     mediaDownloadMain: $("#mediaDownloadMain"),
     mediaDownloadAudio: $("#mediaDownloadAudio"),
     mediaHint: $("#mediaHint"),
+    imageSourcePanel: $("#imageSourcePanel"),
+    imageSourceList: $("#imageSourceList"),
+    imageSourceSummary: $("#imageSourceSummary"),
+    contentSourceNotice: $("#contentSourceNotice"),
 
     // 历史任务
     historyList: $("#historyList"),
@@ -191,6 +197,11 @@
     llmProtocol: $("#llmProtocol"),
     testModelConfig: $("#testModelConfig"),
     llmModel: $("#llmModel"),
+    llmModelSelect: $("#llmModelSelect"),
+    refreshModelList: $("#refreshModelList"),
+    modelListStatus: $("#modelListStatus"),
+    modelStorageStatus: $("#modelStorageStatus"),
+    migrateModelConfig: $("#migrateModelConfig"),
     llmApiKey: $("#llmApiKey"),
     saveModelConfig: $("#saveModelConfig"),
     clearModelConfig: $("#clearModelConfig"),
@@ -624,13 +635,7 @@
       scrollToSettings();
       return null;
     }
-    return {
-      llm_provider: config.provider,
-      llm_base_url: config.baseUrl,
-      llm_protocol: config.protocol || "chat_completions",
-      llm_model: config.model,
-      llm_api_key: config.apiKey,
-    };
+    return {};
   }
 
   function syncAnalysisModeUi() {
@@ -701,8 +706,8 @@
     const stage = task.stage || "transcribing";
     let msg = STAGE_TEXT[stage] || "处理中";
     const details = [];
-    if (stage === "transcribing" && task.transcribe_total) {
-      details.push(`${task.transcribe_done || 0}/${task.transcribe_total} 片`);
+    if ((stage === "transcribing" || stage === "reading_images") && task.transcribe_total) {
+      details.push(`${task.transcribe_done || 0}/${task.transcribe_total} ${stage === 'reading_images' ? '张' : '片'}`);
     }
     if (task.media_duration_seconds) {
       details.push(`视频 ${formatDuration(task.media_duration_seconds)}`);
@@ -727,7 +732,7 @@
     els.transcriptToolbar.hidden = !state.transcriptText || !activeTab || activeTab.dataset.target !== "transcriptOutput";
   }
 
-  function renderTranscript(transcript) {
+  function renderTranscript(transcript, segments) {
     const text = String(transcript || "").trim();
     state.transcriptText = text;
     els.transcriptCopyStatus.textContent = "";
@@ -740,26 +745,51 @@
     syncTranscriptToolbar();
     els.transcriptOutput.innerHTML = "";
     const fragment = document.createDocumentFragment();
-    text.split(/\r?\n/).forEach((line) => {
-      const match = line.match(/^\[([0-9:.]+)-([0-9:.]+)\]\s*(.*)$/);
+    const sourceKind = state.currentTask?.result?.media?.source_kind;
+    const isImagePost = sourceKind === 'image_post';
+    const blocks = window.VideoTranscript.transcriptBlocks(text, segments, sourceKind);
+    const timed = blocks.some(block => block.start !== null);
+    const hint = document.querySelector('.transcript-toolbar-hint');
+    const hasMedia = !els.mediaVideo.hidden || !els.mediaAudio.hidden;
+    hint.textContent = isImagePost
+      ? `${state.currentTask.result.media.image_count} 张图片 · 按原图顺序保留文字`
+      : timed ? `${blocks.length} 个片段 · ${hasMedia ? '点击时间定位播放' : '按原视频时间分段'}` : `${blocks.length} 个段落 · 当前转写未提供时间戳`;
+    blocks.forEach((block, index) => {
       const item = document.createElement("article");
       item.className = "transcript-segment";
-      if (match) {
+      if (block.start !== null) {
         const time = document.createElement("button");
         time.type = "button";
         time.className = "transcript-time";
-        time.textContent = `${formatTranscriptTime(match[1])}–${formatTranscriptTime(match[2])}`;
-        time.title = "跳转到此时间";
-        time.dataset.seconds = String(parseTranscriptTime(match[1]));
-        time.addEventListener("click", () => seekTranscript(parseTranscriptTime(match[1])));
+        time.textContent = formatTranscriptTime(block.start);
+        time.title = `${formatTranscriptTime(block.start)} 至 ${formatTranscriptTime(block.end)}，定位播放`;
+        time.dataset.seconds = String(block.start);
+        time.setAttribute('aria-label', `定位到 ${formatTranscriptTime(block.start)}`);
+        time.addEventListener("click", () => {
+          els.transcriptOutput.querySelectorAll('.is-current').forEach(node => node.classList.remove('is-current'));
+          item.classList.add('is-current');
+          seekTranscript(block.start);
+        });
 
         const body = document.createElement("p");
         body.className = "transcript-text";
-        body.textContent = match[3];
+        body.textContent = block.text;
         item.append(time, body);
-      } else if (line.trim()) {
-        item.classList.add("transcript-segment-plain");
-        item.textContent = line;
+      } else {
+        if (isImagePost) {
+          item.classList.add('transcript-segment-image');
+        } else {
+          item.classList.add('transcript-segment-plain');
+          const number = document.createElement('span');
+          number.className = 'transcript-paragraph-number';
+          number.textContent = String(index + 1).padStart(2, '0');
+          number.setAttribute('aria-hidden', 'true');
+          item.append(number);
+        }
+        const body = document.createElement('p');
+        body.className = 'transcript-text';
+        body.textContent = block.text;
+        item.append(body);
       }
       if (item.textContent || item.children.length) {
         fragment.appendChild(item);
@@ -797,20 +827,33 @@
     if (!text) return;
     try {
       await navigator.clipboard.writeText(text);
+      return;
     } catch (error) {
-      const helper = document.createElement("textarea");
-      helper.value = text;
-      helper.setAttribute("readonly", "");
-      helper.style.position = "fixed";
-      helper.style.opacity = "0";
-      document.body.appendChild(helper);
-      try {
-        helper.select();
-        if (!document.execCommand("copy")) throw new Error("浏览器未允许写入剪贴板。");
-      } finally {
-        helper.remove();
+      // 继续走 execCommand 回退：部分浏览器/WebView 拒绝 async 剪贴板 API。
+    }
+    const helper = document.createElement("textarea");
+    helper.value = text;
+    helper.setAttribute("readonly", "");
+    helper.style.position = "fixed";
+    helper.style.top = "0";
+    helper.style.left = "0";
+    helper.style.opacity = "0";
+    document.body.appendChild(helper);
+    const previousFocus = document.activeElement;
+    let ok = false;
+    try {
+      // execCommand("copy") 依赖文档焦点，隐藏 textarea 必须先聚焦再全选。
+      helper.focus();
+      helper.select();
+      helper.setSelectionRange(0, helper.value.length);
+      ok = document.execCommand("copy");
+    } finally {
+      helper.remove();
+      if (previousFocus && typeof previousFocus.focus === "function") {
+        previousFocus.focus();
       }
     }
+    if (!ok) throw new Error("浏览器未允许写入剪贴板。");
   }
 
   function taskUsedAt(task) {
@@ -858,6 +901,7 @@
   async function copyTranscript() {
     if (!state.transcriptText) return;
     await copyTaskText(state.transcriptText);
+    els.transcriptCopyStatus.textContent = els.copyActionMessage.classList.contains('is-error') ? '' : '已复制';
   }
 
   /* ---------- 结果区视图操作：复制 / 展开全文 ---------- */
@@ -886,16 +930,12 @@
   }
 
   async function copyActivePanel() {
-    const result = state.currentTask?.result;
-    const available = {
-      summaryOutput: Boolean(state.summaryText),
-      transcriptOutput: Boolean(state.transcriptText),
-      commentsOutput: Boolean(result?.comments?.length),
-      rawOutput: Boolean(result),
-    };
-    if (!available[activePanelId()]) return;
-    const text = (PANEL_TEXT[activePanelId()] || (() => ""))();
-    if (!String(text || "").trim()) return;
+    const panelId = activePanelId();
+    const text = String((PANEL_TEXT[panelId] || (() => ""))() || "").trim();
+    // 以「面板实际可见内容」为准，而不是任务字段：失败任务没有 result，
+    // 但 JSON 原文面板仍展示了完整任务信息（含错误），用户需要复制它。
+    if (!text) return;
+    if (panelId === "commentsOutput" && text === "暂无观众评论") return;
     await copyTaskText(text);
   }
 
@@ -932,7 +972,6 @@
     try {
       const data=await fetchJson(`/tasks/${task.task_id}/regenerate`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({
         mode,idempotency_key:regenerationRequest.key,
-        ...(config?{llm_provider:config.provider,llm_base_url:config.baseUrl,llm_model:config.model,llm_protocol:config.protocol,llm_api_key:config.apiKey}:{})
       })});
       if(epoch!==accountStateEpoch || (!explicit && state.currentTask?.task_id!==task.task_id)) return;
       regenerationRequest=null;
@@ -967,6 +1006,8 @@
       state.transcriptText = "";
       state.summaryText = "";
       renderTranscript("");
+      inlineComments?.dispose();
+      inlineComments = null;
       els.commentsOutput.textContent = "暂无观众评论";
       els.copyActionMessage.hidden = true;
       els.copyActionMessage.textContent = "";
@@ -985,7 +1026,9 @@
     els.taskSource.textContent = isRegeneration(task) ? "复用已有逐字稿生成" : (task.request && task.request.label ? task.request.label : (task.request ? task.request.url : "-"));
     if (activePanelId() === "rawOutput") els.rawOutput.textContent = JSON.stringify(task, null, 2);
 
-    const mediaKey = `${task.task_id}:${task.status === "succeeded"}:${task.result?.media?.audio_path || ""}`;
+    const imageCount = task.result?.media?.image_paths?.length || 0;
+    const imageKey = imageCount ? `:images:${imageCount}` : "";
+    const mediaKey = `${task.task_id}:${task.status === "succeeded"}:${task.result?.media?.audio_path || ""}${imageKey}`;
     if (mediaKey !== state.mediaKey) {
       renderMedia(task);
       state.mediaKey = mediaKey;
@@ -996,10 +1039,19 @@
       setTaskStatus("queued", "任务已提交，等待处理。", parseFloat(els.progressBar.style.width) || 0);
       if (!task.result?.output) els.summaryOutput.textContent = "任务排队中，完成后将显示 AI 总结。";
     } else if (task.status === "running") {
-      const message = isRegeneration(task) ? "正在复用逐字稿生成分析，下载和转写已跳过。" : (task.result?.transcript ? "逐字稿已就绪，AI 分析正在生成。" : "正在下载、转写并分析，较长视频可能需要一两分钟。");
+      const readingImages = task.stage === 'reading_images';
+      const textLabel = task.result?.media?.source_kind === 'image_post' ? '图片正文' : '逐字稿';
+      let message = '正在下载、转写并分析，较长视频可能需要一两分钟。';
+      if (isRegeneration(task)) {
+        message = `正在复用${textLabel}生成分析，下载和转写已跳过。`;
+      } else if (task.result?.transcript) {
+        message = `${textLabel}已就绪，AI 分析正在生成。`;
+      } else if (readingImages) {
+        message = '正在识别图片文字。';
+      }
       setTaskStatus("running", message, parseFloat(els.progressBar.style.width) || 0);
       if (!task.result?.output) {
-        els.summaryOutput.textContent = isRegeneration(task) || task.result?.transcript ? "逐字稿已就绪，正在生成 AI 分析…" : "正在转写/分析中，请稍候…";
+        els.summaryOutput.textContent = isRegeneration(task) || task.result?.transcript ? `${textLabel}已就绪，正在生成 AI 分析…` : readingImages ? '正在逐图识别文字…' : "正在转写/分析中，请稍候…";
       }
     } else if (task.status === "failed") {
       setTaskStatus("failed", task.error || "任务失败。");
@@ -1027,16 +1079,26 @@
     }
 
     if (task.result) {
+      const transcriptTab = document.querySelector('.tab-btn[data-target="transcriptOutput"]');
+      if (transcriptTab) transcriptTab.textContent = task.result.media?.source_kind === 'image_post' ? '图片正文' : '逐字稿';
       const output = String(task.result.output || "");
       if (output && (switched || output !== state.summaryText)) {
         state.summaryText = output;
         els.summaryOutput.innerHTML = renderMarkdown(output);
       }
       const transcript = String(task.result.transcript || "");
-      if (transcript !== state.transcriptText) renderTranscript(transcript);
-      if (switched || previous?.status !== task.status || previous?.result?.comments !== task.result.comments) {
+      if (switched || transcript !== state.transcriptText || JSON.stringify(previous?.result?.segments) !== JSON.stringify(task.result.segments)) {
+        renderTranscript(transcript, task.result.segments);
+      }
+      const commentJobId = task.result.diagnostics?.comment_job_id;
+      if (switched || previous?.result?.diagnostics?.comment_job_id !== commentJobId ||
+          (!commentJobId && (previous?.status !== task.status || previous?.result?.comments !== task.result.comments))) {
         renderComments(task);
       }
+    }
+    if (switched) {
+      const defaultPanel = task.request?.mode === 'transcript' ? 'transcriptOutput' : 'summaryOutput';
+      document.querySelector(`.tab-btn[data-target="${defaultPanel}"]`)?.click?.();
     }
     updateAgentContext();
     renderTiming(task);
@@ -1046,7 +1108,7 @@
   /** 渲染分析计时统计：原视频时长 / 转写用时 / 总用时 / 加速倍数。 */
   function renderTiming(task) {
     const diag = (task.result && task.result.diagnostics) || null;
-    if (!diag || task.status !== "succeeded") {
+    if (!diag || task.status !== "succeeded" || task.result?.media?.source_kind === 'image_post') {
       els.timingStats.hidden = true;
       return;
     }
@@ -1059,6 +1121,33 @@
 
   /** 渲染媒体播放器与下载链接（仅在任务成功后展示）。 */
   function renderMedia(task) {
+    const isImagePost = task.result?.media?.source_kind === 'image_post';
+    if (els.imageSourcePanel) {
+      const paths = isImagePost ? task.result.media.image_paths || [] : [];
+      els.imageSourcePanel.hidden = !paths.length;
+      els.imageSourceList.replaceChildren();
+      els.imageSourceSummary.textContent = `查看原图（${paths.length} 张）`;
+      paths.forEach((_, index) => {
+        const link = document.createElement('a');
+        link.href = `/tasks/${encodeURIComponent(task.task_id)}/images/${index + 1}`;
+        link.target = '_blank';
+        link.rel = 'noopener';
+        const image = document.createElement('img');
+        image.src = link.href;
+        image.alt = `原图 ${index + 1}`;
+        image.loading = 'lazy';
+        const label = document.createElement('span');
+        label.textContent = `图片 ${index + 1}`;
+        link.append(image, label);
+        els.imageSourceList.append(link);
+      });
+    }
+    if (els.contentSourceNotice) {
+      els.contentSourceNotice.hidden = !isImagePost;
+      els.contentSourceNotice.textContent = isImagePost
+        ? `图片文字按原图编号排列，共 ${task.result.media.image_count} 张。总结依据为图片文字与作品说明。`
+        : '';
+    }
     for (const [id, format] of [["subtitleSrt", "srt"], ["subtitleVtt", "vtt"]]) {
       const link = document.getElementById(id);
       if (link) {
@@ -1101,10 +1190,10 @@
       els.mediaAudio.hidden = false;
       els.mediaAudio.src = `/tasks/${taskId}/media`;
       els.mediaAudio.load();
-      if (isUpload) {
+      if (isUpload || isImagePost) {
         // 上传任务没有源视频，只提供原始音频下载
         els.mediaDownloadMain.href = `/tasks/${taskId}/media?download=1`;
-        els.mediaDownloadMain.textContent = `下载音频（${filename}）`;
+        els.mediaDownloadMain.textContent = `${isImagePost ? '下载配乐' : '下载音频'}（${filename}）`;
       } else {
         els.mediaDownloadMain.href = `/tasks/${taskId}/video?download=1`;
         els.mediaDownloadMain.textContent = "下载源视频（mp4）";
@@ -1126,26 +1215,30 @@
   }
 
   const commentPreferences = {sort:"likes", scope:"roots"};
+  let inlineComments = null;
 
   /** 渲染观众评论（按后端归一化后的 comments 树）。无评论时显示原因/状态。 */
-  function renderComments(task) {
+  function renderComments(task, inherit = true) {
     const box = els.commentsOutput;
     box.innerHTML = "";
+    inlineComments?.dispose();
+    inlineComments = null;
     const result = task.result || {};
     const comments = result.comments;
-    const commentJobId = result.diagnostics && result.diagnostics.comment_job_id;
-    if (commentJobId) {
-      const message = document.createElement("p");
-      message.textContent = result.diagnostics.comments_source;
-      const link = document.createElement("a");
-      link.href = `/comments?job=${encodeURIComponent(commentJobId)}`;
-      link.className = "btn btn-secondary";
-      link.textContent = "查看评论、子评论与热评前 10";
-      box.append(message, link);
+    const jobId = result.diagnostics?.comment_job_id;
+    const sourceTaskId = inherit ? result.diagnostics?.source_task_id : null;
+    if (jobId || sourceTaskId) {
+      inlineComments = TaskComments.mount(box, {
+        jobId, sourceTaskId, request: fetchJson, renderComment: buildCommentNode,
+        onMissing: () => renderComments(task, false),
+      });
+      inlineComments.setActive(activePanelId() === "commentsOutput");
       return;
     }
     if (!comments || !comments.length) {
-      const reason = (result.diagnostics && result.diagnostics.comments_source) || "未配置 MediaCrawler 评论源";
+      const reason = result.diagnostics?.comments_source ||
+        (isRegeneration(task) ? "原任务没有关联的评论记录。" :
+          task.request?.with_comments === false ? "此任务未启用评论抓取。" : "暂无评论数据。");
       const empty = document.createElement("div");
       empty.className = "comments-empty";
       empty.textContent = reason;
@@ -1163,10 +1256,7 @@
       const warning = document.createElement("p");
       warning.className = "comments-empty";
       warning.textContent = "旧版抖音热门样本，不含子评论；排序及前 10 仅针对这些样本，不代表完整评论区。";
-      const link = document.createElement("a");
-      link.href = `/comments?url=${encodeURIComponent(task.request?.url || "")}`;
-      link.textContent = "前往评论中心";
-      box.append(warning, link);
+      box.append(warning);
     }
     const toolbar = document.createElement("div");
     toolbar.className = "comments-filter-toolbar";
@@ -1196,7 +1286,7 @@
     box.appendChild(list);
   }
 
-  function buildCommentNode(comment, includeReplies = true) {
+  function buildCommentNode(comment, includeReplies = true, loadReplies) {
     const li = document.createElement("li");
     li.className = "comment-item";
     const head = document.createElement("div");
@@ -1219,6 +1309,25 @@
     time.textContent = CommentUtils.formatTime(comment.create_time);
     if (comment.root_comment_id)time.textContent+=` · 回复 ${comment.parent_comment_id || comment.root_comment_id}`;
     li.append(time);
+    const pictures = (comment.pictures || []).filter(url => /^https?:\/\//i.test(url));
+    if (pictures.length) {
+      const gallery = document.createElement("div");
+      gallery.className = "comment-pictures";
+      for (const url of pictures) {
+        const link = document.createElement("a");
+        link.href = url;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        const image = document.createElement("img");
+        image.src = url;
+        image.alt = "评论图片";
+        image.loading = "lazy";
+        image.referrerPolicy = "no-referrer";
+        link.append(image);
+        gallery.append(link);
+      }
+      li.append(gallery);
+    }
     if (includeReplies && comment.sub_comments && comment.sub_comments.length) {
       const details = document.createElement("details");
       const summary = document.createElement("summary");
@@ -1227,6 +1336,49 @@
       sub.className = "comment-sublist";
       comment.sub_comments.forEach((subComment) => sub.appendChild(buildCommentNode(subComment)));
       details.append(summary,sub);li.append(details);
+    } else if (includeReplies && loadReplies && !comment.root_comment_id && comment.reply_count > 0) {
+      const details = document.createElement("details");
+      const summary = document.createElement("summary");
+      summary.textContent = `展开回复 (${comment.reply_count})`;
+      const sub = document.createElement("ul");
+      sub.className = "comment-sublist";
+      const message = document.createElement("p");
+      message.className = "comments-empty";
+      message.setAttribute("role", "status");
+      const more = document.createElement("button");
+      more.type = "button";
+      more.className = "btn btn-secondary";
+      more.textContent = "更多回复";
+      more.hidden = true;
+      let offset = 0, loaded = false;
+      async function readReplies() {
+        if (more.disabled) return;
+        more.disabled = true;
+        message.textContent = "正在读取回复…";
+        try {
+          const page = await loadReplies(comment.comment_id, offset);
+          if (!li.isConnected) return;
+          sub.append(...page.items.map(row => buildCommentNode(row, false)));
+          offset += page.items.length;
+          loaded = true;
+          more.textContent = "更多回复";
+          more.hidden = offset >= page.total || !page.items.length;
+          message.textContent = offset ? "" : "暂未抓取到回复。";
+        } catch (error) {
+          message.textContent = `读取回复失败。 ${error.message}`;
+          more.textContent = "重试读取回复";
+          more.hidden = false;
+        } finally {
+          more.disabled = false;
+        }
+      }
+      more.onclick = readReplies;
+      details.addEventListener("toggle", () => {
+        summary.textContent = details.open ? "收起回复" : `展开回复 (${comment.reply_count})`;
+        if (details.open && !loaded) readReplies();
+      });
+      details.append(summary, sub, message, more);
+      li.append(details);
     }
     return li;
   }
@@ -1250,6 +1402,8 @@
    */
   function resetCurrentSession() {
     stopPolling();
+    inlineComments?.dispose();
+    inlineComments = null;
     if (state.chatController) state.chatController.abort();
     state.chatController = null;
     setChatBusy(false);
@@ -1454,11 +1608,13 @@
     if (llmPayload === null) {
       return;
     }
+    const asrOptions = asrPayload(useMock);
+    if (asrOptions === null) return;
 
     setUploadBusy(true);
     els.uploadResumeHint.hidden = true;
     try {
-      const data = await getUploadClient().upload(file, { mode, use_mock: useMock, ...asrPayload(), ...llmPayload });
+      const data = await getUploadClient().upload(file, { mode, use_mock: useMock, ...asrOptions, ...llmPayload });
       if (!data) return;
       els.taskSource.textContent = file.name;
       await queueView.onSubmitted(data.task_id);
@@ -1478,34 +1634,61 @@
 
   function retryAsrChoice(task) {
     const previous = task.request?.asr_provider || task.result?.diagnostics?.asr_provider;
-    const provider = ["groq", "cloudflare", "siliconflow", "siliconflow_qwen", "faster_whisper"].includes(previous) ? previous : "faster_whisper";
+    const provider = ["groq", "cloudflare", "siliconflow", "siliconflow_qwen", "faster_whisper"].includes(previous) ? previous : null;
     return { asrProvider: provider, requireTimestamps: task.request?.asr_require_timestamps !== false,
       asrConsent: provider === "siliconflow_qwen" ? { asr_paid_authorized: task.request?.asr_paid_authorized === true, asr_fallback_authorized: task.request?.asr_fallback_authorized === true } : {} };
   }
 
-  function asrPayload() {
-    const provider = document.getElementById("asrProvider")?.value;
+  function asrPayload(useMock, requireSelected = false) {
+    const select = document.getElementById("asrProvider");
+    const provider = select?.value;
+    const blocked = select?.selectedOptions?.[0]?.disabled;
+    if (!useMock && (blocked || (requireSelected && !provider))) {
+      const message = "请先在「转写服务」中选择可用服务。";
+      select?.closest("details")?.setAttribute("open", "");
+      setTaskStatus("failed", message);
+      queueView?.notify(message, true);
+      return null;
+    }
     return provider ? { asr_provider: provider, asr_require_timestamps: provider !== "siliconflow" } : {};
   }
 
   const asrSettingsView = window.AsrSettings?.create({ document, request: (url, options) => fetchJson(url, options, 40000), onChange: (config, chosen) => renderAsrProviders(config, chosen) });
 
+  function updateAsrSelection(select) {
+    const option = select.selectedOptions?.[0];
+    const issue = document.getElementById("asrProviderIssue");
+    document.getElementById("asrSelectionStatus").textContent = option?.textContent || "读取配置中";
+    issue.textContent = option?.dataset.issue || "";
+    issue.hidden = !issue.textContent;
+  }
+
   function renderAsrProviders(config, chosen) {
     const select = document.getElementById("asrProvider");
     if (!select || !config) return;
+    const preferred = chosen || select.value;
     const names = { faster_whisper: "离线 Whisper · 时间戳 · 无 API 费用", siliconflow: "硅基流动 SenseVoice · 仅纯文本", siliconflow_qwen: "Qwen3-ASR · 付费 · 离线时间戳 / 可选免费兜底", cloudflare: "Cloudflare Whisper · 时间戳 · 需验证免费计划", groq: "Groq Whisper · 时间戳" };
+    const defaultService = config.providers.find(item => item.id === config.default);
     select.replaceChildren();
+    const placeholder = document.createElement("option");
+    placeholder.value = "";
+    placeholder.textContent = defaultService ? "请选择可用的转写服务" : "服务器默认服务";
+    placeholder.disabled = Boolean(defaultService);
+    if (defaultService?.configuration_issue) placeholder.dataset.issue = `默认服务不可用。${defaultService.configuration_issue}。`;
+    select.appendChild(placeholder);
     for (const item of config.providers) {
       const option = document.createElement("option");
       option.value = item.id;
-      option.textContent = (names[item.id] || item.id) + (item.configured ? "" : "（未配置）");
+      option.textContent = (names[item.id] || item.id) + (item.configured ? "" : "（暂不可用）");
       option.disabled = !item.configured;
       select.appendChild(option);
     }
-    select.value = config.providers.some(item => item.id === chosen && item.configured) ? chosen : config.default;
+    select.value = config.providers.some(item => item.id === preferred && item.configured) ? preferred : defaultService?.configured ? config.default : "";
+    select.onchange = () => updateAsrSelection(select);
+    updateAsrSelection(select);
   }
 
-  async function startLinkAnalysis({ url, mode, useMock, label, asrProvider = null, requireTimestamps = true, asrConsent = {} }, automaticRetry = false) {
+  async function startLinkAnalysis({ url, mode, useMock, label, asrProvider = null, requireTimestamps = true, asrConsent = {}, useCurrentAsr = false }, automaticRetry = false) {
     if (!identityResolved) return;
     if (!url) {
       setTaskStatus("failed", "请输入视频链接。");
@@ -1517,11 +1700,13 @@
     if (llmPayload === null) {
       return;
     }
+    const asrOptions = asrProvider ? { asr_provider: asrProvider, asr_require_timestamps: requireTimestamps, ...asrConsent } : asrPayload(useMock, useCurrentAsr);
+    if (asrOptions === null) return;
 
     els.linkSubmit.disabled = true;
     els.linkSubmit.textContent = automaticRetry ? "登录成功，正在重试..." : "提交中...";
     try {
-      const body = Object.assign({ url: url, mode: mode, use_mock: useMock }, asrProvider ? { asr_provider: asrProvider, asr_require_timestamps: requireTimestamps, ...asrConsent } : asrPayload(), llmPayload);
+      const body = { url, mode, use_mock: useMock, ...asrOptions, ...llmPayload };
       if (label) {
         body.label = label;
       }
@@ -1733,11 +1918,13 @@
   async function openHistoryTask(taskId) {
     queueView?.showDetail(taskId);
     stopPolling();
+    inlineComments?.setActive(false);
     const version = state.watchVersion;
     try {
       const task = await fetchJson(`/tasks/${taskId}`, {}, 10000);
       if (version !== state.watchVersion) return;
       applyTask(task);
+      inlineComments?.setActive(activePanelId() === "commentsOutput");
       if (task.status === "queued" || task.status === "running") {
         startPolling(taskId);
       }
@@ -2181,8 +2368,8 @@
     const config = loadModelConfig() || serverModelConfig;
     const modelLabel = config && config.model ? ` · ${config.model}` : "";
     els.agentContext.className = "badge badge-agent";
-    els.agentContext.textContent = `上下文：${truncate(title, 16)}${modelLabel}`;
-    els.agentContext.title = task.task_id;
+    els.agentContext.textContent = '基于当前视频';
+    els.agentContext.title = `${title}${modelLabel} · ${task.task_id}`;
   }
 
   /**
@@ -2245,7 +2432,7 @@
       return;
     }
 
-    // 用户必须配置自己的 LLM API Key 才能对话
+    // 已保存的模型配置由后端按当前身份加载。
     const llmConfig = loadModelConfig();
     if (!llmConfig && !serverModelConfig) {
       appendBubble(
@@ -2315,24 +2502,13 @@
     };
 
     try {
-      // 携带用户自备模型配置，让后端优先使用用户的 LLM
+      // 密钥留在后端；问答请求只携带问题和上下文。
       await fetchEvents(
         `/tasks/${task.task_id}/chat/stream`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(
-            Object.assign(
-              { question: question, history, retrieval:document.getElementById("retrievalEnabled")?.checked!==false },
-              llmConfig ? {
-                llm_provider: llmConfig.provider,
-                llm_base_url: llmConfig.baseUrl,
-                llm_protocol: llmConfig.protocol || "chat_completions",
-                llm_model: llmConfig.model,
-                llm_api_key: llmConfig.apiKey,
-              } : {},
-            ),
-          ),
+          body: JSON.stringify({ question, history, retrieval:document.getElementById("retrievalEnabled")?.checked!==false }),
         },
         (event, data) => {
           if(chatEpoch!==accountStateEpoch) return true;
@@ -2409,17 +2585,29 @@
     custom: { baseUrl: "", model: "", protocol: "chat_completions" },
   };
 
-  /** 模型配置存储键：登录账号按 account_id 隔离，未登录沿用原有共用键。 */
+  let legacyModelConfig = null;
+  let modelFormDirty = false;
+  let modelFormVersion = 0;
+  let modelListEpoch = 0;
+  let modelOperationEpoch = 0;
+  let modelTestEpoch = 0;
+  let modelListLoading = false;
+  let modelSaving = false;
+  let modelTesting = false;
+  let discoveredModels = [];
+
+  /** 旧版浏览器配置仅用于用户主动迁移。 */
   function modelConfigKey() {
     return state.accountId ? `${MODEL_CONFIG_KEY}:${state.accountId}` : MODEL_CONFIG_KEY;
   }
 
-  /** 读取当前账号的模型配置；未配置返回 null。 */
+  /** 已保存配置以服务端返回的元数据为准，不在浏览器保存密钥。 */
   function loadModelConfig() {
-    if (!identityResolved) {
-      // 身份未就绪前不读任何模型配置：登录模式下账号可能已切换。
-      return null;
-    }
+    return identityResolved ? serverModelConfig : null;
+  }
+
+  function loadLegacyModelConfig() {
+    if (!identityResolved) return null;
     try {
       const raw = localStorage.getItem(modelConfigKey());
       if (!raw) {
@@ -2432,7 +2620,7 @@
     }
   }
 
-  /** 账号身份就绪后，按账号加载/清理模型配置并启用表单。 */
+  /** 只读取当前身份的旧配置；共用旧 Key 无法确定归属。 */
   function applyAccountIdentity(account) {
     state.accountId = account?.account_id ?? null;
     state.accountIsAdmin = account ? account.is_admin === true : true;
@@ -2450,20 +2638,19 @@
     }
     legacyConfigCleared = hadLegacy;
 
-    const config = loadModelConfig();
-    fillModelForm(config);
+    legacyModelConfig = loadLegacyModelConfig();
+    fillModelForm(null);
+    resetModelList();
     renderModelState();
     updateAgentContext();
     setIdentityControls(true);
-    if (hadLegacy && !config) {
+    if (hadLegacy) {
       setModelMessage("已切换到账号登录：旧版共用模型配置已清除，请为本账号重新配置 API Key。", "error");
     }
   }
 
   function setIdentityControls(ready) {
-    const modelControls = [els.llmProvider, els.llmBaseUrl, els.llmProtocol, els.llmModel, els.llmApiKey,
-      els.saveModelConfig, els.testModelConfig, els.clearModelConfig];
-    for (const control of modelControls) control.disabled = !ready;
+    syncModelControls(ready);
     els.linkSubmit.disabled = !ready;
     setUploadBusy(Boolean(uploadClient?.running));
     setChatBusy(Boolean(state.chatController));
@@ -2479,9 +2666,18 @@
     uploadClient = null;
     state.pendingCookieRetry = null;
     serverModelConfig = null;
+    legacyModelConfig = null;
+    modelOperationEpoch++;
+    modelTestEpoch++;
+    modelSaving = false;
+    modelTesting = false;
+    resetModelList();
     asrSettingsView?.reset();
     const asrSelect = document.getElementById("asrProvider");
-    if (asrSelect) asrSelect.replaceChildren();
+    if (asrSelect) {
+      asrSelect.replaceChildren();
+      updateAsrSelection(asrSelect);
+    }
     fillModelForm(null);
     renderModelState();
     updateAgentContext();
@@ -2495,10 +2691,100 @@
     const provider = (config && config.provider) || "deepseek";
     const defaults = PROVIDER_DEFAULTS[provider] || PROVIDER_DEFAULTS.custom;
     els.llmProvider.value = provider;
-    els.llmBaseUrl.value = (config && config.baseUrl) || defaults.baseUrl;
+    els.llmProvider.dataset.previous = provider;
+    els.llmBaseUrl.value = (config && (config.baseUrl || config.base_url)) || defaults.baseUrl;
     els.llmProtocol.value = (config && config.protocol) || defaults.protocol;
     els.llmModel.value = (config && config.model) || defaults.model;
-    els.llmApiKey.value = (config && config.apiKey) || "";
+    els.llmApiKey.value = "";
+    modelFormDirty = false;
+    modelFormVersion++;
+    renderModelCredentialHint();
+  }
+
+  function modelDraft() {
+    return { provider: els.llmProvider.value, baseUrl: els.llmBaseUrl.value.trim(),
+      protocol: els.llmProtocol.value, model: els.llmModel.value.trim(), apiKey: els.llmApiKey.value.trim() };
+  }
+
+  function modelEndpointSignature(config) {
+    return JSON.stringify([config.provider, String(config.baseUrl || config.base_url || "").trim().replace(/\/+$/, ""), config.protocol || "chat_completions"]);
+  }
+
+  function canReuseModelCredential(config) {
+    if (!serverModelConfig) return false;
+    const base = value => String(value || "").trim().replace(/\/+$/, "");
+    return config.provider === serverModelConfig.provider && base(config.baseUrl) === base(serverModelConfig.baseUrl);
+  }
+
+  function syncModelControls(ready = identityResolved) {
+    const disabled = !ready || modelSaving;
+    for (const control of [els.llmProvider, els.llmBaseUrl, els.llmProtocol, els.llmModel, els.llmApiKey,
+      els.saveModelConfig, els.clearModelConfig, els.migrateModelConfig]) control.disabled = disabled;
+    els.testModelConfig.disabled = disabled || modelTesting;
+    els.refreshModelList.disabled = disabled || modelListLoading;
+    els.llmModelSelect.disabled = disabled || !discoveredModels.length;
+    els.refreshModelList.textContent = modelListLoading ? "拉取中…" : "拉取模型列表";
+    els.testModelConfig.textContent = modelTesting ? "测试中…" : "测试连接";
+    els.saveModelConfig.textContent = modelSaving ? "保存中…" : "保存配置";
+  }
+
+  function renderModelCredentialHint() {
+    const reusable = canReuseModelCredential(modelDraft());
+    els.llmApiKey.placeholder = reusable
+      ? (serverModelConfig.credential_saved ? "已保存，留空保留原密钥" : "留空使用服务器默认密钥")
+      : "填写当前接口的 API Key";
+    els.migrateModelConfig.hidden = !legacyModelConfig;
+    const scope = state.accountId ? "登录同一账号后，可在其他设备加载。" : "当前按浏览器身份保存；启用账号登录后，同一账号才能多端同步。";
+    const source = serverModelConfig?.source === "account" ? "已使用你保存的模型配置。" : serverModelConfig ? "当前使用服务器默认模型。" : "尚未保存模型配置。";
+    els.modelStorageStatus.textContent = source + scope + (legacyModelConfig ? "检测到此身份的旧版配置，可主动迁移。" : "");
+  }
+
+  function resetModelList(message = "填写 Key 或使用已保存配置后，可拉取接口模型列表。") {
+    modelListEpoch++;
+    modelListLoading = false;
+    discoveredModels = [];
+    renderModelList();
+    els.modelListStatus.textContent = message;
+    syncModelControls();
+  }
+
+  function renderModelList() {
+    const placeholder = document.createElement("option");
+    placeholder.value = "";
+    placeholder.textContent = discoveredModels.length ? "选择接口提供的模型" : "暂无模型列表，可手动填写下方 ID";
+    const options = discoveredModels.map(model => {
+      const option = document.createElement("option");
+      option.value = model.id;
+      option.textContent = model.name && model.name !== model.id ? `${model.id} · ${model.name}` : model.id;
+      return option;
+    });
+    els.llmModelSelect.replaceChildren(placeholder, ...options);
+    els.llmModelSelect.value = discoveredModels.some(model => model.id === els.llmModel.value.trim()) ? els.llmModel.value.trim() : "";
+  }
+
+  function markModelDraftChanged(endpointChanged = false) {
+    modelFormDirty = true;
+    modelFormVersion++;
+    modelTestEpoch++;
+    modelTesting = false;
+    if (endpointChanged) {
+      els.llmApiKey.value = "";
+      resetModelList("接口已变更。请确认地址并填写新 Key，再拉取模型列表。");
+    }
+    renderModelCredentialHint();
+    syncModelControls();
+  }
+
+  function applyModelMetadata(metadata) {
+    serverModelConfig = metadata?.configured ? {
+      configured: true, provider: metadata.provider, baseUrl: metadata.base_url,
+      model: metadata.model, protocol: metadata.protocol || "chat_completions",
+      credential_saved: metadata.credential_saved === true,
+      source: metadata.source || "server", sync_scope: metadata.sync_scope || (state.accountId ? "account" : "browser"),
+    } : null;
+    renderModelState();
+    renderModelCredentialHint();
+    updateAgentContext();
   }
 
   /** provider 切换时：仅在输入为空或仍为旧默认值时才替换为新的默认 base_url / model。 */
@@ -2518,8 +2804,7 @@
 
   /** 更新右上角状态徽章与提示。 */
   function renderModelState() {
-    const local = loadModelConfig();
-    const config = local || serverModelConfig;
+    const config = loadModelConfig();
     if (!config) {
       els.modelState.className = "badge badge-danger";
       els.modelState.textContent = "未配置（逐字稿可用）";
@@ -2532,7 +2817,8 @@
       openai: "OpenAI",
       custom: "自定义",
     }[config.provider] || config.provider;
-    els.modelState.textContent = `${providerLabel} · ${config.model || "默认模型"}${local ? "" : " · 服务器默认"}`;
+    const sourceLabel = config.source === "server" ? "服务器默认" : config.sync_scope === "account" ? "账号已同步" : "此浏览器已保存";
+    els.modelState.textContent = `${providerLabel} · ${config.model || "默认模型"} · ${sourceLabel}`;
     els.modelState.title = config.baseUrl || "";
   }
 
@@ -2551,61 +2837,103 @@
     return true;
   }
 
-  /** 保存表单配置到 localStorage。 */
-  function saveModelConfig() {
-    if (!identityResolved) return;
-    const provider = els.llmProvider.value;
-    const baseUrl = els.llmBaseUrl.value.trim();
-    const protocol = els.llmProtocol.value;
-    const model = els.llmModel.value.trim();
-    const apiKey = els.llmApiKey.value.trim();
-    if (!apiKey) {
-      setModelMessage("请填写 API Key。", "error");
-      return;
+  function validateModelDraft(config, needsModel = true) {
+    if (!config.baseUrl) {
+      setModelMessage("请填写 API Base URL。", "error");
+      return false;
     }
-    if (provider === "custom" && !baseUrl) {
-      setModelMessage("自定义服务商需要填写 API Base URL。", "error");
-      return;
+    if (!config.apiKey && !canReuseModelCredential(config)) {
+      setModelMessage("请填写当前接口的 API Key。切换服务商或地址后，需要重新填写。", "error");
+      return false;
     }
-    if (!validateModelId(baseUrl, model)) {
-      return;
-    }
+    return !needsModel || validateModelId(config.baseUrl, config.model);
+  }
+
+  function forgetLegacyModelConfig() {
+    try { localStorage.removeItem(modelConfigKey()); } catch (error) { /* 服务端已保存；浏览器清理失败不影响新配置。 */ }
+    legacyModelConfig = null;
+  }
+
+  /** 密钥只在用户保存时提交，响应仅包含元数据。 */
+  async function persistModelConfig(config) {
+    if (!identityResolved || modelSaving || !validateModelDraft(config)) return;
+    const epoch = accountStateEpoch, operation = ++modelOperationEpoch, version = modelFormVersion;
+    modelSaving = true;
+    syncModelControls();
+    setModelMessage("正在保存模型配置…");
     try {
-      localStorage.setItem(
-        modelConfigKey(),
-        JSON.stringify({ provider, baseUrl, protocol, model, apiKey }),
-      );
+      const data = await fetchJson("/llm/settings", {
+        method: "PUT", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider: config.provider, base_url: config.baseUrl,
+          model: config.model, protocol: config.protocol, ...(config.apiKey ? { api_key: config.apiKey } : {}) }),
+      });
+      if (!identityResolved || epoch !== accountStateEpoch || operation !== modelOperationEpoch) return;
+      forgetLegacyModelConfig();
+      applyModelMetadata(data);
+      if (version === modelFormVersion) fillModelForm(serverModelConfig);
+      setModelMessage(data.sync_scope === "account" ? "已保存到当前账号。同一账号在其他设备登录后可加载，Key 不会回显。" : "已按此浏览器身份保存。需要登录同一账号才能多端同步。", "ok");
     } catch (error) {
-      setModelMessage(`保存失败：${error.message}`, "error");
-      return;
+      if (identityResolved && epoch === accountStateEpoch && operation === modelOperationEpoch) setModelMessage(`保存失败：${error.message}`, "error");
+    } finally {
+      if (epoch === accountStateEpoch && operation === modelOperationEpoch) {
+        modelSaving = false;
+        syncModelControls();
+      }
     }
-    renderModelState();
-    updateAgentContext();
-    setModelMessage(`已保存，AI 对话将使用 ${model || provider} 模型（${protocol} 协议）。`, "ok");
+  }
+
+  function saveModelConfig() {
+    return persistModelConfig(modelDraft());
+  }
+
+  async function refreshModelList() {
+    if (!identityResolved || modelListLoading || modelSaving) return;
+    const config = modelDraft();
+    if (!validateModelDraft(config, false)) return;
+    const epoch = accountStateEpoch, request = ++modelListEpoch, signature = modelEndpointSignature(config);
+    modelListLoading = true;
+    syncModelControls();
+    els.modelListStatus.textContent = "正在向当前接口拉取模型列表…";
+    try {
+      const data = await fetchJson("/llm/models", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider: config.provider, base_url: config.baseUrl, protocol: config.protocol,
+          ...(config.apiKey ? { api_key: config.apiKey } : {}) }),
+      }, 60000);
+      if (!identityResolved || epoch !== accountStateEpoch || request !== modelListEpoch || signature !== modelEndpointSignature(modelDraft())) return;
+      const ids = new Set();
+      discoveredModels = (Array.isArray(data.models) ? data.models : []).filter(model => {
+        if (!model || typeof model.id !== "string" || !model.id.trim() || ids.has(model.id)) return false;
+        ids.add(model.id);
+        return true;
+      });
+      renderModelList();
+      els.modelListStatus.textContent = discoveredModels.length
+        ? `已获取 ${discoveredModels.length} 个模型，请在列表中选择。${data.has_more ? "接口还有更多模型，可手动填写其他模型 ID。" : ""}`
+        : "接口未返回可选模型。可在下方手动填写模型 ID。";
+    } catch (error) {
+      if (identityResolved && epoch === accountStateEpoch && request === modelListEpoch) {
+        discoveredModels = [];
+        renderModelList();
+        els.modelListStatus.textContent = `拉取失败：${error.message}。可重试或手动填写模型 ID。`;
+      }
+    } finally {
+      if (epoch === accountStateEpoch && request === modelListEpoch) {
+        modelListLoading = false;
+        syncModelControls();
+      }
+    }
   }
 
   /** 用一条极短请求验证「Base URL + 模型 + Key + 协议」是否真的可用。 */
   async function testModelConnection() {
-    if (!identityResolved) return;
-    const provider = els.llmProvider.value;
-    const baseUrl = els.llmBaseUrl.value.trim();
-    const protocol = els.llmProtocol.value;
-    const model = els.llmModel.value.trim();
-    const apiKey = els.llmApiKey.value.trim();
-    if (!apiKey && !serverModelConfig) {
-      setModelMessage("请先填写 API Key 再测试连接。", "error");
-      return;
-    }
-    if (apiKey && !baseUrl) {
-      setModelMessage("请先填写 API Base URL（多数中转站需以 /v1 结尾）。", "error");
-      return;
-    }
-    if (apiKey && !validateModelId(baseUrl, model)) {
-      return;
-    }
-    const originalText = els.testModelConfig.textContent;
-    els.testModelConfig.disabled = true;
-    els.testModelConfig.textContent = "测试中…";
+    if (!identityResolved || modelTesting || modelSaving) return;
+    const config = modelDraft();
+    if (!validateModelDraft(config)) return;
+    const { provider, baseUrl, protocol, model, apiKey } = config;
+    const epoch = accountStateEpoch, request = ++modelTestEpoch, version = modelFormVersion;
+    modelTesting = true;
+    syncModelControls();
     setModelMessage("正在连接模型接口，请稍候…");
     try {
       const data = await fetchJson(
@@ -2613,17 +2941,17 @@
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(apiKey ? {
+          body: JSON.stringify({
             llm_provider: provider,
             llm_base_url: baseUrl,
             llm_protocol: protocol,
             llm_model: model,
-            llm_api_key: apiKey,
-          } : {}),
+            ...(apiKey ? { llm_api_key: apiKey } : {}),
+          }),
         },
         60000,
       );
-      if (!identityResolved) return;
+      if (!identityResolved || epoch !== accountStateEpoch || request !== modelTestEpoch || version !== modelFormVersion) return;
       if (data && data.ok) {
         setModelMessage(
           `连接成功：${data.protocol_label || data.protocol} · ${data.model || model} · ${data.latency_ms}ms` +
@@ -2634,26 +2962,38 @@
         setModelMessage(`连接失败：${(data && data.error) || "未知错误"}`, "error");
       }
     } catch (error) {
-      if (identityResolved) setModelMessage(`连接失败：${error.message}`, "error");
+      if (identityResolved && epoch === accountStateEpoch && request === modelTestEpoch) setModelMessage(`连接失败：${error.message}`, "error");
     } finally {
-      els.testModelConfig.disabled = !identityResolved;
-      els.testModelConfig.textContent = originalText;
+      if (epoch === accountStateEpoch && request === modelTestEpoch) {
+        modelTesting = false;
+        syncModelControls();
+      }
     }
   }
 
-  /** 清除本地模型配置，恢复服务端默认。 */
-  function clearModelConfig() {
-    if (!identityResolved) return;
+  /** 删除当前身份在数据库中保存的模型配置。 */
+  async function clearModelConfig() {
+    if (!identityResolved || modelSaving) return;
+    const epoch = accountStateEpoch, operation = ++modelOperationEpoch;
+    modelSaving = true;
+    syncModelControls();
+    setModelMessage("正在清除已保存的模型配置…");
     try {
-      localStorage.removeItem(modelConfigKey());
+      const data = await fetchJson("/llm/settings", { method: "DELETE" });
+      if (!identityResolved || epoch !== accountStateEpoch || operation !== modelOperationEpoch) return;
+      forgetLegacyModelConfig();
+      applyModelMetadata(data);
+      fillModelForm(serverModelConfig);
+      resetModelList();
+      setModelMessage(serverModelConfig ? "已移除你保存的模型配置，恢复使用服务器默认模型。" : "已移除你保存的模型配置。逐字稿提取仍可使用。", "ok");
     } catch (error) {
-      setModelMessage("浏览器未能清除模型配置。", "error");
-      return;
+      if (identityResolved && epoch === accountStateEpoch && operation === modelOperationEpoch) setModelMessage(`清除失败：${error.message}`, "error");
+    } finally {
+      if (epoch === accountStateEpoch && operation === modelOperationEpoch) {
+        modelSaving = false;
+        syncModelControls();
+      }
     }
-    fillModelForm(null);
-    renderModelState();
-    updateAgentContext();
-    setModelMessage(serverModelConfig ? "已清除本地配置，恢复使用服务器默认模型。" : "已清除本地配置。重新配置 API Key 后即可恢复 AI 对话。", "ok");
   }
 
   function setModelMessage(message, kind = "") {
@@ -2662,12 +3002,23 @@
   }
 
   function bindModelSettings() {
-    let previousProvider = els.llmProvider.value;
     els.llmProvider.addEventListener("change", () => {
       const next = els.llmProvider.value;
-      applyProviderDefaults(next, previousProvider);
-      previousProvider = next;
+      applyProviderDefaults(next, els.llmProvider.dataset.previous);
+      els.llmProvider.dataset.previous = next;
+      markModelDraftChanged(true);
     });
+    els.llmBaseUrl.addEventListener("input", () => markModelDraftChanged(true));
+    els.llmProtocol.addEventListener("change", () => markModelDraftChanged(true));
+    els.llmModel.addEventListener("input", () => { markModelDraftChanged(); renderModelList(); });
+    els.llmApiKey.addEventListener("input", () => markModelDraftChanged());
+    els.llmModelSelect.addEventListener("change", () => {
+      if (!els.llmModelSelect.value) return;
+      els.llmModel.value = els.llmModelSelect.value;
+      markModelDraftChanged();
+    });
+    els.refreshModelList.addEventListener("click", refreshModelList);
+    els.migrateModelConfig.addEventListener("click", () => legacyModelConfig ? persistModelConfig(legacyModelConfig) : undefined);
     els.saveModelConfig.addEventListener("click", saveModelConfig);
     els.testModelConfig.addEventListener("click", testModelConnection);
     els.clearModelConfig.addEventListener("click", clearModelConfig);
@@ -2689,12 +3040,12 @@
     els.themeToggleText.textContent = isDark ? "深色模式" : "浅色模式";
   }
 
-  /** 读取本地主题偏好，默认深色。 */
+  /** 读取本地主题偏好，默认浅色阅读主题。 */
   function loadTheme() {
     try {
-      return localStorage.getItem(THEME_KEY) || "dark";
+      return localStorage.getItem(THEME_KEY) || "light";
     } catch (error) {
-      return "dark";
+      return "light";
     }
   }
 
@@ -2879,6 +3230,7 @@
             panel.style.display = panel === target ? "block" : "none";
           }
         });
+        inlineComments?.setActive(target === els.commentsOutput);
         syncTranscriptToolbar();
         syncResultActions();
       });
@@ -3084,19 +3436,22 @@
     queueView = window.VideoQueue.create({
       fetchJson,
       openTask: openHistoryTask,
-      stopWatching: stopPolling,
+      stopWatching() {
+        stopPolling();
+        inlineComments?.setActive(false);
+      },
       title: taskDisplayTitle,
       usedAt: taskUsedAt,
       onTasks: renderHistory,
       onRefreshError: (error) => {
         els.historyMessage.textContent = `状态更新暂时中断，正在重试：${error.message}`;
       },
-      retry: (task) => isRegeneration(task) ? regenerateCurrentTask(task) : startLinkAnalysis({
+      retry: (task, useCurrentAsr = false) => isRegeneration(task) ? regenerateCurrentTask(task) : startLinkAnalysis({
         url: task.request.url,
         mode: task.request.mode,
         useMock: task.request.use_mock,
         label: task.request.label,
-        ...retryAsrChoice(task),
+        ...(useCurrentAsr ? { useCurrentAsr } : retryAsrChoice(task)),
       }),
     });
     queueView.prepare();
@@ -3107,19 +3462,21 @@
     queueView.start();
     try {
       const configEpoch = accountStateEpoch;
+      const configModelOperation = modelOperationEpoch;
       const config = await fetchJson("/config");
       if (!identityResolved || configEpoch !== accountStateEpoch) return;
       renderAsrProviders(config.asr);
-      asrSettingsView?.load(config.asr);
-      if (identityResolved && config.llm.configured) {
-        serverModelConfig = { provider: config.llm.provider, baseUrl: config.llm.base_url, model: config.llm.model, protocol: config.llm.protocol };
-        els.llmApiKey.placeholder = "留空使用服务器默认模型";
-        fillModelForm(loadModelConfig());
-        renderModelState();
-        if (!legacyConfigCleared) {
-          setModelMessage("服务器默认模型已就绪，可直接分析和追问。填写自己的 Key 可覆盖默认模型。", "ok");
+      asrSettingsView?.load(config.asr, config.asr?.default);
+      if (configModelOperation === modelOperationEpoch) applyModelMetadata(config.llm);
+      if (configModelOperation === modelOperationEpoch && !modelFormDirty) {
+        fillModelForm(serverModelConfig || legacyModelConfig);
+        if (!legacyConfigCleared && !legacyModelConfig) {
+          setModelMessage(serverModelConfig
+            ? (serverModelConfig.source === "account" ? "已加载你保存的模型配置，Key 不会回显。可直接分析和追问。" : "服务器默认模型已就绪，可直接分析和追问。填写自己的 Key 可覆盖默认模型。")
+            : "填写模型接口和 Key 后，可先拉取模型列表，再保存配置。", serverModelConfig ? "ok" : "");
+        } else if (legacyModelConfig) {
+          setModelMessage("检测到当前身份的旧版浏览器配置。点击「迁移旧配置」后，将加密保存到服务器。Key 不会回填到页面。");
         }
-        updateAgentContext();
       }
     } catch (error) { /* Service state already reports connection errors. */ }
     await refreshCookieStatus().catch(() => {});

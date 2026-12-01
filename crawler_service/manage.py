@@ -58,7 +58,22 @@ def configure_local(port: int, browser: str = "chromium") -> None:
                 time.sleep(0.1 * (attempt + 1))
 
 
-def install(port: int, *, configure: bool = True, browser: str = "chromium") -> None:
+def install(port: int, *, configure: bool = True, browser: str = "chromium", engine: str = "mediacrawler") -> None:
+    if engine == "bilibili_api":
+        uv = shutil.which("uv")
+        if not uv:
+            raise RuntimeError("Install uv before setting up the isolated comment runtime.")
+        python = runtime_python()
+        if not python.exists():
+            run_command([uv, "venv", "--python", "3.12", str(python.parent.parent)])
+        run_command([uv, "pip", "install", "--python", str(python), "-r", str(PROJECT_ROOT / "crawler_service" / "requirements-bilibili.txt")])
+        run_command([str(python), "-m", "crawler_service.runtime", "--engine", "bilibili_api"])
+        if configure:
+            configure_local(port, browser)
+        print("Bilibili dependency check passed; platform access was not tested. Set COMMENT_CRAWLER_BILI_ENGINE explicitly to enable it.", flush=True)
+        return
+    if engine != "mediacrawler":
+        raise RuntimeError("Unknown comment engine.")
     uv = shutil.which("uv")
     git = shutil.which("git")
     if not uv or not git or not shutil.which("node"):
@@ -139,11 +154,33 @@ def start_local(python: Path, port: int) -> None:
     raise RuntimeError(f"Comment service did not start. Check {logfile}. No existing service was stopped.")
 
 
+def prepare_local_browser_runtime(python: Path) -> None:
+    """Repair only this project's Windows Playwright driver, never a shared cache."""
+    if sys.platform != "win32":
+        return
+    node = python.parent.parent / "Lib/site-packages/playwright/driver/node.exe"
+    if not node.is_file():
+        return
+    if node.is_symlink() or not node.resolve().is_relative_to(PROJECT_ROOT.resolve()):
+        raise RuntimeError("Playwright driver is outside the local project; no file label was changed.")
+    if node.stat().st_nlink > 1:
+        temporary = node.with_name("node-private-" + secrets.token_hex(16) + ".exe")
+        try:
+            shutil.copy2(node, temporary)
+            os.replace(temporary, node)
+        finally:
+            temporary.unlink(missing_ok=True)
+    subprocess.run(["icacls", str(node), "/setintegritylevel", "M"], check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["install", "serve", "start", "check"])
     parser.add_argument("--port", type=int)
     parser.add_argument("--no-config", action="store_true", help="Do not modify .env during installation.")
+    parser.add_argument("--engine", choices=["mediacrawler", "bilibili_api"], default="mediacrawler",
+                        help="Engine to install/check; does not change existing job engines or the service switch.")
     parser.add_argument("--browser", choices=["chromium", "chrome", "msedge"], default="chromium",
                         help="Use an already installed Chrome/Edge instead of downloading Chromium.")
     args = parser.parse_args()
@@ -151,14 +188,14 @@ def main() -> int:
         parser.error("--port must be between 1 and 65535")
     try:
         if args.command == "install":
-            install(args.port or 8090, configure=not args.no_config, browser=args.browser)
+            install(args.port or 8090, configure=not args.no_config, browser=args.browser, engine=args.engine)
         else:
             load_environment()
             python = runtime_python()
             if not python.exists():
                 raise RuntimeError("Run python -m crawler_service.manage install first.")
             if args.command == "check":
-                run_command([str(python), "-m", "crawler_service.runtime"])
+                run_command([str(python), "-m", "crawler_service.runtime", "--engine", args.engine])
             else:
                 if not os.environ.get("COMMENT_CRAWLER_TOKEN"):
                     raise RuntimeError("COMMENT_CRAWLER_TOKEN is missing; run install or configure .env.")
@@ -166,6 +203,7 @@ def main() -> int:
                 if url.hostname not in {"localhost", "127.0.0.1", "::1"}:
                     raise RuntimeError("This command starts a local service, but COMMENT_CRAWLER_URL is external.")
                 port = args.port or url.port or 8090
+                prepare_local_browser_runtime(python)
                 if args.command == "start":
                     start_local(python, port)
                 else:

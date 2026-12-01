@@ -34,6 +34,8 @@ class Settings:
     asr_task_timeout_seconds: int = int(os.getenv("ASR_TASK_TIMEOUT_SECONDS", "3600"))
     siliconflow_api_key: str | None = field(default=os.getenv("SILICONFLOW_API_KEY") or None, repr=False)
     siliconflow_asr_model: str = os.getenv("SILICONFLOW_ASR_MODEL", "FunAudioLLM/SenseVoiceSmall")
+    asr_shared_siliconflow_enabled: bool = _bool_env("ASR_SHARED_SILICONFLOW_ENABLED", False)
+    asr_shared_fallback_api_key: str | None = field(default=None, repr=False)
     qwen_asr_api_key: str | None = field(default=os.getenv("QWEN_ASR_API_KEY") or None, repr=False)
     qwen_asr_authorized: bool = _bool_env("QWEN_ASR_AUTHORIZED", False)
     qwen_fallback_authorized: bool = _bool_env("QWEN_FALLBACK_AUTHORIZED", False)
@@ -41,6 +43,10 @@ class Settings:
     cloudflare_account_id: str = os.getenv("CLOUDFLARE_ACCOUNT_ID", "")
     cloudflare_api_token: str | None = field(default=os.getenv("CLOUDFLARE_API_TOKEN") or None, repr=False)
     faster_whisper_model_path: str = os.getenv("FASTER_WHISPER_MODEL_PATH", "")
+    offline_asr_device: str = os.getenv("FASTER_WHISPER_DEVICE", "auto")
+    offline_asr_cuda_library_path: str = os.getenv("FASTER_WHISPER_CUDA_LIBRARY_PATH", "")
+    image_ocr_python: str = os.getenv('IMAGE_OCR_PYTHON', '')
+    image_ocr_timeout_seconds: int = int(os.getenv('IMAGE_OCR_TIMEOUT_SECONDS', '1800'))
     groq_api_key: str | None = field(default=os.getenv("GROQ_API_KEY") or None, repr=False)
     groq_proxy_url: str | None = field(default=os.getenv("GROQ_PROXY_URL") or None, repr=False)
     groq_asr_model: str = os.getenv("GROQ_ASR_MODEL", "whisper-large-v3-turbo")
@@ -116,11 +122,19 @@ class Settings:
     task_retention_hours: int = int(os.getenv("VIDEOINSIGHT_TASK_RETENTION_HOURS", "0"))
 
     @property
+    def offline_asr_model(self) -> str:
+        prefix = "models--Systran--faster-whisper-"
+        for part in Path(self.faster_whisper_model_path).parts:
+            if part.startswith(prefix):
+                return f"{part.removeprefix(prefix)}-int8"
+        return "base-int8"
+
+    @property
     def asr_model(self) -> str:
         if self.asr_provider == "siliconflow_qwen": return "Qwen/Qwen3-ASR-1.7B"
         if self.asr_provider == "siliconflow": return self.siliconflow_asr_model
         if self.asr_provider == "cloudflare": return "@cf/openai/whisper-large-v3-turbo"
-        if self.asr_provider == "faster_whisper": return "base-int8"
+        if self.asr_provider == "faster_whisper": return self.offline_asr_model
         return self.groq_asr_model if self.asr_provider.strip().lower() == "groq" else self.dashscope_asr_model
 
     @property

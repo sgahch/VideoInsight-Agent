@@ -79,6 +79,20 @@ def test_regenerate_enforces_source_ownership(env, owner):
     assert submit(client, original.task_id, owner=owner).status_code == 404
 
 
+def test_regeneration_keeps_the_existing_comment_job(env):
+    client, store, _ = env
+    original = source(store)
+    result = store.get(original.task_id).result
+    result.diagnostics.update(comment_job_id="b" * 32, comments_source="captured source")
+    store.set_succeeded(original.task_id, result)
+    response = submit(client, original.task_id)
+    assert response.status_code == 202
+    task = finish(client, response.json()["task_id"])
+    assert task["result"]["diagnostics"]["comment_job_id"] == "b" * 32
+    assert task["result"]["diagnostics"]["comments_source"] == "captured source"
+    assert task["request"]["with_comments"] is False
+
+
 def test_regenerate_is_idempotent_and_rejects_conflicting_options(env):
     client, store, _ = env
     original = source(store)

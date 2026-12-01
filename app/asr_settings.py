@@ -74,9 +74,15 @@ def _write(settings: Settings, owner: str | None, data: dict):
         temporary.unlink(missing_ok=True)
 
 
+def _shared_siliconflow_key(settings: Settings) -> str | None:
+    return settings.siliconflow_api_key if settings.asr_shared_siliconflow_enabled else None
+
+
 def _apply(settings: Settings, profile: dict, owner: str | None = None) -> Settings:
     values = profile.get('providers', {})
     updates = {'asr_free_only': True} if profile else {}
+    if _shared_siliconflow_key(settings):
+        updates['asr_provider'] = 'siliconflow'
     if owner and owner.startswith('account:'):
         updates.update(qwen_asr_api_key=None, qwen_asr_authorized=False, qwen_fallback_authorized=False)
     sf, cf, groq = [values.get(p, {}) for p in ('siliconflow', 'cloudflare', 'groq')]
@@ -97,7 +103,8 @@ def _apply(settings: Settings, profile: dict, owner: str | None = None) -> Setti
 
 def effective_settings(settings: Settings, owner: str | None) -> Settings:
     # Legacy unowned/local jobs continue using server configuration.
-    if owner is None and not settings.auth_password_hash: return settings
+    if owner is None and not settings.auth_password_hash:
+        return _apply(settings, {})
     return _apply(settings, _read(settings, owner), owner)
 
 
@@ -116,6 +123,7 @@ def public_settings(settings: Settings, owner: str | None) -> dict:
         if p == 'siliconflow_qwen':
             fields[p].update(paid_authorized=effective.qwen_asr_authorized, fallback_authorized=effective.qwen_fallback_authorized)
     return {'default': effective.asr_provider, 'providers': provider_catalog(effective),
+            'shared_fallback': bool(_shared_siliconflow_key(settings)),
             'timeout_seconds': effective.asr_timeout_seconds, 'fields': fields}
 
 
@@ -143,8 +151,9 @@ def save_settings(settings: Settings, owner: str | None, provider: str, payload:
             if payload.make_default or profile.get('default')==provider:profile['default']='faster_whisper'
         elif payload.make_default:
             from app.adapters.multi_asr import provider_catalog
-            if not next(p for p in provider_catalog(_apply(settings, profile, owner)) if p['id']==provider)['configured']:
-                raise ValueError('该服务尚未配置完整或未确认免费计划，不能设为默认。')
+            details = next(p for p in provider_catalog(_apply(settings, profile, owner)) if p['id'] == provider)
+            if not details['configured']:
+                raise ValueError(details['configuration_issue'])
             profile['default'] = provider
         _write(settings, owner, profile)
     return public_settings(settings, owner)
@@ -207,4 +216,8 @@ def task_settings(settings: Settings, request) -> Settings:
         cfg=replace(cfg,qwen_asr_authorized=cfg.qwen_asr_authorized and request.asr_paid_authorized is True,
                     qwen_fallback_authorized=cfg.qwen_fallback_authorized and request.asr_fallback_authorized is True,
                     asr_authorization_check=live_authorization)
+    shared_key = _shared_siliconflow_key(settings)
+    if (shared_key and (cfg.asr_provider != 'siliconflow' or cfg.siliconflow_api_key != shared_key)
+            and (cfg.asr_provider != 'siliconflow_qwen' or cfg.qwen_fallback_authorized)):
+        cfg = replace(cfg, asr_shared_fallback_api_key=shared_key)
     return cfg

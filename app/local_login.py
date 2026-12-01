@@ -184,13 +184,18 @@ def store() -> HelperStore:
 
 
 @contextmanager
-def cancel_for_account(request: Request, config: Settings):
+def cancel_for_account(request: Request, config: Settings, *, clear_comment_credentials=False):
+    from app.comment_login import login_manager
     account = session_account(request)
-    if account:
-        with _store(config.db_path).invalidate(_identity(account)) as db:
-            yield db
-    else:
-        yield None
+    with login_manager.invalidating(_identity(account) if account else "local"):
+        if clear_comment_credentials:
+            from crawler_service.credentials import CredentialStore
+            CredentialStore(config.db_path).revoke(_identity(account) if account else "local", "dy")
+        if account:
+            with _store(config.db_path).invalidate(_identity(account)) as db:
+                yield db
+        else:
+            yield None
 
 
 @router.get("/cookies/helper/download", include_in_schema=False)

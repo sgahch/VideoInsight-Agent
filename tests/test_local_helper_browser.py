@@ -7,10 +7,13 @@ import threading
 import pytest
 
 from local_helper.core import DedicatedBrowser, capture_and_save
+from local_helper.core import browser_launch_issue
 
 
 @pytest.mark.skipif(os.getenv("HELPER_BROWSER_TEST") != "1", reason="Requires a local Chrome or Edge installation")
 def test_real_dedicated_browser_captures_http_only_cookie_and_erases_profile(tmp_path):
+    if issue := browser_launch_issue():
+        pytest.skip(issue)
     observed = {}
 
     class OfflineBrowser(DedicatedBrowser):

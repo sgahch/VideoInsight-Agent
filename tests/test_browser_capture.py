@@ -4,16 +4,37 @@ import asyncio
 import copy
 import json
 import sqlite3
+from pathlib import Path
 
 import pytest
 
 from crawler_service.bilibili_browser import BrowserCollector, PlatformBlocked
-from crawler_service.browser_capture import audit, export_capture, ingest_main, load_capture, new_capture, normalize, put, video_url
+from crawler_service.browser_capture import audit, export_capture, ingest_main, load_capture, new_capture, normalize, put, video_url, write_json
 from crawler_service.browser_import import import_capture
 from crawler_service.store import Store
 
 
 URL = "https://www.bilibili.com/video/BV12gJz6qEKo/"
+
+
+def test_snapshot_replaces_atomically_after_temporary_file_lock(tmp_path, monkeypatch):
+    path = tmp_path / "snapshot.json"
+    path.write_text('{"count": 1}', encoding="utf-8")
+    original_replace = Path.replace
+    attempts = []
+
+    def transient_lock(source, destination):
+        attempts.append(source)
+        assert json.loads(path.read_text(encoding="utf-8")) == {"count": 1}
+        if len(attempts) == 1:
+            raise PermissionError("synthetic temporary file lock")
+        return original_replace(source, destination)
+
+    monkeypatch.setattr(Path, "replace", transient_lock)
+    write_json(path, {"count": 2})
+    assert len(attempts) == 2
+    assert json.loads(path.read_text(encoding="utf-8")) == {"count": 2}
+    assert list(tmp_path.iterdir()) == [path]
 
 
 def raw(cid, *, root=0, replies=0):

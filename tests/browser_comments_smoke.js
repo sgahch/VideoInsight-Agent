@@ -15,11 +15,20 @@ async (page) => {
   const job={id,platform:"bili",status:"completed",url:"https://www.bilibili.com/video/BV1test",
     total:150,roots:125,replies:25,pages:10,created:1700000000,message:"本地交互测试数据"};
   const requests=[];
+  let commentRetries=0;
+  const qrImage="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jY1sAAAAASUVORK5CYII=";
   await page.route("**/comment-api/**",async route=>{
     const url=new URL(route.request().url()), params=url.searchParams;
     requests.push(url.pathname+url.search);
     let result;
-    if(url.pathname.endsWith("/platforms"))result=[{platform:"bili",name:"B站",cookies_configured:false}];
+    if(url.pathname.endsWith("/login/douyin"))result={available:true,credential:{status:"active"}};
+    else if(url.pathname.endsWith("/login/douyin/start"))result={session_id:"scan",status:"waiting",qr_image_url:qrImage};
+    else if(url.pathname.endsWith("/login/douyin/scan/status"))result={session_id:"scan",status:"confirmed",completed:true};
+    else if(url.pathname.endsWith(`/jobs/${id}/retry`)) {
+      commentRetries++;
+      job.status="queued";job.message="扫码后已重新入队";result=job;
+    }
+    else if(url.pathname.endsWith("/platforms"))result=[{platform:"bili",name:"B站",cookies_configured:false}];
     else if(url.pathname.endsWith("/jobs"))result=[job];
     else if(url.pathname.endsWith("/comments")) {
       let items=rows.filter(row=>{
@@ -37,7 +46,7 @@ async (page) => {
     await route.fulfill({status:200,contentType:"application/json",body:JSON.stringify(result)});
   });
   await page.setViewportSize({width:1440,height:1100});
-  await page.goto(`${base}/comments?job=${id}`);
+  await page.goto(`${base}/comments?job=${id}`,{waitUntil:"domcontentloaded"});
   await page.locator("#commentList > article").first().waitFor();
   const assert=(value,message)=>{if(!value)throw Error(message);};
   assert(await page.locator("#commentList > article").count()===100,"Default root page size");
@@ -53,7 +62,13 @@ async (page) => {
   assert(await page.locator("#next").isDisabled(),"Top ten has no second page");
   assert(await page.locator("#pageSize").isDisabled(),"Top ten ignores page size");
   assert((await page.locator("#exportFiltered").getAttribute("href")).includes("top=10"),"Filtered export");
-  assert(!(await page.locator("#export").getAttribute("href")).includes("?"),"Unfiltered full export");
+  const fullExport=new URL(await page.locator("#export").getAttribute("href"),base);
+  assert(fullExport.searchParams.size===1&&fullExport.searchParams.get("format")==="xlsx","Default Excel full export ignores filters");
+  await page.locator("#exportFormat").selectOption("csv");
+  const csvExport=new URL(await page.locator("#exportFiltered").getAttribute("href"),base);
+  assert(csvExport.searchParams.get("format")==="csv"&&csvExport.searchParams.get("top")==="10","Changing export format preserves filters");
+  assert(await page.locator("#commentList > article").count()===10,"Changing format preserves displayed comments");
+  await page.locator("#exportFormat").selectOption("xlsx");
   await page.locator("#commentScope").selectOption("replies");
   await page.waitForFunction(()=>document.querySelector("#commentList > article")?.dataset.commentId==="reply-24");
   await page.locator("#commentSort").selectOption("newest");
@@ -85,13 +100,19 @@ async (page) => {
     updated_at:"2026-11-05T00:00:00Z",request:{url:"https://www.douyin.com/video/123",mode:"summary"},
     title:"评论交互测试",result:{output:"测试总结",transcript:"测试转写",comments:inlineComments,
       diagnostics:{comments_source:"抖音评论接口::123"}}};
+  const fullTask={...task,task_id:"full-comments-smoke",title:"完整评论交互测试",
+    result:{...task.result,comments:null,diagnostics:{comment_job_id:id}}};
+  const copiedTask={...task,task_id:"regenerated-comments-smoke",
+    request:{url:`regenerate://${fullTask.task_id}`,mode:"summary",with_comments:false},
+    result:{...task.result,comments:null,diagnostics:{source_task_id:fullTask.task_id,regeneration:true}}};
   await page.route("**/tasks**",async route=>{
     const url=new URL(route.request().url());
-    await route.fulfill({status:200,contentType:"application/json",body:JSON.stringify(url.pathname==="/tasks"?[task]:task)});
+    const tasks=[task,fullTask,copiedTask];
+    const data=url.pathname==="/tasks"?tasks:tasks.find(item=>url.pathname.endsWith(item.task_id));
+    await route.fulfill({status:200,contentType:"application/json",body:JSON.stringify(data)});
   });
   await page.setViewportSize({width:1440,height:1100});
-  await page.goto(base);
-  await page.locator('[data-task-id="inline-smoke"]').click();
+  await page.goto(`${base}/view/${task.task_id}`,{waitUntil:"domcontentloaded"});
   await page.getByRole("tab",{name:"观众评论",exact:true}).click();
   await page.locator("#commentsOutput .comments-filter-toolbar").waitFor();
   assert((await page.locator("#commentsOutput").textContent()).includes("旧版抖音热门样本"),"Sample scope warning");
@@ -107,8 +128,44 @@ async (page) => {
   await page.locator("#commentsOutput .comments-filter-toolbar").scrollIntoViewIfNeeded();
   assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),"Inline mobile overflow");
   await page.screenshot({path:"output/playwright/comments-inline-mobile.png"});
+  await page.setViewportSize({width:1440,height:1100});
+  await page.goto(`${base}/view/${fullTask.task_id}`,{waitUntil:"domcontentloaded"});
+  const analysisUrl=page.url();
+  await page.getByRole("tab",{name:"观众评论",exact:true}).click();
+  const inline=page.locator("#commentsOutput");
+  const first=inline.locator(".comment-list > li").first();
+  await first.waitFor({timeout:5000});
+  assert((await first.textContent()).includes("主评论 124"),"Full comments are sorted inline");
+  await first.getByText("展开回复 (25)",{exact:true}).click();
+  await page.waitForFunction(()=>document.querySelectorAll("#commentsOutput .comment-sublist > li").length===20);
+  await first.getByRole("button",{name:"更多回复",exact:true}).click();
+  await page.waitForFunction(()=>document.querySelectorAll("#commentsOutput .comment-sublist > li").length===25);
+  await inline.getByLabel("排序",{exact:true}).selectOption("top10");
+  await page.waitForFunction(()=>document.querySelectorAll("#commentsOutput .comment-list > li").length===10);
+  assert(await inline.getByRole("button",{name:"下一页",exact:true}).isDisabled(),"Inline top ten has no second page");
+  const inlineExport=new URL(await inline.getByRole("link",{name:"导出当前筛选",exact:true}).getAttribute("href"),base);
+  assert(inlineExport.searchParams.get("top")==="10"&&inlineExport.searchParams.get("format")==="xlsx","Inline export follows current filters");
+  await inline.getByLabel("范围",{exact:true}).selectOption("replies");
+  await page.waitForFunction(()=>document.querySelector("#commentsOutput .comment-list > li")?.textContent.includes("子评论 24"));
+  await inline.getByLabel("排序",{exact:true}).selectOption("newest");
+  await inline.getByRole("button",{name:"下一页",exact:true}).click();
+  await page.waitForFunction(()=>document.querySelectorAll("#commentsOutput .comment-list > li").length===5);
+  assert(page.url()===analysisUrl,"Reading and filtering comments stay on the analysis page");
+  job.platform="dy";job.status="blocked";job.message="平台未开始返回评论";
+  await page.goto(`${base}/view/${copiedTask.task_id}`,{waitUntil:"domcontentloaded"});
+  await page.getByRole("tab",{name:"观众评论",exact:true}).click();
+  await inline.locator(".comment-list > li").first().waitFor({timeout:5000});
+  assert((await inline.getByRole("status").first().textContent()).includes("平台未开始返回评论"),"Older regeneration resolves original comment job");
+  assert(await inline.locator('a[href^="/comments"]').count()===0,"Authorization stays in the analysis page");
+  await inline.getByRole("button",{name:"登录抖音",exact:true}).click();
+  await inline.getByRole("img",{name:"评论授权二维码",exact:true}).waitFor();
+  await inline.getByText("扫码后已重新入队",{exact:false}).waitFor();
+  assert(commentRetries===1,"Successful authorization retries the original job once");
+  assert(page.url().endsWith(`/view/${copiedTask.task_id}`),"Scanning and resuming keep the original page");
+  await page.setViewportSize({width:390,height:844});
+  assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),"Full comments mobile overflow");
   assert(errors.length===0,`Page errors: ${errors.join(", ")}`);
   await page.unroute("**/comment-api/**");
   await page.unroute("**/tasks**");
-  return {rows:rows.length,globalTop10:true,replies:25,inline:true,mobileWidth:390,errors,requests:requests.length};
+  return {rows:rows.length,globalTop10:true,replies:25,inline:true,inlineFull:true,mobileWidth:390,errors,requests:requests.length};
 }

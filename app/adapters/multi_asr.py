@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -25,6 +26,54 @@ from app.schemas import TranscriptSegment
 SF_MODEL = "FunAudioLLM/SenseVoiceSmall"
 CF_MODEL = "@cf/openai/whisper-large-v3-turbo"
 _LOCAL_GATE = threading.BoundedSemaphore(1)
+
+
+def _run_local_worker(args, *, env, timeout):
+    """Kill the interpreter launcher and its child on timeout, then drain pipes."""
+    job = None
+    if os.name == 'nt':
+        import ctypes
+        from ctypes import wintypes
+        from local_helper.process import ExtendedLimits
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        job = kernel.CreateJobObjectW(None, None)
+        if not job:
+            raise ctypes.WinError(ctypes.get_last_error())
+        limits = ExtendedLimits()
+        limits.basic.flags = 0x2000
+        if not kernel.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+            kernel.CloseHandle(job)
+            raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return _communicate_local_worker(args, env, timeout, job, kernel if job else None)
+    finally:
+        if job:
+            kernel.CloseHandle(job)
+
+
+def _communicate_local_worker(args, env, timeout, job, kernel):
+    with subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          start_new_session=os.name != 'nt',
+                          creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0) as process:
+        if job and not kernel.AssignProcessToJobObject(job, int(process._handle)):
+            process.kill()
+            raise OSError('Cannot own the offline ASR process tree')
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            if job:
+                kernel.TerminateJobObject(job, 1)
+            else:
+                os.killpg(process.pid, signal.SIGKILL)
+            process.kill()
+            process.communicate(timeout=5)
+            raise
+        return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
 
 
 class Transcriber(Protocol):
@@ -54,7 +103,10 @@ def pin_provider(request, settings):
     from app.asr_settings import effective_settings
     settings = effective_settings(settings, request.client_id)
     if request.asr_provider is None and settings.asr_provider in CAPABILITIES:
-        request = request.model_copy(update={"asr_provider": settings.asr_provider})
+        updates = {"asr_provider": settings.asr_provider}
+        if "asr_require_timestamps" not in request.model_fields_set:
+            updates["asr_require_timestamps"] = CAPABILITIES[settings.asr_provider].timestamps
+        request = request.model_copy(update=updates)
     if request.asr_provider == 'siliconflow_qwen':
         return request.model_copy(update={
             'asr_paid_authorized': settings.qwen_asr_authorized and request.asr_paid_authorized is not False,
@@ -63,15 +115,32 @@ def pin_provider(request, settings):
     return request
 
 
+def offline_configuration_issue(settings: Settings) -> str | None:
+    if not settings.faster_whisper_model_path or not Path(settings.faster_whisper_model_path, "model.bin").is_file():
+        return "服务器尚未部署离线 Whisper 模型"
+    if importlib.util.find_spec("faster_whisper") is None:
+        return "服务器尚未安装 faster-whisper 运行依赖"
+    return None
+
+
 def provider_catalog(settings: Settings) -> list[dict]:
-    ready = {"siliconflow": bool(settings.siliconflow_api_key) and settings.siliconflow_asr_model == SF_MODEL,
-             "cloudflare": bool(settings.cloudflare_api_token and re.fullmatch(r"[a-f0-9]{32}", settings.cloudflare_account_id)),
-             "faster_whisper": bool(settings.faster_whisper_model_path and Path(settings.faster_whisper_model_path, "model.bin").is_file() and importlib.util.find_spec("faster_whisper")),
-             "groq": bool(settings.groq_api_key) and (not settings.asr_free_only or settings.groq_free_tier_confirmed)}
-    ready['siliconflow_qwen'] = bool(settings.qwen_asr_api_key and settings.qwen_asr_authorized and ready['faster_whisper'])
-    return [{"id": p.id, "timestamps": p.timestamps, "cloud": p.cloud, "configured": ready[p.id],
+    offline_issue = offline_configuration_issue(settings)
+    issues = {
+        "siliconflow": ("请保存硅基流动 API Key" if not settings.siliconflow_api_key else
+                        "免费转写仅支持 SenseVoiceSmall" if settings.siliconflow_asr_model != SF_MODEL else None),
+        "siliconflow_qwen": (f"Qwen 时间戳依赖离线 Whisper。{offline_issue}" if offline_issue else
+                             "请保存 Qwen3-ASR API Key" if not settings.qwen_asr_api_key else
+                             "请勾选 Qwen3-ASR 付费授权并保存" if not settings.qwen_asr_authorized else None),
+        "cloudflare": None if settings.cloudflare_api_token and re.fullmatch(r"[a-f0-9]{32}", settings.cloudflare_account_id) else "请保存 Cloudflare Account ID 和 API Token",
+        "faster_whisper": offline_issue,
+        "groq": ("请保存 Groq API Key" if not settings.groq_api_key else
+                 "请确认 Groq 免费计划并保存" if settings.asr_free_only and not settings.groq_free_tier_confirmed else None),
+    }
+    return [{"id": p.id, "timestamps": p.timestamps, "cloud": p.cloud, "configured": issues[p.id] is None,
+             "configuration_issue": issues[p.id],
+             "offline_unavailable": bool(offline_issue and p.id in ("faster_whisper", "siliconflow_qwen")),
              "free_policy": "explicit_paid" if p.id == 'siliconflow_qwen' else "offline" if not p.cloud else "verified_free_plan" if p.id == "cloudflare" else "free_model" if p.id == "siliconflow" else "operator_free_account",
-             "model": 'Qwen/Qwen3-ASR-1.7B' if p.id == 'siliconflow_qwen' else SF_MODEL if p.id == "siliconflow" else CF_MODEL if p.id == "cloudflare" else "base-int8" if p.id == "faster_whisper" else settings.groq_asr_model}
+             "model": 'Qwen/Qwen3-ASR-1.7B' if p.id == 'siliconflow_qwen' else SF_MODEL if p.id == "siliconflow" else CF_MODEL if p.id == "cloudflare" else settings.offline_asr_model if p.id == "faster_whisper" else settings.groq_asr_model}
             for p in CAPABILITIES.values()]
 
 
@@ -82,6 +151,7 @@ class UnifiedTranscriber:
         self.timestamps = CAPABILITIES[self.provider].timestamps
         self.preprocessor = preprocessor or FfmpegAudioPreprocessor()
         self.last_duration = None
+        self.diagnostics = {}
 
     def _client(self):
         return httpx.Client(timeout=httpx.Timeout(max(1, self.settings.asr_timeout_seconds), connect=10),
@@ -126,14 +196,15 @@ class UnifiedTranscriber:
             if any("workers" in n.lower() and "free" not in n.lower() for n in names) or not any("workers" in n.lower() and "free" in n.lower() for n in names):
                 raise ProviderError("cost_policy", "仅允许已验证的 Workers Free 计划；付费或未知计划均不上传音频")
         else:
-            path = Path(self.settings.faster_whisper_model_path)
-            if not self.settings.faster_whisper_model_path or not (path / "model.bin").is_file():
-                raise ProviderError("configuration", "离线 Whisper 模型未安装，禁止运行时自动下载")
+            issue = offline_configuration_issue(self.settings)
+            if issue:
+                raise ProviderError("configuration", issue)
 
     def transcribe(self, audio_path, task_id, reporter=None):
         if audio_path is None: raise ProviderError("input", "缺少音频文件")
         wav = Path(audio_path).parent / f"{task_id}-provider-16k.wav"
         chunks = []
+        local_slot = False
         deadline = monotonic() + max(1, self.settings.asr_task_timeout_seconds)
         try:
             with self._client() as client:
@@ -142,12 +213,19 @@ class UnifiedTranscriber:
                 self.last_duration = _wav_duration(wav)
                 if not self.last_duration: raise ProviderError("input", "音频为空或时长无效")
                 chunks = _split_wav(wav, task_id, 60, self.last_duration) if self.last_duration > 60 else [wav]
+                if self.provider == "faster_whisper":
+                    if reporter and hasattr(reporter, "mark_transcribe_waiting"):
+                        reporter.mark_transcribe_waiting(self.last_duration, len(chunks))
+                    # Queueing is bounded by the task deadline, not one inference request.
+                    local_slot = _LOCAL_GATE.acquire(timeout=max(0, deadline - monotonic()))
+                    if not local_slot:
+                        raise ProviderError("capacity", "等待离线转写名额超时")
                 if reporter: reporter.mark_transcribe_started(self.last_duration, len(chunks))
                 output = []
                 for index, chunk in enumerate(chunks):
                     if monotonic() >= deadline: raise ProviderError("timeout", "转写总时限已到")
                     remaining = max(1, min(self.settings.asr_timeout_seconds, deadline-monotonic()))
-                    data = self._recognize(client, chunk, remaining)
+                    data = self._recognize(client, chunk, remaining, local_slot=local_slot)
                     if self.timestamps:
                         from app.adapters.groq_asr import _parse_segments
                         try: segments = _parse_segments(data, _wav_duration(chunk) or 0)
@@ -160,26 +238,38 @@ class UnifiedTranscriber:
                 if not output or not any(s.text for s in output): raise ProviderError("empty", "未识别到有效语音")
                 return output
         finally:
+            if local_slot:
+                _LOCAL_GATE.release()
             for path in chunks:
                 if path != wav: _best_effort_unlink(path)
             _best_effort_unlink(wav)
 
-    def _recognize(self, client, chunk, timeout):
+    def _recognize(self, client, chunk, timeout, *, local_slot=False):
         if self.provider == "faster_whisper":
             started = monotonic()
-            if not _LOCAL_GATE.acquire(timeout=timeout): raise ProviderError("capacity", "离线转写繁忙")
+            if not local_slot and not _LOCAL_GATE.acquire(timeout=timeout):
+                raise ProviderError("capacity", "离线转写繁忙")
             try:
                 timeout -= monotonic() - started
                 if timeout <= 0: raise ProviderError("timeout", "离线识别等待超时")
-                env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
+                env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1",
+                           FASTER_WHISPER_DEVICE=self.settings.offline_asr_device,
+                           FASTER_WHISPER_CUDA_LIBRARY_PATH=self.settings.offline_asr_cuda_library_path)
                 try:
-                    result = subprocess.run([sys.executable, "-m", "app.adapters.whisper_worker", self.settings.faster_whisper_model_path, str(chunk)],
-                        env=env, capture_output=True, timeout=timeout, check=False)
+                    result = _run_local_worker([sys.executable, "-m", "app.adapters.whisper_worker", self.settings.faster_whisper_model_path, str(chunk)],
+                        env=env, timeout=timeout)
                 except subprocess.TimeoutExpired: raise ProviderError("timeout", "离线识别超时，子进程已终止") from None
                 if result.returncode: raise ProviderError("local_runtime", "离线识别进程失败，请检查模型与内存")
-                try: return json.loads(result.stdout)
+                try:
+                    data = json.loads(result.stdout)
+                    if isinstance(data, dict) and data.get('device') in ('cpu', 'cuda'):
+                        self.diagnostics['asr_devices'] = sorted(set(
+                            self.diagnostics.get('asr_devices', []) + [data['device']]))
+                    return data
                 except ValueError: raise ProviderError("response", "离线结果格式无效") from None
-            finally: _LOCAL_GATE.release()
+            finally:
+                if not local_slot:
+                    _LOCAL_GATE.release()
         if self.provider == "siliconflow":
             with chunk.open("rb") as stream:
                 r = self._request(client, "POST", "https://api.siliconflow.cn/v1/audio/transcriptions",

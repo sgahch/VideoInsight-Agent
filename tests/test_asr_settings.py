@@ -77,7 +77,120 @@ def test_profile_is_applied_when_task_provider_is_pinned(api):
     from app.schemas import AnalyzeRequest
     task=pin_provider(AnalyzeRequest(url='upload://audio.wav',client_id='alice'),cfg)
     assert task.asr_provider=='siliconflow'
+    assert task.asr_require_timestamps is False
+    timestamp_request=AnalyzeRequest(url='upload://audio.wav',client_id='alice',asr_require_timestamps=True)
+    assert pin_provider(timestamp_request,cfg).asr_require_timestamps is True
     assert pin_provider(task,replace(cfg,asr_provider='groq')).asr_provider=='siliconflow'
+
+
+@pytest.mark.parametrize("failure", [None, "authentication", "quota", "timeout", "input"])
+def test_shared_asr_is_default_and_personal_key_can_fall_back(api, monkeypatch, failure):
+    from app.adapters.asr import select_transcriber
+    from app.adapters.multi_asr import ProviderError, UnifiedTranscriber, pin_provider
+    from app.asr_settings import task_settings
+    from app.schemas import AnalyzeRequest, TranscriptSegment
+
+    client, cfg = api
+    cfg = replace(cfg, siliconflow_api_key="server-key",
+                  asr_shared_siliconflow_enabled=True)
+    monkeypatch.setattr(main, "settings", cfg)
+    alice = {"X-Client-Id": "alice"}
+    bob = {"X-Client-Id": "bob"}
+    client.put("/asr/settings/siliconflow", json={"api_key": "alice-key", "make_default": True}, headers=alice).raise_for_status()
+    public = client.get("/asr/settings", headers=bob)
+    assert public.json()["default"] == "siliconflow"
+    assert public.json()["shared_fallback"] is True
+    assert "server-key" not in public.text and "alice-key" not in public.text
+
+    calls = []
+
+    def transcribe(self, audio_path, task_id, reporter=None):
+        key = self.settings.siliconflow_api_key
+        calls.append(key)
+        if key == "alice-key" and failure:
+            raise ProviderError(failure, "synthetic primary failure")
+        return [TranscriptSegment(text="sample transcript")]
+
+    monkeypatch.setattr(UnifiedTranscriber, "transcribe", transcribe)
+
+    def adapter(owner):
+        request = pin_provider(AnalyzeRequest(url="upload://speech.wav", client_id=owner), cfg)
+        return select_transcriber(task_settings(cfg, request), use_mock=False)
+
+    adapter("bob").transcribe(Path("speech.wav"), "bob-task")
+    assert calls == ["server-key"]
+    calls.clear()
+    personal = adapter("alice")
+    if failure == "input":
+        with pytest.raises(ProviderError, match="input"):
+            personal.transcribe(Path("speech.wav"), "alice-task")
+        assert calls == ["alice-key"]
+    else:
+        personal.transcribe(Path("speech.wav"), "alice-task")
+        assert calls == (["alice-key", "server-key"] if failure else ["alice-key"])
+        if failure:
+            assert personal.diagnostics["asr_fallback_provider"] == "siliconflow"
+            assert personal.timestamps is False
+
+
+def test_shared_asr_fallback_reports_actual_provider_and_no_timestamps(api, monkeypatch, tmp_path):
+    from app.adapters.groq_asr import GroqTranscriber
+    from app.adapters.multi_asr import ProviderError, UnifiedTranscriber, pin_provider
+    from app.asr_settings import task_settings
+    from app.schemas import AnalysisMode, AnalyzeRequest, TranscriptSegment
+    from app.workflow import analyze_media_file
+
+    client, cfg = api
+    cfg = replace(cfg, asr_provider="siliconflow", siliconflow_api_key="server-key",
+                  asr_shared_siliconflow_enabled=True, tmp_dir=tmp_path/"tmp", results_dir=tmp_path/"results",
+                  media_dir=tmp_path/"media")
+    monkeypatch.setattr(main, "settings", cfg)
+    client.put("/asr/settings/groq", json={
+        "api_key": "alice-groq-key", "free_tier_confirmed": True, "make_default": True,
+    }, headers={"X-Client-Id": "alice"}).raise_for_status()
+    request = pin_provider(AnalyzeRequest(url="upload://speech.wav", client_id="alice",
+                                          mode=AnalysisMode.transcript, use_mock=False), cfg)
+    assert task_settings(cfg, request).groq_api_key == "alice-groq-key" and request.asr_require_timestamps
+
+    def unavailable(*args, **kwargs):
+        raise ProviderError("network", "synthetic Groq failure")
+
+    def fallback(self, audio_path, task_id, reporter=None):
+        assert self.settings.siliconflow_api_key == "server-key"
+        assert not self.settings.asr_require_timestamps
+        self.last_duration = 3
+        return [TranscriptSegment(text="fallback transcript")]
+
+    monkeypatch.setattr(GroqTranscriber, "transcribe", unavailable)
+    monkeypatch.setattr(UnifiedTranscriber, "transcribe", fallback)
+    path = tmp_path/"speech.wav"
+    path.touch()
+    result = analyze_media_file(request, "fallback-task", path, cfg)
+    assert result.transcript == "fallback transcript"
+    assert result.segments == []
+    assert result.diagnostics["asr_provider"] == "siliconflow"
+    assert result.diagnostics["asr_requested_provider"] == "groq"
+    assert result.diagnostics["asr_timestamps"] is False
+
+
+def test_saved_qwen_key_is_distinct_from_unavailable_offline_model(api, monkeypatch):
+    client, cfg = api
+    monkeypatch.setattr(main, 'settings', replace(cfg, faster_whisper_model_path=''))
+    headers = {'X-Client-Id': 'alice'}
+    url = '/asr/settings/siliconflow_qwen'
+    saved = client.put(url, json={'api_key': 'private-qwen-key', 'paid_authorized': True}, headers=headers)
+    saved.raise_for_status()
+    config = saved.json()
+    qwen = next(p for p in config['providers'] if p['id'] == 'siliconflow_qwen')
+    assert config['fields']['siliconflow_qwen']['credential_saved']
+    assert not qwen['configured']
+    assert '时间戳' in qwen['configuration_issue'] and 'Whisper 模型' in qwen['configuration_issue']
+    rejected = client.put(url, json={'make_default': True}, headers=headers)
+    assert rejected.status_code == 422
+    assert rejected.json()['detail'] == qwen['configuration_issue']
+    check = client.post(url + '/check', headers=headers).json()
+    assert not check['ok'] and not check['audio_uploaded']
+    assert qwen['configuration_issue'] in check['message']
 
 
 def test_paid_provider_requires_own_key_and_account_scoped_consent(api,monkeypatch,tmp_path):

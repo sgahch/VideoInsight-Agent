@@ -11,6 +11,8 @@ RUN python -m pip install --upgrade "pip>=26.2" \
 RUN if [ "$INSTALL_OFFLINE_ASR" = "1" ]; then python -m pip install -r requirements-offline.txt; fi
 RUN python -c "import imageio_ffmpeg, os; os.symlink(imageio_ffmpeg.get_ffmpeg_exe(), '/usr/local/bin/ffmpeg')"
 COPY app ./app
+COPY crawler_service/__init__.py crawler_service/credentials.py crawler_service/exports.py ./crawler_service/
+COPY local_helper ./local_helper
 COPY web ./web
 RUN mkdir -p data media && chown -R videoinsight:videoinsight /app
 USER videoinsight

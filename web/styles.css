@@ -1059,6 +1059,46 @@ a {
   background: var(--surface);
   color: var(--text);
 }
+.comments-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 12px 0;
+}
+.comments-actions .comments-summary {
+  margin: 0;
+}
+.comment-login-inline {
+  padding: 0 12px;
+  border-inline-start: 2px solid var(--border);
+}
+.comment-login-qr {
+  width: 160px;
+  max-width: 100%;
+  height: auto;
+  padding: 6px;
+  background: white;
+  border-radius: 6px;
+}
+.comments-actions[hidden],
+.comments-actions [hidden],
+.comment-item [hidden] {
+  display: none;
+}
+.comment-pictures {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 8px 0;
+}
+.comment-pictures img {
+  display: block;
+  width: 72px;
+  height: 72px;
+  object-fit: cover;
+  border-radius: 6px;
+}
 .comment-time {
   display: block;
   color: var(--text-muted);

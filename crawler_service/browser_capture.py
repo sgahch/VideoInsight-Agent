@@ -7,7 +7,9 @@ import re
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
+from time import sleep
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 
 def now() -> str:
@@ -166,9 +168,22 @@ def audit(state: dict) -> dict:
 
 def write_json(path: Path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
-    temporary.replace(path)
+    temporary = path.with_name(f"{path.name}.{uuid4().hex}.tmp")
+    try:
+        temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+        for attempt in range(4):
+            try:
+                temporary.replace(path)
+                return
+            except PermissionError:
+                if attempt == 3:
+                    raise
+                sleep(0.05 * (attempt + 1))
+    finally:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def export_capture(state: dict, directory: Path) -> dict:

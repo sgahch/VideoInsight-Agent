@@ -2,6 +2,7 @@
 .worktrees/
 .superpowers/
 .venv-comments/
+.venv-ocr/
 .vendor/
 data/comments/
 __pycache__/
@@ -15,6 +16,9 @@ _git_*.txt
 _verify_*.log
 .env
 data/asr-settings/
+data/secrets/
+data/comment-login/
+**/*-platform-credentials.key
 data/tmp/
 data/results/
 data/logs/

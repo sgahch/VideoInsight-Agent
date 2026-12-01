@@ -45,19 +45,19 @@ def video_task(monkeypatch, tmp_path):
         client.close()
 
 
-@pytest.mark.parametrize("url", [
-    "https://www.douyin.com/video/123",
-    "https://v.douyin.com/test/",
-    "https://www.iesdouyin.com/share/video/123/",
+@pytest.mark.parametrize("url, expected_url", [
+    ("https://www.douyin.com/video/123", "https://www.douyin.com/video/123"),
+    ("https://v.douyin.com/test/", "https://www.douyin.com/video/123"),
+    ("https://www.iesdouyin.com/share/video/123/", "https://www.iesdouyin.com/share/video/123/"),
 ])
-def test_douyin_source_route_downloads_high_quality_and_reuses_it(video_task, url):
+def test_douyin_source_route_downloads_high_quality_and_reuses_it(video_task, url, expected_url):
     client, create, calls = video_task
     task, stored = create(url)
     path = f"/tasks/{task.task_id}/video?download=1"
     first = client.get(path)
     assert first.status_code == 200
     assert first.content == b"1080p source video"
-    assert calls == [(url, task.task_id)]
+    assert calls == [(expected_url, task.task_id)]
     assert stored.read_bytes() == b"480p transcription cache"
     assert client.get(path).content == first.content
     assert len(calls) == 1

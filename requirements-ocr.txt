@@ -1,0 +1,2 @@
+# Install in a separate Python 3.12 environment; this OCR release bundles models.
+rapidocr-onnxruntime==1.4.4

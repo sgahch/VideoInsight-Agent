@@ -1,10 +1,12 @@
 # 评论服务部署与验证
 
-入口 `/comments`，与视频分析共用账号登录。支持抖音、快手、B站、小红书的一级评论和回复，后台分页抓取、不设置条数上限、逐页写入 SQLite，页面可选每页 20/50/100 条。导出为逐行 JSON，包含 comment_id、parent_comment_id、root_comment_id、正文、昵称、点赞与时间。
+入口 `/comments`，与视频分析共用账号登录。支持抖音、快手、B站、小红书的一级评论和回复，后台分页抓取、逐页写入 SQLite，页面可选每页 20/50/100 条。本服务不设固定条数上限，仍受平台分页、权限及请求限制。导出支持 Excel（xlsx，页面默认）、CSV、TXT、JSON、JSONL，包含评论 ID、父级与根评论关系、正文、昵称、点赞、时间、回复数和图片链接。
 
-浏览支持一级/全部/仅子评论、最热（点赞数）/最新（发布时间）/采集顺序/热评前 10，主评论可独立分页展开所属回复。前 10 在整个任务的当前范围内选取，不是只排当前页；它是采集数据的点赞排名，不是平台推荐热榜。未完成任务会标明排名仍可能变化。“导出当前筛选”复用同一排序及范围，“导出全部 JSONL”始终保留全量。
+浏览支持一级/全部/仅子评论、最热（点赞数）/最新（发布时间）/采集顺序/热评前 10，主评论可独立分页展开所属回复。前 10 在整个任务的当前范围内选取，不是只排当前页；它是采集数据的点赞排名，不是平台推荐热榜。未完成任务会标明排名仍可能变化。先选择“导出格式”，再点击“导出全部”或“导出当前筛选”；前者始终导出全量，后者复用当前排序、范围和前十过滤，两者均不受浏览页码限制。
 
 评论查询及导出接口接受 `sort=collected|likes|newest`、`scope=all|roots|replies`、`root_id`、`top=1..1000`；查询另外支持 `offset` 和 `limit`（最多 200）。`total` 是应用 top 后的当前结果数，`matched_total` 是未应用 top 的范围总数，`job_total` 是任务入库总数。旧库启动时自动补建时间排序列及索引，兼容秒、毫秒和 ISO 时间，未知时间排在最新排序末尾。并列点赞按时间、评论 ID 稳定排序。
+
+导出接口增加 `format=xlsx|csv|txt|json|jsonl`，省略时仍返回原有 JSONL，字段保持不变。Excel 使用中文表头和文本 ID，正文不会被解释为公式；超长单元格完整内容分段保存在“长文本”附表，超过单表行数时自动续表。CSV 带 UTF-8 BOM，并为可能被表格软件当作公式的文本添加单引号；JSON/TXT 保留原文。Excel、CSV、TXT 的显示时间为北京时间；JSON/JSONL 保留原始时间字段。新格式需要同时更新主应用和评论服务，主代理发现旧服务返回 JSONL 时会提示重启，避免错误改扩展名。
 
 平台适配基于 [MediaCrawler](https://github.com/NanmiCoder/MediaCrawler)，固定源码版本 `8f583999006d5b692272c608440e193ca282e73b`。镜像保留其源码及 LICENSE；其许可为 NON-COMMERCIAL LEARNING LICENSE 1.1。上游负责平台请求、签名与浏览器登录，本项目负责完整分页、持久化、去重、状态和续抓。B站按时间获取评论，避免将热门列表作为完整评论区。
 
@@ -69,6 +71,8 @@ docker run -d --name videoinsight-comments --restart unless-stopped \
 
 主应用运行时也添加 `--network videoinsight-network`。
 
+构建目录还需保留 `app/__init__.py`、`app/url_safety.py` 和 `app/media_urls.py`，供短链解析和公共 DNS 校验使用。构建时排除 `.env`、数据库、Cookies、浏览器目录和虚拟环境。Dockerfile 安装固定依赖后执行 `pip check` 和新引擎离线接口检查，并提供 `/health` 容器健康检查。平台登录和网络连通性由实际抓取验证。
+
 本次目标服务器内核 4.4、Docker 20.10.7 的 seccomp 会阻断较新的 glibc 调用，因此仅评论容器额外使用 `--security-opt seccomp=unconfined`。依赖安装在受此参数控制的临时构建容器完成后提交为镜像，源码和运行配置与 Dockerfile 一致。主应用仍保留原有 seccomp 配置。现代 Docker 可直接使用上述 Dockerfile 构建。
 
 ## 实际运行限制
@@ -84,3 +88,43 @@ docker run -d --name videoinsight-comments --restart unless-stopped \
 抓取开始时平台显示 2418 条，结束后显示 2413 条；与实际返回数量的差额原因尚不能确认，因此不声称已与平台标数完全对齐。线上服务器匿名访问 B站返回 HTTP 412，本次数据由本机浏览器采集，不能作为服务器已成功直接抓取的证明。四个平台的服务器持续抓取均仍需有效 Cookies 和可访问对应平台的网络。
 
 全部 249 项 Python 测试通过；线上桌面 1440px 和手机 390px 页面已检查，登录保护、建任务、等待登录提示、继续按钮及页面宽度均正常，浏览器无脚本错误。
+
+## B站可选 API 引擎
+
+2026-11-29 接入的 `bilibili_api` 引擎使用 `bilibili-api-python==17.4.2`、`httpx==0.28.1`，固定选择 HTTPX。默认引擎仍为 `mediacrawler`，其他三个平台仍走原路径。本机浏览器导入保留 `source=local-browser`，不会由 worker 重跑。评论中心显示任务保存的引擎，只读展示。
+
+仅安装新引擎所需依赖并做离线接口检查，不要求 MediaCrawler、Node 或浏览器：
+
+```powershell
+.\.venv\Scripts\python.exe -m crawler_service.manage install --engine bilibili_api --no-config
+.\.venv\Scripts\python.exe -m crawler_service.manage check --engine bilibili_api
+uv pip check --python .venv-comments/Scripts/python.exe
+```
+
+`--no-config` 保留现有 `.env`。安装器只写 `.venv-comments`，不向主应用 `.venv` 安装新库。完整四平台安装仍用原来的 `manage install`。独立评论 Python 版本为 3.12；测试工具 pytest 不属于服务运行依赖。
+
+本机启用时，将 `COMMENT_CRAWLER_BILI_ENGINE=bilibili_api` 传给独立评论服务进程，再重启该服务。`manage start/serve` 从项目 `.env` 加载配置并把环境传给 worker；已有环境变量优先。`--engine` 是安装/检查对象，不会替代此服务配置。配置非法时明确报错，不静默回退。
+
+容器启用时，在评论容器实际使用的 `/opt/videoinsight/comments.env` 中配置该值，再按既有运维流程重建容器。主应用的 env 文件与评论容器的 env 文件不同；只修改主应用环境无法切换独立服务。`docker restart` 不重新加载 `--env-file`。本次接入没有修改线上配置或部署。
+
+健康响应保留原有 `runtime.engine=MediaCrawler` 和安装状态字段，新增 `runtime.bili_engine`、`runtime.engines.mediacrawler`、`runtime.engines.bilibili_api`。`check=offline_dependency`、`platform_access=not_checked` 明确表示离线依赖状态；`manage check --engine bilibili_api` 另外核对真实库的认证、视频、主评论、回复接口签名。
+
+引擎在创建任务时写入 `jobs.engine`。旧库自动添加该列并默认 `mediacrawler`，已有数据和旧游标保留。同一 owner、同一 URL 的活动任务会复用，即便此时切了配置。继续、取消和重启恢复始终沿用原引擎；切换默认配置后如需另一引擎，应主动新建任务，不能让旧任务读取另一种游标。
+
+新引擎只按时间遍历，主流断点为 `bili_api:v1:roots:time`，回复流为 `bili_api:v1:reply:<rpid>`。根评论与其待核对回复数量在同一事务保存；先写评论，再保存下一游标，当前页的回复全部核对成功才推进主游标。两次提交之间中断会重放该页，通过 `(job_id,id)` 去重。即便重启后主评论页发生变化，持久化的待处理回复清单仍会继续核对。重访已完成的回复流时从第一页重新核对，以识别计数相同但内容发生替换的情况。跨根身份冲突及自指关系会被拒绝，原数据保留。
+
+若仅因平台显示数量与入库数不同而部分完成，页面的“重新核对”会从时间排序起点重放，保留已有数据、原引擎和回复断点。取消后立即点击继续会登记请求，待旧进程退出后入队；尚未运行的排队任务则复用原队列位置。不会在旧进程尚存活时并行启动同一任务。
+
+主流必须明确返回末页，回复必须提供可信页码、页大小及计数。缺字段、重复游标、空页矛盾或计数差异均保留数据并标记未核对完整。视频显示数量只用于核对，不用于停止采集；与入库数量不一致时为 `partial`，差额原因不作推断。`completed` 表示本轮当前账号可访问接口遍历结束，不能保证平台所有历史评论绝对完整。任务详情的 `crawl_report` 包含范围、计数差额及时间、未完成流、耗时和脱敏错误类型；JSONL 评论字段保持不变。
+
+实际请求串行执行，间隔至少 2 秒，单次调用超时 20 秒，本轮总上限 24 小时。临时网络或服务错误最多尝试 3 次，按退避及 `Retry-After` 等待。失效登录为 `needs_login`；权限拒绝、HTTP 412/429、验证码或平台分页上限立即停止，有数据为 `partial`，无数据为 `blocked`。不会自动切换账号、排序、IP 或引擎。库内 WBI 尝试数设为 1，自动生成设备标识和票据关闭，不刷新登录授权。
+
+回滚时将独立服务的 `COMMENT_CRAWLER_BILI_ENGINE` 改回 `mediacrawler` 并重启/重建该服务。之后的新 B站任务使用旧路径，已有新引擎任务及数据继续保留。不要删列、删库、清断点或给历史任务改引擎。
+
+参考 scraper 的 MIT 声明保留在 `crawler_service/licenses/bilibili-scraper-MIT.txt`；安装库的许可证为 GPL-3.0-or-later，MediaCrawler 的非商业学习许可仍适用。来源、版本核查、测试命令、环境限制及真实验证状态见[实施报告](../docs/bilibili-api-integration-report.md)。仅在真实小规模验证和评审通过后考虑手动启用。
+
+## 2026-12-01 本机多格式导出验收
+
+相关 Python 回归 85 项通过，JavaScript 全套 79 项通过；独立浏览器测试实际下载五种格式，逐份读取均为 25 条，当前热评筛选 CSV 为正确的 10 条，390px 宽度无横向溢出。Excel 下载中断会立即关闭临时文件，特殊控制字符转为可见转义文本，长文本分段保留。主应用 Docker 文件清单的独立导入测试通过，未执行镜像构建或部署。
+
+本机任务 `1b0132583f86400da2d60145966449cf` 的已保存评论实际导出到 `output/comment-exports/1b0132583f86400da2d60145966449cf/`。Excel、CSV、TXT、JSON、JSONL 均核对为 1088 条，未重新抓取平台。等待已有任务结束后更新本机服务，健康检查通过；测试浏览器和临时验收服务已关闭，未推送或提交代码。

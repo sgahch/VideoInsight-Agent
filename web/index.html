@@ -1,15 +1,18 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light">
 
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>VideoInsight Agent - 沉浸式 AI 视频分析平台</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261128-retrieval1" />
-  <link rel="stylesheet" href="/static/queue.css?v=20261127-retry-search1" />
+  <title>VideoInsight Agent - 视频阅读与分析工作台</title>
+  <link rel="icon" type="image/svg+xml" href="/static/assets/favicon.svg" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261201-task-comments2" />
+  <link rel="stylesheet" href="/static/queue.css?v=20261201-asr1" />
+  <link rel="stylesheet" href="/static/workspace.css?v=20261201-image-post2" />
 </head>
 
-<body>
+<body class="workspace-v2">
+<svg class="icon-definitions" aria-hidden="true" xmlns="http://www.w3.org/2000/svg"><defs><symbol id="icon-home" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></symbol><symbol id="icon-chat" viewBox="0 0 24 24"><path d="M21 11.5a8.4 8.4 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.4 8.4 0 0 1-3.8-.9L3 21l1.9-5.7a8.4 8.4 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.4 8.4 0 0 1 3.8-.9H13a8.5 8.5 0 0 1 8 8v.5Z"/><path d="M8 10h8M8 14h5"/></symbol><symbol id="icon-key" viewBox="0 0 24 24"><circle cx="8" cy="8" r="5"/><path d="m12 12 9 9m-4-4 3-3m-6 0 3-3"/></symbol><symbol id="icon-settings" viewBox="0 0 24 24"><path d="M12 3v3m0 12v3M3 12h3m12 0h3M5.6 5.6l2.1 2.1m8.6 8.6 2.1 2.1M5.6 18.4l2.1-2.1m8.6-8.6 2.1-2.1"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/></symbol><symbol id="icon-upload" viewBox="0 0 24 24"><path d="M4 15v5h16v-5M12 16V3m-5 5 5-5 5 5"/></symbol><symbol id="icon-link" viewBox="0 0 24 24"><path d="m10 13 4-4m-6 7-2 2a4 4 0 0 1-6-6l4-4a4 4 0 0 1 6 0m4 0 2-2a4 4 0 0 1 6 6l-4 4a4 4 0 0 1-6 0" transform="translate(1 1)"/></symbol><symbol id="icon-spark" viewBox="0 0 24 24"><path d="m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5L12 3Z"/></symbol><symbol id="icon-activity" viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></symbol></defs></svg>
 
   <div id="storageNotice" role="status" aria-live="polite" hidden></div>
 
@@ -19,9 +22,9 @@
     <aside class="notion-sidebar">
       <!-- 品牌信息 -->
       <div class="brand-header">
-        <div class="brand-logo">V</div>
+        <div class="brand-logo"><svg class="ui-icon" aria-hidden="true"><use href="#icon-spark"/></svg></div>
         <div>
-          <div class="brand-title">VideoInsight <span class="badge badge-accent">v3.0</span></div>
+          <div class="brand-title">VideoInsight <span class="brand-edition">工作空间</span></div>
           <div class="brand-status">
             <span id="statusDot" class="status-dot"></span>
             <span id="serviceState">正在连接本地服务...</span>
@@ -31,21 +34,21 @@
 
       <!-- Notion 侧边导航区 -->
       <nav>
-        <div class="sidebar-section-title">工作台视图</div>
+        <div class="sidebar-section-title">工作空间</div>
         <a href="/" id="queueHomeLink" class="sidebar-nav-item active">
-          <span>⚡</span> 任务工作台
+          <svg class="ui-icon" aria-hidden="true"><use href="#icon-home"/></svg> 任务工作台
         </a>
         <a href="#agent" class="sidebar-nav-item">
-          <span>🤖</span> AI Agent 助手
+          <svg class="ui-icon" aria-hidden="true"><use href="#icon-spark"/></svg> 视频问答
         </a>
         <a href="/comments" class="sidebar-nav-item">
-          <span>💬</span> 评论中心
+          <svg class="ui-icon" aria-hidden="true"><use href="#icon-chat"/></svg> 评论中心
         </a>
         <a href="#cookies" class="sidebar-nav-item">
-          <span>🔑</span> Cookies 授权
+          <svg class="ui-icon" aria-hidden="true"><use href="#icon-key"/></svg> Cookies 授权
         </a>
         <a href="#settings" class="sidebar-nav-item">
-          <span>⚙️</span> 模型设置
+          <svg class="ui-icon" aria-hidden="true"><use href="#icon-settings"/></svg> 模型设置
         </a>
       </nav>
 
@@ -73,7 +76,7 @@
       <!-- 历史任务 (PC 侧边栏常驻) -->
       <div class="history-sidebar-section">
         <div class="sidebar-section-title flex-between">
-          <span>历史任务（最近）</span>
+          <span>最近打开</span>
           <button id="refreshHistory" type="button" class="history-refresh">刷新</button>
         </div>
         <div class="history-mini-list" id="historyList">
@@ -86,144 +89,24 @@
     <!-- ================= 2. MAIN CANVAS (PC 画布 & 移动端沉浸单列) ================= -->
     <main class="main-canvas">
 
-        <div class="platform-showcase" aria-labelledby="supportedPlatformsTitle">
-          <h2 id="supportedPlatformsTitle" class="platform-showcase-title">支持平台</h2>
-          <ul class="platform-showcase-list" role="list">
-            <li class="platform-showcase-item">
-              <img src="/static/assets/platforms/douyin.ico" width="36" height="36" alt="" />
-              <span>抖音</span>
-            </li>
-            <li class="platform-showcase-item">
-              <img src="/static/assets/platforms/bilibili.ico" width="36" height="36" alt="" />
-              <span>哔哩哔哩</span>
-            </li>
-            <li class="platform-showcase-item">
-              <img src="/static/assets/platforms/kuaishou.ico" width="36" height="36" alt="" />
-              <span>快手</span>
-            </li>
-            <li class="platform-showcase-item">
-              <img src="/static/assets/platforms/xiaohongshu.png" width="36" height="36" alt="" />
-              <span>小红书</span>
-            </li>
-          </ul>
-        </div>
 
-      <section id="queueDashboard" aria-labelledby="queueTitle">
-        <header class="queue-heading">
-          <div><p class="queue-eyebrow">VIDEOINSIGHT / WORKSPACE</p><h1 id="queueTitle">任务工作台</h1></div>
-          <div class="queue-heading-actions">
-            <span id="queueConnection" class="queue-connection">正在连接</span>
-            <button id="queueRefresh" type="button" class="queue-icon-button" title="刷新任务队列" aria-label="刷新任务队列">&#8635;</button>
-            <a href="#workspace" class="btn queue-compose-link">新建任务</a>
-          </div>
-        </header>
-        <div class="queue-metrics" aria-label="我的任务统计">
-          <div><span>处理中</span><strong id="queueRunningCount">-</strong></div>
-          <div><span>排队中</span><strong id="queueWaitingCount">-</strong></div>
-          <div><span>已完成</span><strong id="queueDoneCount">-</strong></div>
-          <div><span>失败</span><strong id="queueFailedCount">-</strong></div>
-        </div>
-        <div class="queue-pool">
-          <div class="queue-pool-heading">
-            <h2>执行线程池</h2>
-            <span id="queueEngine" class="queue-engine">云端转写</span>
-          </div>
-          <dl class="queue-pool-config">
-            <div><dt>核心并发</dt><dd id="poolCore">-</dd></div>
-            <div><dt>最大并发</dt><dd id="poolMax">-</dd></div>
-            <div><dt>执行中</dt><dd id="poolActive">-</dd></div>
-            <div><dt>等待队列</dt><dd id="poolWaiting">-</dd></div>
-            <div><dt>全局转写并发</dt><dd id="poolAsr">-</dd></div>
-          </dl>
-          <div class="queue-pool-visual">
-            <div id="poolSlots" class="queue-pool-slots" aria-label="执行槽位"></div>
-            <div class="queue-buffer"><span>等待队列</span><progress id="poolBuffer" max="1" value="0" aria-label="等待队列占用"></progress><span id="poolBufferLabel">-</span></div>
-          </div>
-        </div>
-        <div class="queue-toolbar">
-          <div id="queueFilters" class="queue-filters" role="tablist" aria-label="任务状态筛选">
-            <button type="button" role="tab" data-queue-filter="all" aria-selected="true">全部</button>
-            <button type="button" role="tab" data-queue-filter="running" aria-selected="false">处理中</button>
-            <button type="button" role="tab" data-queue-filter="queued" aria-selected="false">排队中</button>
-            <button type="button" role="tab" data-queue-filter="succeeded" aria-selected="false">已完成</button>
-            <button type="button" role="tab" data-queue-filter="failed" aria-selected="false">失败</button>
-          </div>
-          <form id="queueSearchForm" class="queue-search-form" role="search" autocomplete="off">
-            <input id="queueSearch" name="task-filter-query" class="form-input queue-search" type="search" aria-label="搜索任务" placeholder="搜索标题或链接" autocomplete="off" data-lpignore="true" data-1p-ignore />
-          </form>
-        </div>
-        <p id="queueNotice" class="queue-notice" role="status" aria-live="polite" hidden></p>
-        <div id="queueTaskList" class="queue-task-list" role="tabpanel" aria-label="任务列表"><div class="queue-empty">正在加载任务…</div></div>
-        <div class="queue-pagination">
-          <span id="queuePageLabel">-</span>
-          <div>
-            <button id="queuePrevious" class="queue-icon-button" type="button" title="上一页" aria-label="上一页" disabled>&#8592;</button>
-            <span id="queuePageNumber">1 / 1</span>
-            <button id="queueNext" class="queue-icon-button" type="button" title="下一页" aria-label="下一页" disabled>&#8594;</button>
-          </div>
-        </div>
-      </section>
 
-      <!-- 核心分析工作台 Grid (移动端自动折叠为单列) -->
+      <header class="workspace-heading">
+        <div><p class="queue-eyebrow">YOUR VIDEO WORKSPACE</p><h1>从一个视频开始</h1>
+        <p class="workspace-subtitle">读逐字稿、整理要点，带着问题继续探索。</p></div>
+        <a class="btn btn-secondary" href="#queueDashboard">查看我的资料 <span aria-hidden="true">↗</span></a>
+      </header>
       <section id="workspace" class="workspace-grid" aria-label="新建任务">
-        <div class="card-panel" style="grid-column:1/-1">
-          <label for="asrProvider">语音转写服务</label>
-          <select id="asrProvider" class="form-input"><option value="">服务器默认服务</option></select>
-          <p class="input-hint">音频仅发送给所选服务。Qwen 付费转写可授权失败后使用离线 Whisper 兜底，字幕时间段由离线 Whisper 提供；SenseVoice 仅纯文本。</p>
-          <details id="asrSettings" class="asr-settings">
-            <summary>配置转写服务 / API Key</summary>
-            <form id="asrSettingsForm" autocomplete="off">
-              <p class="input-hint">配置仅供当前账号使用。保存后可切换服务；已排队任务和重试任务继续使用原服务。</p>
-              <div class="form-group">
-                <label for="asrSettingsProvider">要配置的服务</label>
-                <select id="asrSettingsProvider" class="form-input">
-                  <option value="siliconflow">硅基流动 SenseVoiceSmall（免费纯文本）</option>
-                  <option value="siliconflow_qwen">硅基流动 Qwen3-ASR（付费，离线时间戳）</option>
-                  <option value="cloudflare">Cloudflare Whisper（时间戳）</option>
-                  <option value="groq">Groq Whisper（时间戳）</option>
-                  <option value="faster_whisper">离线 Whisper（时间戳）</option>
-                </select>
-              </div>
-              <p id="asrSettingsHelp" class="input-hint"></p>
-              <p id="asrSettingsSource" class="input-hint"></p>
-              <div id="asrAccountGroup" class="form-group" hidden>
-                <label for="asrAccountId">Cloudflare Account ID</label>
-                <input id="asrAccountId" class="form-input" type="text" maxlength="32" autocomplete="off" spellcheck="false" placeholder="32 位账号 ID" />
-              </div>
-              <div id="asrSecretGroup" class="form-group">
-                <label id="asrSecretLabel" for="asrApiKey">API Key</label>
-                <input id="asrApiKey" class="form-input" type="password" maxlength="4096" autocomplete="new-password" spellcheck="false" placeholder="填写服务商密钥" />
-                <p class="input-hint">密钥不会回显。留空保留已保存的密钥；更换密钥请重新填写。</p>
-              </div>
-              <label id="asrFreeGroup" class="asr-check" hidden><input id="asrFreeConfirmed" type="checkbox" /> 我已确认此 Groq 账号使用免费计划，未启用付费计费</label>
-              <div id="asrPaidGroup" hidden>
-                <label class="asr-check"><input id="asrPaidAuthorized" type="checkbox" /> 授权调用付费 Qwen3-ASR（当前 ¥0.00022/秒，按片段计费；不能保证代金券适用）</label>
-                <label class="asr-check"><input id="asrFallbackAuthorized" type="checkbox" /> 失败后自动保留离线 Whisper 结果，停止本任务后续付费请求</label>
-              </div>
-              <div class="form-group">
-                <label for="asrTimeout">单次转写超时（秒）</label>
-                <input id="asrTimeout" class="form-input" type="number" min="5" max="600" value="180" required />
-              </div>
-              <label class="asr-check"><input id="asrMakeDefault" type="checkbox" checked /> 设为我的默认服务（用于新任务）</label>
-              <div class="asr-settings-actions">
-                <button id="asrSave" class="btn" type="submit">保存并应用</button>
-                <button id="asrCheck" class="btn btn-secondary" type="button">检查已保存配置</button>
-                <button id="asrClear" class="btn btn-secondary" type="button">清除本账号配置</button>
-              </div>
-              <p id="asrSettingsStatus" class="input-hint" role="status" aria-live="polite"></p>
-            </form>
-          </details>
-        </div>
         <!-- 上传卡片 -->
         <div class="card-panel">
           <div class="card-header">
-            <div class="card-title"><span>📁</span> 本地视频/音频分析</div>
-            <span class="badge badge-accent">本地加速</span>
+            <div class="card-title"><svg class="ui-icon" aria-hidden="true"><use href="#icon-upload"/></svg> 上传本地文件</div>
+            <span class="badge badge-accent">文件导入</span>
           </div>
 
           <form id="uploadForm">
             <label class="drop-zone" for="mediaFile" id="dropZone">
-              <input id="mediaFile" name="file" type="file" accept="audio/*,video/*" style="display: none;" />
+              <input id="mediaFile" name="file" type="file" accept="audio/*,video/*" class="file-input-accessible" />
               <div class="drop-icon">
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
                   stroke-linecap="round" stroke-linejoin="round">
@@ -269,15 +152,15 @@
         <!-- 链接解析卡片 -->
         <div class="card-panel">
           <div class="card-header">
-            <div class="card-title"><span>🔗</span> 在线链接抓取</div>
-            <span class="badge badge-accent">多平台</span>
+            <div class="card-title"><svg class="ui-icon" aria-hidden="true"><use href="#icon-link"/></svg> 粘贴视频链接</div>
+            <span class="badge badge-accent">链接导入</span>
           </div>
 
           <form id="linkForm">
             <div class="form-group">
-              <label class="form-label" for="videoUrl">视频/网络链接（支持直接粘贴分享文案）</label>
-              <input id="videoUrl" type="text" class="form-input" placeholder="粘贴抖音/B站/快手/小红书分享文案，或干净链接均可" />
-              <p class="form-hint">支持形如「复制打开抖音，看看【作者】《标题》… https://…」的分享文案，系统会自动提取链接与标题。</p>
+              <label class="form-label" for="videoUrl">视频链接或分享文案</label>
+              <input id="videoUrl" type="text" class="form-input" placeholder="粘贴 https://… 或平台分享文案" />
+              <p class="form-hint">支持直接粘贴分享文案，自动提取视频链接与标题。</p>
               <div id="linkPreview" class="link-preview hidden">
                 <span id="linkPreviewBadge" class="platform-badge"></span>
                 <div class="link-preview-body">
@@ -309,23 +192,147 @@
           </form>
         </div>
 
+              <details class="card-panel asr-options"><summary>转写服务 <span id="asrSelectionStatus">读取配置中</span></summary><div class="asr-options-body">
+          <label for="asrProvider">语音转写服务</label>
+          <select id="asrProvider" class="form-input"><option value="">服务器默认服务</option></select>
+          <p id="asrProviderIssue" class="input-hint" role="status" hidden></p>
+          <p class="input-hint">音频仅发送给所选服务。Qwen 付费转写可授权失败后使用离线 Whisper 兜底，字幕时间段由离线 Whisper 提供；SenseVoice 仅纯文本。</p>
+          <details id="asrSettings" class="asr-settings">
+            <summary>配置转写服务 / API Key</summary>
+            <form id="asrSettingsForm" autocomplete="off">
+              <p class="input-hint">配置仅供当前账号使用。链接和文件任务共用上方选中的转写服务。</p>
+              <div class="form-group">
+                <label for="asrSettingsProvider">要配置的服务</label>
+                <select id="asrSettingsProvider" class="form-input">
+                  <option value="siliconflow">硅基流动 SenseVoiceSmall（免费纯文本）</option>
+                  <option value="siliconflow_qwen">硅基流动 Qwen3-ASR（付费，离线时间戳）</option>
+                  <option value="cloudflare">Cloudflare Whisper（时间戳）</option>
+                  <option value="groq">Groq Whisper（时间戳）</option>
+                  <option value="faster_whisper">离线 Whisper（时间戳）</option>
+                </select>
+              </div>
+              <p id="asrSettingsHelp" class="input-hint"></p>
+              <p id="asrSettingsSource" class="input-hint"></p>
+              <div id="asrAccountGroup" class="form-group" hidden>
+                <label for="asrAccountId">Cloudflare Account ID</label>
+                <input id="asrAccountId" class="form-input" type="text" maxlength="32" autocomplete="off" spellcheck="false" placeholder="32 位账号 ID" />
+              </div>
+              <div id="asrSecretGroup" class="form-group">
+                <label id="asrSecretLabel" for="asrApiKey">API Key</label>
+                <input id="asrApiKey" class="form-input" type="password" maxlength="4096" autocomplete="new-password" spellcheck="false" placeholder="填写服务商密钥" />
+                <p class="input-hint">密钥不会回显。留空保留已保存的密钥；更换密钥请重新填写。</p>
+              </div>
+              <label id="asrFreeGroup" class="asr-check" hidden><input id="asrFreeConfirmed" type="checkbox" /> 我已确认此 Groq 账号使用免费计划，未启用付费计费</label>
+              <div id="asrPaidGroup" hidden>
+                <label class="asr-check"><input id="asrPaidAuthorized" type="checkbox" /> 授权调用付费 Qwen3-ASR（当前 ¥0.00022/秒，按片段计费；不能保证代金券适用）</label>
+                <label class="asr-check"><input id="asrFallbackAuthorized" type="checkbox" /> 失败后自动保留离线 Whisper 结果，停止本任务后续付费请求</label>
+              </div>
+              <div class="form-group">
+                <label for="asrTimeout">单次转写超时（秒）</label>
+                <input id="asrTimeout" class="form-input" type="number" min="5" max="600" value="180" required />
+              </div>
+              <label class="asr-check"><input id="asrMakeDefault" type="checkbox" checked /> 设为我的默认服务（用于新任务）</label>
+              <div class="asr-settings-actions">
+                <button id="asrSave" class="btn" type="submit">保存并应用</button>
+                <button id="asrCheck" class="btn btn-secondary" type="button">检查已保存配置</button>
+                <button id="asrClear" class="btn btn-secondary" type="button">清除本账号配置</button>
+              </div>
+              <p id="asrSettingsStatus" class="input-hint" role="status" aria-live="polite"></p>
+            </form>
+          </details>
+        </div></details>
+
+        <div class="platform-showcase" aria-labelledby="supportedPlatformsTitle">
+          <h2 id="supportedPlatformsTitle" class="platform-showcase-title">支持平台</h2>
+          <ul class="platform-showcase-list" role="list">
+            <li class="platform-showcase-item">
+              <img src="/static/assets/platforms/douyin.ico" width="36" height="36" alt="" />
+              <span>抖音</span>
+            </li>
+            <li class="platform-showcase-item">
+              <img src="/static/assets/platforms/bilibili.ico" width="36" height="36" alt="" />
+              <span>哔哩哔哩</span>
+            </li>
+            <li class="platform-showcase-item">
+              <img src="/static/assets/platforms/kuaishou.ico" width="36" height="36" alt="" />
+              <span>快手</span>
+            </li>
+            <li class="platform-showcase-item">
+              <img src="/static/assets/platforms/xiaohongshu.png" width="36" height="36" alt="" />
+              <span>小红书</span>
+            </li>
+          </ul>
+        </div>
+
       </section>
 
+      <section id="queueDashboard" aria-labelledby="queueTitle">
+        <header class="queue-heading">
+          <div><p class="queue-eyebrow">LIBRARY</p><h2 id="queueTitle">我的资料</h2></div>
+          <div class="queue-heading-actions">
+            <span id="queueConnection" class="queue-connection">正在连接</span>
+            <button id="queueRefresh" type="button" class="queue-icon-button" title="刷新任务队列" aria-label="刷新任务队列">&#8635;</button>
+            <a href="#workspace" class="btn btn-secondary queue-compose-link">＋ 新建任务</a>
+          </div>
+        </header>
+        <div class="queue-metrics" aria-label="我的任务统计">
+          <div><span>处理中</span><strong id="queueRunningCount">-</strong></div>
+          <div><span>排队中</span><strong id="queueWaitingCount">-</strong></div>
+          <div><span>已完成</span><strong id="queueDoneCount">-</strong></div>
+          <div><span>失败</span><strong id="queueFailedCount">-</strong></div>
+        </div>
+        <details class="queue-pool"><summary>处理服务与并发状态 <span>查看运行详情</span></summary>
+          <div class="queue-pool-heading">
+            <h2>执行线程池</h2>
+            <span id="queueEngine" class="queue-engine">云端转写</span>
+          </div>
+          <dl class="queue-pool-config">
+            <div><dt>核心并发</dt><dd id="poolCore">-</dd></div>
+            <div><dt>最大并发</dt><dd id="poolMax">-</dd></div>
+            <div><dt>执行中</dt><dd id="poolActive">-</dd></div>
+            <div><dt>等待队列</dt><dd id="poolWaiting">-</dd></div>
+            <div><dt>全局转写并发</dt><dd id="poolAsr">-</dd></div>
+          </dl>
+          <div class="queue-pool-visual">
+            <div id="poolSlots" class="queue-pool-slots" aria-label="执行槽位"></div>
+            <div class="queue-buffer"><span>等待队列</span><progress id="poolBuffer" max="1" value="0" aria-label="等待队列占用"></progress><span id="poolBufferLabel">-</span></div>
+          </div>
+        </details>
+        <div class="queue-toolbar">
+          <div id="queueFilters" class="queue-filters" role="tablist" aria-label="任务状态筛选">
+            <button type="button" role="tab" data-queue-filter="all" aria-selected="true">全部</button>
+            <button type="button" role="tab" data-queue-filter="running" aria-selected="false">处理中</button>
+            <button type="button" role="tab" data-queue-filter="queued" aria-selected="false">排队中</button>
+            <button type="button" role="tab" data-queue-filter="succeeded" aria-selected="false">已完成</button>
+            <button type="button" role="tab" data-queue-filter="failed" aria-selected="false">失败</button>
+          </div>
+          <form id="queueSearchForm" class="queue-search-form" role="search" autocomplete="off">
+            <input id="queueSearch" name="task-filter-query" class="form-input queue-search" type="search" aria-label="搜索任务" placeholder="搜索标题或链接" autocomplete="off" data-lpignore="true" data-1p-ignore />
+          </form>
+        </div>
+        <p id="queueNotice" class="queue-notice" role="status" aria-live="polite" hidden></p>
+        <div id="queueTaskList" class="queue-task-list" role="tabpanel" aria-label="任务列表"><div class="queue-empty">正在加载任务…</div></div>
+        <div class="queue-pagination">
+          <span id="queuePageLabel">-</span>
+          <div>
+            <button id="queuePrevious" class="queue-icon-button" type="button" title="上一页" aria-label="上一页" disabled>&#8592;</button>
+            <span id="queuePageNumber">1 / 1</span>
+            <button id="queueNext" class="queue-icon-button" type="button" title="下一页" aria-label="下一页" disabled>&#8594;</button>
+          </div>
+        </div>
+      </section>
+
+
       <header id="taskDetailHeader" class="task-detail-header" hidden>
-        <a href="/" id="backToQueue" class="task-back-link">&#8592; 任务队列</a>
-        <p class="queue-eyebrow">VIDEO / 视频详情</p>
+        <a href="/" id="backToQueue" class="task-back-link">&#8592; 返回我的资料</a>
+        <p class="queue-eyebrow">READING ROOM</p>
         <h1 id="taskDetailTitle">正在加载任务…</h1>
         <p id="taskDetailMeta" class="task-detail-meta"></p>
         <p id="taskDetailNotice" class="queue-notice" role="status" hidden></p>
       </header>
 
       <!-- 任务进度与状态追踪卡片 -->
-      <section class="card-panel" data-task-detail>
-        <div class="card-header">
-          <div class="card-title"><span>⚡</span> 任务实时状态</div>
-          <span id="taskStatusBadge" class="badge badge-accent">待命</span>
-        </div>
-
+      <details class="card-panel task-progress-panel" data-task-detail><summary><svg class="ui-icon" aria-hidden="true"><use href="#icon-activity"/></svg> 处理进度与任务信息 <span id="taskStatusBadge" class="badge badge-accent">待命</span></summary>
         <div class="meta-grid">
           <div><span class="meta-label">任务 ID:</span> <span id="taskId" class="mono meta-value">-</span></div>
           <div><span class="meta-label">来源:</span> <span id="taskSource" class="meta-value">-</span></div>
@@ -358,10 +365,19 @@
             <span id="timingSpeed" class="timing-value">-</span>
           </div>
         </div>
-      </section>
+      </details>
 
+      <div class="reader-pane-tabs" role="tablist" aria-label="阅读与问答">
+        <button type="button" id="readerReadingTab" role="tab" aria-selected="true" aria-controls="readerContent">阅读内容</button>
+        <button type="button" id="readerChatTab" role="tab" aria-selected="false" aria-controls="agent">AI 问答</button>
+      </div>
       <!-- 媒体播放与分析结果 -->
-      <section class="card-panel" data-task-detail>
+      <section id="readerContent" class="card-panel result-panel" data-task-detail>
+        <p id="contentSourceNotice" class="queue-notice" role="note" hidden></p>
+        <details id="imageSourcePanel" class="image-source-panel" hidden>
+          <summary id="imageSourceSummary">查看原图</summary>
+          <div id="imageSourceList" class="image-source-list"></div>
+        </details>
         <!-- 视频/音频播放器 (按需显示) -->
         <div id="mediaPanel" class="media-panel" hidden>
           <video id="mediaVideo" class="media-player" controls preload="metadata" hidden></video>
@@ -384,14 +400,14 @@
             <button class="tab-btn" data-target="rawOutput" type="button" role="tab">JSON 原文</button>
           </div>
           <div class="result-bar-actions">
-            <label class="regeneration-mode-label">重新生成
+            <div class="regeneration-controls"><label class="regeneration-mode-label">生成分析
               <select id="regenerateMode" aria-label="重新生成的分析模式"><option value="summary">视频总结</option><option value="interview">面经提取</option></select>
             </label>
-            <button id="regenerateBtn" class="mini-btn result-action" type="button" disabled title="复用完整逐字稿，跳过下载和转写">复用逐字稿生成</button>
-            <span id="taskUsedBadge" class="task-used-badge" role="status" hidden>已使用</span>
+            <button id="regenerateBtn" class="mini-btn result-action" type="button" disabled title="复用完整逐字稿，跳过下载和转写">重新生成</button></div>
+            <div class="reading-controls"><span id="taskUsedBadge" class="task-used-badge" role="status" hidden>已使用</span>
             <button id="copyPanelBtn" class="mini-btn result-action" type="button" title="复制当前视图的完整内容">复制</button>
             <button id="expandPanelBtn" class="mini-btn result-action" type="button" title="展开 / 收起完整内容"
-              aria-pressed="false">展开全文</button>
+              aria-pressed="false">展开全文</button></div>
           </div>
         </div>
         <p id="copyActionMessage" class="copy-action-message" role="status" aria-live="polite" hidden></p>
@@ -399,10 +415,10 @@
         <!-- 输出显示框 -->
         <div id="summaryOutput" class="output-box is-prose" role="tabpanel">等待分析任务完成后显示结果...</div>
         <div id="transcriptToolbar" class="transcript-toolbar" hidden>
-          <span class="transcript-toolbar-hint">按时间段整理，点击时间可快速定位内容</span>
+          <span class="transcript-toolbar-hint">按时间分段 · 点击时间定位播放</span>
           <div class="transcript-toolbar-actions">
             <span id="transcriptCopyStatus" class="transcript-copy-status" aria-live="polite"></span>
-            <button id="copyTranscriptBtn" class="btn btn-secondary transcript-copy-btn" type="button" title="复制带时间戳的完整逐字稿">复制全文</button>
+            <button id="copyTranscriptBtn" class="btn btn-secondary transcript-copy-btn" type="button" title="复制完整逐字稿">复制全文</button>
           </div>
         </div>
         <div id="transcriptOutput" class="output-box transcript-output" style="display: none;" role="tabpanel">暂无逐字稿</div>
@@ -414,13 +430,13 @@
       <section id="agent" class="card-panel agent-chat-card">
         <div class="agent-chat-header">
           <div class="card-title">
-            <span>🤖</span> VideoInsight AI Agent 助手v4.0
+            <svg class="ui-icon" aria-hidden="true"><use href="#icon-spark"/></svg> AI 问答
           </div>
           <div class="agent-chat-actions" style="display:flex;align-items:center;gap:8px;">
             <span id="agentContext" class="badge badge-muted">未选择任务</span>
             <button id="newChatBtn" class="btn btn-secondary" type="button"
               style="padding:6px 12px;font-size:12px;"
-              title="清空当前展示的会话，开始一段新对话（不会删除任何历史任务）">＋ 新建干净对话</button>
+              title="开始一段新对话">新对话</button>
           </div>
         </div>
 
@@ -430,25 +446,23 @@
           <div class="chat-bubble agent">
             <div class="chat-avatar">AI</div>
             <div class="chat-content">
-              你好！我是你的视频分析 Agent 🤖<br />
-              完成一次分析后（上传文件或提交链接），你就可以针对该视频的转写稿向我提问：分段总结、提取关键观点、整理面试问答都可以。<br />
-              <strong>开始对话前，请先到左侧「⚙️ 模型设置」配置你自己的模型 API Key</strong>——这是对话正常工作的前提。
+              读到有疑问的地方，随时问我。<br />回答会结合本片原文，并提供可展开的引用。<br /><a href="#settings">配置模型</a>后即可开始。
             </div>
           </div>
         </div>
 
         <!-- 快捷 Prompt 快捷选择 -->
         <div class="prompt-chips" id="promptChips">
-          <button class="chip-btn" type="button" onclick="sendPrompt('总结此视频的核心观点')">💡 总结核心观点</button>
-          <button class="chip-btn" type="button" onclick="sendPrompt('生成分阶段时间轴大纲')">⏱️ 生成时间轴大纲</button>
-          <button class="chip-btn" type="button" onclick="sendPrompt('整理成 3 道面试问答题')">📝 整理成面试题</button>
-          <button class="chip-btn" type="button" onclick="sendPrompt('视频中提到了哪些关键工具？')">❓ 提到了哪些工具？</button>
+          <button class="chip-btn" type="button" onclick="sendPrompt('总结此视频的核心观点')">总结核心观点</button>
+          <button class="chip-btn" type="button" onclick="sendPrompt('生成分阶段时间轴大纲')">梳理内容大纲</button>
+          <button class="chip-btn" type="button" onclick="sendPrompt('整理成 3 道面试问答题')">整理成问答</button>
+          <button class="chip-btn" type="button" onclick="sendPrompt('视频中提到了哪些关键工具？')">提取关键工具</button>
         </div>
 
         <label class="retrieval-toggle"><input id="retrievalEnabled" type="checkbox" checked /> 按问题检索原文并显示引用</label>
         <!-- 输入框 -->
         <div class="chat-input-bar">
-          <input id="chatInput" type="text" class="chat-input" placeholder="输入关于视频的问题 (如：总结第三部分内容)..." />
+          <input id="chatInput" type="text" class="chat-input" placeholder="关于这个视频，你想了解什么？" />
           <button id="sendChatBtn" class="btn btn-agent" type="button">发送</button>
         </div>
       </section>
@@ -456,7 +470,7 @@
       <!-- ================= 4. COOKIES 授权 (对应侧边栏 #cookies 锚点) ================= -->
       <section id="cookies" class="card-panel">
         <div class="card-header">
-          <div class="card-title"><span>🔑</span> Cookies 授权</div>
+          <div class="card-title"><svg class="ui-icon" aria-hidden="true"><use href="#icon-key"/></svg> Cookies 授权</div>
           <span id="cookieState" class="badge badge-muted">检查中...</span>
         </div>
 
@@ -531,7 +545,7 @@
       <!-- ================= 5. 模型设置 (用户自备 LLM / API Key) ================= -->
       <section id="settings" class="card-panel">
         <div class="card-header">
-          <div class="card-title"><span>⚙️</span> 模型设置</div>
+          <div class="card-title"><svg class="ui-icon" aria-hidden="true"><use href="#icon-settings"/></svg> 模型设置</div>
           <span id="modelState" class="badge badge-muted">未配置</span>
         </div>
 
@@ -542,16 +556,17 @@
         <div class="privacy-tip">
           <div class="privacy-tip-icon">🔒</div>
           <div class="privacy-tip-body">
-            <strong>你的 Key 是安全的</strong>
+            <strong>API Key 的保存方式</strong>
             <ul>
-              <li>Key 保存在当前浏览器，可随时清除。启用账号登录时按账号保存，退出登录会清除该账号的 Key。</li>
-              <li>使用时仅作为一次性请求参数发送给本项目服务，用于调用<strong>你指定的模型接口</strong>，服务端<strong>不会存储、不会记录、不会上传到任何第三方</strong>。</li>
-              <li>你可以随时清除 Key；清除后逐字稿提取仍可正常使用。</li>
+              <li>保存后，Key 加密存入服务器数据库，并按账号隔离。同一账号在其他设备登录后可加载配置，Key 不会回显到页面。</li>
+              <li>本服务使用 Key 调用你指定的模型接口。切换服务商或地址时，请重新填写 Key；新 Key 不会保存在浏览器中。</li>
+              <li>退出登录会清空页面中的密钥，不会删除已保存配置。「清除」会移除当前身份保存的配置；逐字稿提取仍可使用。</li>
             </ul>
           </div>
         </div>
 
         <div class="cookie-box">
+          <p id="modelStorageStatus" class="form-hint model-storage-status" role="status" aria-live="polite"></p>
           <div class="form-group">
             <label class="form-label" for="llmProvider">模型服务商</label>
             <select id="llmProvider" class="form-select">
@@ -578,24 +593,32 @@
           </div>
 
           <div class="form-group">
-            <label class="form-label" for="llmModel">模型 ID</label>
-            <input id="llmModel" type="text" class="form-input" placeholder="deepseek-flash" list="llmModelSuggestions" />
-            <datalist id="llmModelSuggestions">
-              <option value="deepseek-flash"></option>
-              <option value="deepseek-pro"></option>
-              <option value="deepseek-v4-flash"></option>
-              <option value="deepseek-v4-pro"></option>
-            </datalist>
+            <div class="model-list-heading">
+              <label class="form-label" for="llmModelSelect">接口模型列表</label>
+              <button id="refreshModelList" class="btn btn-secondary" type="button">拉取模型列表</button>
+            </div>
+            <select id="llmModelSelect" class="form-select" aria-describedby="modelListStatus" disabled>
+              <option value="">暂无模型列表，可手动填写下方 ID</option>
+            </select>
+            <p id="modelListStatus" class="form-hint" role="status" aria-live="polite">填写 Key 或使用已保存配置后，可拉取接口模型列表。</p>
+          </div>
+
+          <div class="form-group">
+            <label class="form-label" for="llmModel">模型 ID（也可手动填写）</label>
+            <input id="llmModel" type="text" class="form-input" placeholder="deepseek-flash" />
+            <p class="form-hint">列表选择会填入模型 ID。接口不支持模型列表时，可直接填写服务商提供的 ID。</p>
           </div>
 
           <div class="form-group">
             <label class="form-label" for="llmApiKey">API Key</label>
             <input id="llmApiKey" type="password" class="form-input" placeholder="sk-..." autocomplete="off" />
+            <p class="form-hint">已保存的 Key 不会回显。同一服务商和地址下，留空可保留原密钥；填写新 Key 后保存即可替换。</p>
           </div>
 
           <div class="flex-between">
             <span id="modelMessage" class="cookie-message"></span>
             <div style="display: flex; gap: 10px;">
+              <button id="migrateModelConfig" class="btn btn-secondary" type="button" hidden>迁移旧配置</button>
               <button id="testModelConfig" class="btn btn-secondary" type="button">测试连接</button>
               <button id="clearModelConfig" class="btn btn-secondary" type="button">清除</button>
               <button id="saveModelConfig" class="btn" type="button">保存配置</button>
@@ -606,7 +629,7 @@
 
       <section id="auth" class="card-panel" hidden>
         <div class="card-header">
-          <div class="card-title"><span>🔑</span> 访问令牌</div>
+          <div class="card-title"><svg class="ui-icon" aria-hidden="true"><use href="#icon-key"/></svg> 访问令牌</div>
           <span id="authState" class="badge badge-muted">未验证</span>
         </div>
 
@@ -635,13 +658,17 @@
   </div>
 
   <script src="/static/comment-utils.js?v=20261105"></script>
-  <script src="/static/queue.js?v=20261127-multi-asr1"></script>
+  <script src="/static/comment-login.js?v=20261201-task-comments2"></script>
+  <script src="/static/task-comments.js?v=20261201-task-comments2"></script>
+  <script src="/static/queue.js?v=20261201-image-post1"></script>
   <script src="/static/local-login.js?v=20261116-helper101"></script>
   <script src="/static/client-identity.js?v=20261127"></script>
   <script src="/static/resumable-upload.js?v=20261126-upload1"></script>
-  <script src="/static/asr-settings.js?v=20261127-paid1"></script>
+  <script src="/static/asr-settings.js?v=20261201-shared-asr"></script>
   <script src="/static/evidence.js?v=20261128"></script>
-  <script src="/static/app.js?v=20261128-retrieval1"></script>
+  <script src="/static/transcript.js?v=20261201-image-post1"></script>
+  <script src="/static/app.js?v=20261201-task-comments2"></script>
+  <script src="/static/workspace.js?v=20261130-workspace2"></script>
 </body>
 
 </html>

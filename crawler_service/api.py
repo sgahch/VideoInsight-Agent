@@ -18,17 +18,24 @@ from pydantic import BaseModel, Field
 from crawler_service.runtime import PROJECT_ROOT, runtime_status, state_dir
 from crawler_service.store import CommentScope, CommentSort, PLATFORMS, Store
 from crawler_service.cookie_storage import cookie_path
+from crawler_service.engines import WORKER_STATES, configured_bili_engine, engine_for_platform
+from crawler_service.store import platform_for_url
+from crawler_service.credentials import CredentialStore, service_owner, cookie_expiry
+from crawler_service.exports import ExportFormat, export_response
 
 STATE = state_dir()
 store = Store(STATE / "comments.db")
 pool = ThreadPoolExecutor(max_workers=1)
 lock = threading.RLock()
 scheduled: set[str] = set()
+executing: set[str] = set()
+retry_requested: set[str] = set()
 processes: dict[str, subprocess.Popen] = {}
 
 
 @asynccontextmanager
 async def lifespan(_):
+    configured_bili_engine()
     store.recover()
     yield
     with lock:
@@ -75,10 +82,12 @@ def stop_process(process):
 def execute(job_id: str):
     try:
         with lock:
+            executing.add(job_id)
             job = store.job(job_id)
-            if job["status"] != "queued":
+            if not job or job.get("source") == "local-browser" or job["status"] != "queued":
                 return
-            store.status(job_id, "running", "正在逐页抓取一级评论和子评论。")
+            if not store.status(job_id, "running", "正在逐页抓取一级评论和子评论。", expected=("queued",)):
+                return
             options = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if sys.platform == "win32" else {"start_new_session": True}
             env = {**os.environ, "COMMENT_CRAWLER_STATE": str(STATE)}
             process = subprocess.Popen([sys.executable, "-m", "crawler_service.worker", job_id],
@@ -88,16 +97,29 @@ def execute(job_id: str):
         code = process.wait()
         job = store.job(job_id)
         if job["status"] == "running":
-            store.status(job_id, "partial" if job["total"] else "failed", f"抓取进程已中断（退出码 {code}），可点击继续。")
+            store.status(job_id, "partial" if job["total"] else "failed", f"抓取进程已中断（退出码 {code}），可点击继续。", expected=("running",))
     except Exception as exc:
         job = store.job(job_id)
         if job and job["status"] == "running":
             store.status(job_id, "partial" if job["total"] else "failed",
-                         f"无法启动抓取进程（{type(exc).__name__}），请检查 MediaCrawler 运行环境后继续。")
+                         f"无法启动抓取进程（{type(exc).__name__}），请检查该任务引擎的运行环境后继续。", expected=("running",))
     finally:
         with lock:
             processes.pop(job_id, None)
             scheduled.discard(job_id)
+            executing.discard(job_id)
+            if job_id in retry_requested:
+                retry_requested.discard(job_id)
+                job = store.job(job_id)
+                if job and queue_retry(job):
+                    schedule(job_id)
+
+
+def queue_retry(job: dict) -> bool:
+    report = job.get("crawl_report") or {}
+    rescan = (job["engine"] == "bilibili_api" and report.get("roots_end")
+              and report.get("displayed_gap") not in (None, 0) and not report.get("error_kind"))
+    return store.requeue(job["id"], rescan=bool(rescan))
 
 
 def schedule(job_id: str):
@@ -114,6 +136,7 @@ class Start(BaseModel):
 
 class Cookies(BaseModel):
     content: str = Field(max_length=200000)
+    expires_at: float | None = Field(default=None, gt=0)
 
 
 class BrowserImport(BaseModel):
@@ -123,12 +146,20 @@ class BrowserImport(BaseModel):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "platforms": PLATFORMS, "runtime": runtime_status(), "account_cookies": True}
+    return {"status": "ok", "platforms": PLATFORMS, "runtime": runtime_status(), "account_cookies": True, "credential_database": True}
 
 
 @app.get("/platforms")
 def platforms(owner: str = ""):
-    return [{"id": platform, "name": name, "cookies_configured": cookie_path(STATE, platform, owner).exists()} for platform, name in PLATFORMS.items()]
+    rows = []
+    for platform, name in PLATFORMS.items():
+        row = {"id": platform, "name": name, "cookies_configured": cookie_path(STATE, platform, owner).exists()}
+        if platform == "dy":
+            meta = CredentialStore(STATE / "comments.db").public(service_owner(owner), platform)
+            if meta["stored"]:
+                row.update(cookies_configured=meta["status"] == "active", authorization_status=meta["status"], expires_at=meta["expires_at"], storage="database")
+        rows.append(row)
+    return rows
 
 
 @app.put("/platforms/{platform}/cookies")
@@ -136,6 +167,7 @@ def save_cookies(platform: str, payload: Cookies, owner: str = ""):
     if platform not in PLATFORMS:
         raise HTTPException(404)
     text = payload.content.strip()
+    expires_at = payload.expires_at
     if text.startswith("{") or text.startswith("["):
         try:
             data = json.loads(text)
@@ -146,6 +178,8 @@ def save_cookies(platform: str, payload: Cookies, owner: str = ""):
             else:
                 domain = {"dy": "douyin.com", "ks": "kuaishou.com", "bili": "bilibili.com", "xhs": "xiaohongshu.com"}[platform]
                 text = "; ".join(f"{r['name']}={r['value']}" for r in data if isinstance(r, dict) and r.get("name") and (not r.get("domain") or str(r["domain"]).lstrip(".") == domain or str(r["domain"]).endswith("." + domain)))
+                if platform == "dy" and expires_at is None:
+                    expires_at = cookie_expiry(data)
         except (ValueError, KeyError, TypeError):
             raise HTTPException(400, "Cookies JSON 格式无效。")
     elif "\t" in text:
@@ -156,6 +190,9 @@ def save_cookies(platform: str, payload: Cookies, owner: str = ""):
         text = text.split(":", 1)[1].strip()
     if not text or "=" not in text or any(c in text for c in ("\r", "\n", "\x00")):
         raise HTTPException(400, "请导入 Cookie 请求头、Netscape 文件或浏览器导出的 JSON。")
+    if platform == "dy":
+        CredentialStore(STATE / "comments.db").save(service_owner(owner), platform, text, expires_at=expires_at)
+        return {"saved": True, "storage": "database"}
     path = cookie_path(STATE, platform, owner)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     temporary = path.with_suffix(".tmp-" + secrets.token_hex(8))
@@ -169,6 +206,8 @@ def save_cookies(platform: str, payload: Cookies, owner: str = ""):
 def delete_cookies(platform: str, owner: str = ""):
     if platform not in PLATFORMS:
         raise HTTPException(404)
+    if platform == "dy":
+        CredentialStore(STATE / "comments.db").revoke(service_owner(owner), platform)
     cookie_path(STATE, platform, owner).unlink(missing_ok=True)
     return {"deleted": True}
 
@@ -176,7 +215,7 @@ def delete_cookies(platform: str, owner: str = ""):
 @app.post("/jobs", status_code=202)
 def start(payload: Start):
     try:
-        job = store.create(payload.owner, payload.url)
+        job = store.create(payload.owner, payload.url, engine=engine_for_platform(platform_for_url(payload.url)))
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     schedule(job["id"])
@@ -209,10 +248,13 @@ def retry(job_id: str, owner: str):
         job = owned(job_id, owner)
         if job.get("source") == "local-browser":
             raise HTTPException(400, "本机采集任务请在本机续抓后重新导入 snapshot.json。")
-        if job_id in scheduled or job["status"] in {"queued", "running", "completed"}:
+        if job["status"] in {"queued", "running", "completed"}:
             return job
-        store.status(job_id, "queued", "从已保存的翻页位置继续。")
-        schedule(job_id)
+        if job_id in executing:
+            retry_requested.add(job_id)
+            store.status(job_id, job["status"], "已登记继续请求，等待前一抓取进程退出后重新入队。", expected=(job["status"],))
+        elif queue_retry(job) and job_id not in scheduled:
+            schedule(job_id)
     return owned(job_id, owner)
 
 
@@ -220,6 +262,7 @@ def retry(job_id: str, owner: str):
 def cancel(job_id: str, owner: str):
     with lock:
         owned(job_id, owner)
+        retry_requested.discard(job_id)
         store.status(job_id, "cancelled", "已停止，已保存的评论仍可浏览和导出。")
         process = processes.get(job_id)
         if process and process.poll() is None:
@@ -243,14 +286,13 @@ def comments(job_id: str, owner: str, offset: int = 0, limit: int = 100,
 @app.get("/jobs/{job_id}/export")
 def export(job_id: str, owner: str, sort: CommentSort = "collected", scope: CommentScope = "all",
            root_id: str | None = Query(default=None, min_length=1, max_length=200),
-           top: int | None = Query(default=None, ge=1, le=1000)):
-    owned(job_id, owner)
+           top: int | None = Query(default=None, ge=1, le=1000), format: ExportFormat = "jsonl"):
+    job = owned(job_id, owner)
 
     def lines():
         offset = 0
         while rows := store.comments(job_id, offset, 500, sort=sort, scope=scope, root_id=root_id, top=top):
-            for row in rows:
-                yield json.dumps(row, ensure_ascii=False) + "\n"
+            yield from rows
             offset += len(rows)
 
-    return StreamingResponse(lines(), media_type="application/x-ndjson", headers={"Content-Disposition": f'attachment; filename="comments-{job_id}.jsonl"'})
+    return export_response(job, lines(), format)

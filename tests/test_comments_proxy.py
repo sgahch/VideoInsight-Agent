@@ -121,3 +121,39 @@ def test_filtered_export_forwards_owner_and_ranking_without_buffering(client,mon
     assert response.status_code==200 and response.text=='{"comment_id":"top"}\n'
     assert dict(captured[0].url.params)=={"owner":"mine","sort":"likes","scope":"roots","top":"10"}
     assert captured[0].headers["authorization"]=="Bearer private"
+
+
+@pytest.mark.parametrize("kind,mime", [
+    ("xlsx","application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+    ("csv","text/csv"), ("txt","text/plain"), ("json","application/json"),
+])
+def test_new_export_types_forward_binary_payload_and_download_headers(client, monkeypatch, kind, mime):
+    browser, _ = client
+    original_client = httpx.Client
+    captured = []
+    def respond(request):
+        captured.append(request)
+        return httpx.Response(200, content=b"PK\x00binary\xff\n", headers={"Content-Type":mime})
+    monkeypatch.setattr(proxy,"settings",Settings(comment_crawler_url="http://crawler:8090",comment_crawler_token="private"))
+    monkeypatch.setattr(proxy.httpx,"Client",lambda **kwargs: original_client(transport=httpx.MockTransport(respond),**kwargs))
+    response = browser.get("/comment-api/jobs/"+"a"*32+"/export",headers={"X-Client-Id":"mine"},params={"format":kind,"scope":"replies","root_id":"root"})
+    assert response.content == b"PK\x00binary\xff\n"
+    assert response.headers["content-type"].split(";")[0] == mime
+    assert response.headers["content-disposition"].endswith(f'.{kind}"')
+    assert dict(captured[0].url.params) == {"owner":"mine","sort":"collected","scope":"replies","root_id":"root","format":kind}
+
+
+def test_proxy_refuses_to_disguise_legacy_jsonl_as_excel(client, monkeypatch):
+    browser, _ = client
+    original_client = httpx.Client
+    monkeypatch.setattr(proxy,"settings",Settings(comment_crawler_url="http://crawler:8090",comment_crawler_token="private"))
+    monkeypatch.setattr(proxy.httpx,"Client",lambda **kwargs: original_client(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200,content=b'{}\n',headers={"Content-Type":"application/x-ndjson"})),**kwargs))
+    response = browser.get("/comment-api/jobs/"+"a"*32+"/export",params={"format":"xlsx"})
+    assert response.status_code == 503 and "重启" in response.json()["detail"]
+
+
+def test_proxy_rejects_unknown_export_format_before_contacting_service(client):
+    browser, calls = client
+    assert browser.get("/comment-api/jobs/"+"a"*32+"/export?format=exe").status_code == 422
+    assert calls == []

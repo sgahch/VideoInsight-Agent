@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import httpx
 import pytest
 
 from app.config import Settings
@@ -9,19 +10,65 @@ from app.adapters.downloader import is_kuaishou_url
 from app.adapters.downloader import KuaishouDownloader
 from app.adapters.downloader import normalize_url
 import app.adapters.downloader as downloader_module
+import app.media_urls as media_urls
 from app.adapters.downloader import _needs_fresh_cookies, _run_yt_dlp_with_cookie_recovery, cookie_storage_path, default_cookies_file, friendly_download_error, is_usable_cookies_file, normalize_url, resolve_cookies_file, resolve_douyin_short_url
 from app.errors import WorkflowError
 
 
 def test_normalize_markdown_link(monkeypatch) -> None:
-    import httpx
-
-    monkeypatch.setattr(downloader_module.httpx, "get", lambda *args, **kwargs: httpx.Response(
+    _mock_douyin_redirects(monkeypatch, lambda request: httpx.Response(
         302, headers={"location": "https://www.douyin.com/video/1234567890"},
     ))
     assert (
         normalize_url("[https://v.douyin.com/Ep5d4W3NEIU/](https://v.douyin.com/Ep5d4W3NEIU/)")
     ).startswith("https://www.douyin.com/video/")
+
+
+def _mock_douyin_redirects(monkeypatch, handler):
+    client = httpx.Client
+
+    def mock_client(**kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return client(**kwargs)
+
+    monkeypatch.setattr(media_urls.httpx, "Client", mock_client)
+
+
+def test_douyin_short_link_recovers_timeout_and_relative_redirect(monkeypatch):
+    from app.link_parser import parse_share_text
+
+    text = ('3.51 复制打开抖音，看看【P-P屁鸭鸭鸭的作品】“我可以在你的无视中 依然完整地 '
+            '安静地 坚定地存... https://v.douyin.com/8Kna83JfVf4/ P@K.Ji 01/12 Gvs:/ :4pm')
+    requests = []
+
+    def redirect(request):
+        requests.append(request.url.path)
+        if len(requests) == 1:
+            raise httpx.ReadTimeout("temporary timeout", request=request)
+        if len(requests) == 2:
+            return httpx.Response(302, headers={"location": "/next-code/"})
+        return httpx.Response(302, headers={
+            "location": "https://www.iesdouyin.com/share/video/7694210856855798757/",
+        })
+
+    _mock_douyin_redirects(monkeypatch, redirect)
+    assert normalize_url(parse_share_text(text).url) == "https://www.douyin.com/video/7694210856855798757"
+    assert requests == ["/8Kna83JfVf4", "/8Kna83JfVf4", "/next-code"]
+
+
+def test_douyin_short_link_rejects_non_work_destination_before_requesting_it(monkeypatch):
+    requests = []
+
+    def redirect(request):
+        requests.append(request.url.host)
+        return httpx.Response(302, headers={
+            "location": "https://life.scsjsd.com/falcon/poi_mwa/trade_detail",
+        })
+
+    _mock_douyin_redirects(monkeypatch, redirect)
+    with pytest.raises(WorkflowError, match="没有指向抖音作品"):
+        normalize_url("https://v.douyin.com/f3CK4rNiJuA")
+    assert requests == ["v.douyin.com"]
 
 
 def test_normalize_plain_url() -> None:

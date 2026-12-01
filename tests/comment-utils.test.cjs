@@ -3,6 +3,26 @@ const assert = require("node:assert/strict");
 require("../web/comment-utils.js");
 const {timestamp, flatten, select} = globalThis.CommentUtils;
 
+test("export format applies to full and filtered downloads without leaking page limits", () => {
+  const input = new URLSearchParams({sort:"likes",scope:"roots",top:"10",offset:"100",limit:"20"});
+  const links = globalThis.CommentUtils.exportLinks("a".repeat(32), "xlsx", input);
+  const full = new URL(links.all, "http://localhost");
+  const filtered = new URL(links.filtered, "http://localhost");
+  assert.deepEqual(Object.fromEntries(full.searchParams), {format:"xlsx"});
+  assert.deepEqual(Object.fromEntries(filtered.searchParams), {sort:"likes",scope:"roots",top:"10",format:"xlsx"});
+  assert.equal(input.get("offset"), "100");
+  assert.equal(globalThis.CommentUtils.exportLinks("job", "csv").all, "/comment-api/jobs/job/export?format=csv");
+});
+
+test("engine labels distinguish persisted API jobs and local imports while supporting old jobs", () => {
+  const {engineLabel} = globalThis.CommentUtils;
+  assert.equal(engineLabel({engine:"bilibili_api"}), "B站 API");
+  assert.equal(engineLabel({engine:"mediacrawler"}), "MediaCrawler");
+  assert.equal(engineLabel({}), "MediaCrawler");
+  assert.equal(engineLabel({engine:"bilibili_api",source:"local-browser"}), "本机浏览器导入");
+  assert.equal(engineLabel({engine:"<script>"}), "未知引擎");
+});
+
 test("timestamps normalize seconds, milliseconds, ISO, missing and invalid times", () => {
   assert.equal(timestamp(1700000000), 1700000000000);
   assert.equal(timestamp("1700000000000"), 1700000000000);

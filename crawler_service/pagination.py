@@ -3,7 +3,11 @@ from __future__ import annotations
 
 import asyncio
 
+from crawler_service.credentials import LoginExpired
 from crawler_service.store import Store
+
+
+DOUYIN_LOGIN_MESSAGES = ("请先登录", "未登录", "登录已失效", "登录状态已失效", "登录已过期", "login required", "not logged in")
 
 
 def number(value) -> int:
@@ -50,8 +54,16 @@ class Pager:
                 result = await method(*args, **kwargs)
                 if not isinstance(result, dict):
                     raise ValueError("平台返回了无效的评论数据，未判定为抓取完成。")
+                if self.platform == "dy" and result.get("status_code") not in (0, "0"):
+                    message = str(result.get("status_msg") or result.get("message") or "").lower()
+                    if any(text in message for text in DOUYIN_LOGIN_MESSAGES):
+                        raise LoginExpired()
+                    if result.get("status_code") is not None:
+                        raise ValueError("抖音没有接受评论请求。")
                 await asyncio.sleep(self.interval)
                 return result
+            except LoginExpired:
+                raise
             except Exception:
                 if attempt == 2:
                     raise
@@ -90,6 +102,8 @@ class Pager:
                     continue
                 try:
                     await self.replies(client, video_id, token, item, row["comment_id"])
+                except LoginExpired:
+                    raise
                 except Exception as exc:
                     self.issues.append(f"评论 {row['comment_id']} 的回复未取完（{type(exc).__name__}），可点击继续重试。")
             # Do not advance past a root page while any of its reply streams failed.

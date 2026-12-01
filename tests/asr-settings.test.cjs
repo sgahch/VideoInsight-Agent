@@ -73,3 +73,24 @@ test("paid and fallback authorization are explicit and reset when changing accou
   assert.equal(body.paid_authorized,true);assert.equal(body.fallback_authorized,true);
   v.app.reset();assert.equal(v.el('asrPaidAuthorized').checked,false);assert.equal(v.el('asrFallbackAuthorized').checked,false);
 });
+
+test("a missing Qwen timestamp model does not block saving the key", async () => {
+  const reason = "Qwen 时间戳依赖离线 Whisper，服务器尚未部署模型。";
+  const current = config();
+  current.providers.push({ id: "siliconflow_qwen", configured: false, configuration_issue: reason, offline_unavailable: true });
+  const calls = [];
+  const v = view(async (...args) => {
+    calls.push(args);
+    return { ...current, fields: { siliconflow_qwen: { credential_saved: true, paid_authorized: true } } };
+  });
+  v.app.load(current);
+  v.el("asrSettingsProvider").value = "siliconflow_qwen";
+  v.el("asrSettingsProvider").events.change();
+  assert.equal(v.el("asrMakeDefault").disabled, true);
+  v.el("asrApiKey").value = "private-qwen-key";
+  v.el("asrPaidAuthorized").checked = true;
+  await v.submit();
+  assert.equal(JSON.parse(calls[0][1].body).make_default, false);
+  assert.match(v.el("asrSettingsStatus").textContent, /已保存.*Whisper/);
+  assert.equal(v.changes[0][1], null);
+});

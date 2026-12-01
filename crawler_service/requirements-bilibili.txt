@@ -1,0 +1,3 @@
+-r requirements-base.txt
+# Runtime verified on Python 3.12; explicitly use HTTPX, no curl impersonation.
+bilibili-api-python==17.4.2

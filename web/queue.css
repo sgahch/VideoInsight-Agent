@@ -75,6 +75,7 @@ body[data-view="detail"] #workspace { display: none; }
 .queue-task-row[data-status="queued"] .queue-task-stage { color: var(--accent); }
 .queue-task-actions { display: flex; gap: 6px; flex: 0 0 auto; }
 .queue-task-actions .queue-icon-button { font-size: 16px; border-color: transparent; }
+.queue-task-actions .queue-asr-retry { width: auto; flex: 0 0 auto; padding: 0 6px; font-size: 12px; white-space: nowrap; }
 .queue-empty { padding: 36px 12px; text-align: center; color: var(--text-muted); font-size: 13px; }
 .queue-empty a { display: inline-block; margin-top: 8px; }
 .queue-notice { margin: 12px 0 0; padding: 9px 12px; font-size: 12px; line-height: 1.7; color: var(--success); background: var(--success-soft); border-left: 2px solid var(--success); overflow-wrap: anywhere; }

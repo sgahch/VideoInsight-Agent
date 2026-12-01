@@ -3,11 +3,15 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import importlib.metadata
+import inspect
 import json
 import os
 import shutil
 import sys
 from pathlib import Path
+
+from crawler_service.engines import BILIBILI_API_VERSION, configured_bili_engine
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 UPSTREAM_REVISION = "8f583999006d5b692272c608440e193ca282e73b"
@@ -41,16 +45,67 @@ def browser_options() -> dict:
 
 def runtime_status() -> dict:
     source = upstream_dir()
-    return {
+    result = {
         "engine": "MediaCrawler",
         "expected_revision": UPSTREAM_REVISION,
         "source_installed": (source / "config" / "__init__.py").is_file() and (source / "LICENSE").is_file(),
         "playwright_installed": importlib.util.find_spec("playwright") is not None,
         "node_installed": shutil.which("node") is not None,
     }
+    result["bili_engine"] = configured_bili_engine()
+    result["engines"] = {
+        "mediacrawler": {"ready": all(result[k] for k in ("source_installed", "playwright_installed", "node_installed")),
+                         "check": "offline_dependency", "platform_access": "not_checked"},
+        "bilibili_api": bilibili_runtime_status(),
+    }
+    return result
 
 
-def check_runtime() -> dict:
+def bilibili_runtime_status() -> dict:
+    # Health must remain cheap and must not import the optional library.
+    try:
+        version = importlib.metadata.version("bilibili-api-python")
+    except importlib.metadata.PackageNotFoundError:
+        version = None
+    httpx_installed = importlib.util.find_spec("httpx") is not None
+    cryptography_installed = importlib.util.find_spec("cryptography") is not None
+    return {"engine": "bilibili_api", "version": version, "expected_version": BILIBILI_API_VERSION,
+            "installed": version is not None, "httpx_installed": httpx_installed,
+            "cryptography_installed": cryptography_installed,
+            "ready": version == BILIBILI_API_VERSION and httpx_installed and cryptography_installed,
+            "check": "offline_dependency", "platform_access": "not_checked"}
+
+
+def check_bilibili_runtime() -> dict:
+    result = bilibili_runtime_status()
+    if not result["ready"]:
+        result["error"] = "Run python -m crawler_service.manage install --engine bilibili_api --no-config."
+        return result
+    try:
+        importlib.import_module("cryptography.fernet")
+        lib = importlib.import_module("bilibili_api")
+        required = [(lib.Credential, ("sessdata", "bili_jct", "buvid3", "buvid4", "dedeuserid", "ac_time_value")),
+                    (lib.video.Video, ("bvid", "aid", "credential")),
+                    (lib.comment.get_comments_lazy, ("oid", "type_", "offset", "order", "credential")),
+                    (lib.comment.Comment.get_sub_comments, ("page_index", "page_size"))]
+        for method, names in required:
+            if not set(names) <= inspect.signature(method).parameters.keys():
+                raise ValueError("Incompatible API signature")
+        for method in ("set_enable_auto_buvid", "set_enable_bili_ticket", "set_wbi_retry_times"):
+            if not callable(getattr(lib.request_settings, method, None)):
+                raise ValueError("Missing request safety setting")
+        result["interfaces_checked"] = True
+        result["license"] = "GPL-3.0-or-later"
+    except Exception as exc:
+        result.update(ready=False, error=f"Offline interface check failed ({type(exc).__name__}); reinstall the pinned dependencies.")
+    return result
+
+
+def check_runtime(engine: str = "mediacrawler") -> dict:
+    if engine == "bilibili_api":
+        return check_bilibili_runtime()
+    if engine != "mediacrawler":
+        raise ValueError("Unknown comment engine")
     result = runtime_status()
     result["ready"] = False
     if not all(result[key] for key in ("source_installed", "playwright_installed", "node_installed")):
@@ -84,6 +139,9 @@ def check_runtime() -> dict:
 
 
 if __name__ == "__main__":
-    report = check_runtime()
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--engine", choices=["mediacrawler", "bilibili_api"], default="mediacrawler")
+    report = check_runtime(parser.parse_args().engine)
     print(json.dumps(report, ensure_ascii=True))
     raise SystemExit(0 if report["ready"] else 1)

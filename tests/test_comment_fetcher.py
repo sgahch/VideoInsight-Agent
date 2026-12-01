@@ -20,6 +20,7 @@ from app.adapters.comment_fetcher import (
     get_comment_fetcher,
 )
 from app.config import Settings
+from app.errors import WorkflowError
 from app.prompts import build_prompt, render_comments_block
 from app.schemas import AnalysisMode, AnalyzeRequest, CommentItem
 
@@ -320,6 +321,16 @@ def test_fetch_douyin_works_without_media_crawler(monkeypatch: pytest.MonkeyPatc
     comments, source = fetch_comments_for_url("https://v.douyin.com/AbC12Xy/", Settings())
     assert len(comments) == 2
     assert source == "抖音评论接口::7679416235511106843"
+
+
+def test_comment_short_link_failure_is_optional(monkeypatch):
+    def fail(url):
+        raise WorkflowError("抖音短链接暂时无法访问。")
+
+    monkeypatch.setattr(downloader_module, "resolve_douyin_short_url", fail)
+    comments, source = fetch_comments_for_url("https://v.douyin.com/test/", Settings())
+    assert not comments
+    assert "跳过评论抓取" in source
 
 
 def test_fetch_douyin_prefers_configured_media_crawler(monkeypatch: pytest.MonkeyPatch):

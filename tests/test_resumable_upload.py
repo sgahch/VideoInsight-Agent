@@ -100,6 +100,22 @@ def test_paid_consent_denial_survives_both_upload_entrypoints(upload_env,monkeyp
         assert task.request.asr_paid_authorized is False and task.request.asr_fallback_authorized is False
 
 
+@pytest.mark.parametrize('require_timestamps', [None, True])
+def test_sensevoice_default_preserves_timestamp_intent_across_upload_entrypoints(upload_env, require_timestamps):
+    client, _, store, _ = upload_env
+    client.put('/asr/settings/siliconflow', json={'api_key': 'test-key', 'make_default': True}).raise_for_status()
+    options = {'asr_require_timestamps': require_timestamps} if require_timestamps is not None else {}
+    session = new_upload(client)
+    send_all(client, session)
+    chunked = finish(client, session, **options)
+    direct = client.post('/analyze-file', data={'use_mock': 'true', **options}, files={'file': ('audio.wav', b'abc', 'audio/wav')})
+    for response in (chunked, direct):
+        assert response.status_code == 202, response.text
+        request = store.get(response.json()['task_id']).request
+        assert request.asr_provider == 'siliconflow'
+        assert request.asr_require_timestamps is bool(require_timestamps)
+
+
 def test_resume_survives_new_store_instance_and_skips_accepted_chunks(upload_env):
     client, settings, _, _ = upload_env
     session = new_upload(client)
