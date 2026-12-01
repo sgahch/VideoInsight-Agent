@@ -26,7 +26,7 @@ from app.config import Settings, settings
 from app.account_auth import account_owner
 from app.cookies import (
     cookie_logout_path,
-    is_douyin_domain,
+    is_douyin_share_domain,
     normalize_cookie_upload,
     summarize_cookie_file,
     summarize_cookie_text,
@@ -589,8 +589,7 @@ class DouyinShareDownloader:
             if len(parts) < 7:
                 continue
             domain, name, value = parts[0], parts[5], parts[6]
-            host = domain.lstrip(".").lower()
-            if not is_douyin_domain(host) and host != "iesdouyin.com" and not host.endswith(".iesdouyin.com"):
+            if not is_douyin_share_domain(domain):
                 continue
             pairs.setdefault(name, value)
         return "; ".join(f"{name}={value}" for name, value in pairs.items())
@@ -764,12 +763,12 @@ def shared_douyin_cookie_text(runtime_settings: Settings, *, for_download: bool 
         text = normalize_cookie_upload(saved["content"].encode("utf-8"))
     except (AttributeError, CredentialError, OSError, ValueError, sqlite3.Error):
         return None
-    saved_names = summarize_cookie_text(text)["present_important"]
+    saved_names = summarize_cookie_text(text, include_share_domains=for_download)["present_important"]
     if not saved_names:
         return None
     path = cookie_storage_path(runtime_settings)
     try:
-        legacy_names = summarize_cookie_file(path)["present_important"]
+        legacy_names = summarize_cookie_file(path, include_share_domains=for_download)["present_important"]
         if legacy_names:
             has_ttwid = "ttwid" in saved_names
             if for_download and has_ttwid != ("ttwid" in legacy_names):

@@ -102,7 +102,7 @@ def cookie_objects_to_netscape(
     return "\n".join(lines) + "\n"
 
 
-def summarize_cookie_text(text: str) -> dict[str, object]:
+def summarize_cookie_text(text: str, *, include_share_domains: bool = False) -> dict[str, object]:
     rows = [
         line.removeprefix("#HttpOnly_").split("\t")
         for line in text.splitlines()
@@ -110,8 +110,9 @@ def summarize_cookie_text(text: str) -> dict[str, object]:
     ]
     names = set()
     now = time()
+    accepts_domain = is_douyin_share_domain if include_share_domains else is_douyin_domain
     for row in rows:
-        if len(row) < 7 or not is_douyin_domain(row[0]) or not row[6]:
+        if len(row) < 7 or not accepts_domain(row[0]) or not row[6]:
             continue
         try:
             expires = int(row[4] or "0")
@@ -129,7 +130,7 @@ def summarize_cookie_text(text: str) -> dict[str, object]:
     }
 
 
-def summarize_cookie_file(path: Path) -> dict[str, object]:
+def summarize_cookie_file(path: Path, *, include_share_domains: bool = False) -> dict[str, object]:
     if not path.exists():
         return {
             "exists": False,
@@ -138,7 +139,8 @@ def summarize_cookie_file(path: Path) -> dict[str, object]:
             "present_important": [],
             "missing_important": sorted(IMPORTANT_DOUYIN_COOKIES),
         }
-    summary = summarize_cookie_text(path.read_text(encoding="utf-8", errors="replace"))
+    summary = summarize_cookie_text(path.read_text(encoding="utf-8", errors="replace"),
+                                    include_share_domains=include_share_domains)
     return {
         "exists": True,
         "path": str(path),
@@ -248,3 +250,8 @@ def _save_cookie_jar(jar: MozillaCookieJar, target: Path) -> None:
 def is_douyin_domain(domain: str) -> bool:
     domain = domain.lstrip(".").lower()
     return domain == "douyin.com" or domain.endswith(".douyin.com")
+
+
+def is_douyin_share_domain(domain: str) -> bool:
+    host = domain.lstrip(".").lower()
+    return is_douyin_domain(host) or host == "iesdouyin.com" or host.endswith(".iesdouyin.com")

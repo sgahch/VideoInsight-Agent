@@ -128,6 +128,17 @@ def test_video_uses_a_newer_manual_import_until_the_next_scan(context, monkeypat
         assert client._douyin_cookie_header() == "sessionid=new-scan; ttwid=scan"
 
 
+def test_download_keeps_valid_iesdouyin_ttwid_when_a_new_scan_lacks_it(context, monkeypatch):
+    config, alice, _, _, _, _, _ = context
+    monkeypatch.setattr(downloader, "settings", config)
+    owner = "account:" + A
+    imported = b"# Netscape HTTP Cookie File\n.iesdouyin.com\tTRUE\t/\tFALSE\t0\tttwid\told-share\n"
+    alice.post("/cookies", files={"file": ("cookies.txt", imported)}).raise_for_status()
+    CredentialStore(config.db_path).save(owner, "dy", "sessionid=new-scan-without-ttwid")
+    with accounts.task_account_scope(owner):
+        assert downloader.DouyinShareDownloader(config.tmp_dir)._douyin_cookie_header() == "ttwid=old-share"
+
+
 def test_existing_encrypted_comment_authorization_is_available_in_platform_settings(context):
     config, alice, bob, _, _, _, _ = context
     owner = "account:" + A
