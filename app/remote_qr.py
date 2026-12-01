@@ -8,6 +8,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
+from contextlib import contextmanager
 from contextvars import copy_context
 from urllib.parse import urlsplit, urlunsplit
 
@@ -104,6 +105,9 @@ class BrowserConnection:
         self.target: str | None = None
         self.session: str | None = None
         self.login_opened = False
+        self.verification_target: str | None = None
+        self.view_key = None
+        self.view_token = None
 
     def call(self, method: str, params: dict | None = None, *, page: bool = False,
              session_id: str | None = None) -> dict:
@@ -159,13 +163,13 @@ class BrowserConnection:
 
     def state(self) -> dict:
         state = self._page_state()
-        if self.context and not state.get("verification"):
+        self.verification_target = self.target if state.get("verification") else None
+        if self.context and self.verification_target is None:
             for target in self.call("Target.getTargets").get("targetInfos", []):
                 if target.get("browserContextId") != self.context or target.get("type") != "page":
                     continue
                 target_id = target["targetId"]
-                host = urlsplit(target.get("url", "")).hostname or ""
-                if target_id == self.target or not is_douyin_domain(host):
+                if target_id == self.target or not self._login_view_url(target.get("url", "")):
                     continue
                 try:
                     popup = self.call("Target.attachToTarget", {"targetId": target_id, "flatten": True})["sessionId"]
@@ -178,6 +182,7 @@ class BrowserConnection:
                 except RemoteQRLoginError:
                     continue  # Douyin may have just closed this verification window.
                 if popup_state.get("verification"):
+                    self.verification_target = target_id
                     state = popup_state
                     break
                 if popup_state.get("authenticated"):
@@ -201,6 +206,74 @@ class BrowserConnection:
             pass
         finally:
             self.ws.close()
+
+    @contextmanager
+    def _login_view_page(self):
+        targets = self.call("Target.getTargets").get("targetInfos", [])
+        pages = [item for item in targets if self.context and item.get("browserContextId") == self.context
+                 and item.get("type") == "page" and self._login_view_url(item.get("url", ""))]
+        if not pages:
+            raise RemotePageChanging("抖音登录画面正在加载。")
+        target = next((item for item in pages if item["targetId"] == self.verification_target), None)
+        if target is None:
+            target = next((item for item in reversed(pages) if item["targetId"] != self.target), pages[0])
+        popup = target["targetId"] != self.target
+        session = (self.call("Target.attachToTarget", {"targetId": target["targetId"], "flatten": True})["sessionId"]
+                   if popup else self.session)
+        try:
+            yield target["targetId"], session
+        finally:
+            if popup:
+                self.call("Target.detachFromTarget", {"sessionId": session})
+
+    @staticmethod
+    def _login_view_url(url: str) -> bool:
+        uri = urlsplit(url)
+        return uri.scheme == "https" and is_douyin_domain(uri.hostname or "")
+
+    def _view_geometry(self, target, session):
+        result = self.call("Runtime.evaluate", {
+            "expression": "({url: location.href, width: innerWidth, height: innerHeight})", "returnByValue": True,
+        }, session_id=session).get("result", {}).get("value") or {}
+        width, height = result.get("width", 0), result.get("height", 0)
+        if not self._login_view_url(result.get("url", "")) or not (1 <= width <= 1920 and 1 <= height <= 1440):
+            raise RemotePageChanging("抖音登录画面正在切换。")
+        return target, result["url"], width, height
+
+    def login_frame(self):
+        with self._login_view_page() as (target, session):
+            key = self._view_geometry(target, session)
+            data = self.call("Page.captureScreenshot", {"format": "jpeg", "quality": 75,
+                             "captureBeyondViewport": False}, session_id=session).get("data", "")
+            if not data or len(data) > 1_500_000 or key != self._view_geometry(target, session):
+                raise RemotePageChanging("抖音登录画面正在刷新。")
+            if self.view_key != key:
+                self.view_key, self.view_token = key, uuid.uuid4().hex
+            return {"image": "data:image/jpeg;base64," + data, "frame": self.view_token}
+
+    def login_input(self, action):
+        with self._login_view_page() as (target, session):
+            key = self._view_geometry(target, session)
+            if action.frame != self.view_token or key != self.view_key:
+                raise RemotePageChanging("抖音登录画面已切换，请在新画面上重试。")
+            if action.kind in {"click", "scroll"}:
+                x, y = action.x * (key[2] - 1), action.y * (key[3] - 1)
+                params = {"x": x, "y": y}
+                if action.kind == "scroll":
+                    params.update(type="mouseWheel", deltaX=0, deltaY=action.delta)
+                    self.call("Input.dispatchMouseEvent", params, session_id=session)
+                else:
+                    for phase in ("mousePressed", "mouseReleased"):
+                        self.call("Input.dispatchMouseEvent", {**params, "type": phase, "button": "left", "clickCount": 1},
+                                  session_id=session)
+            elif action.kind == "text":
+                self.call("Input.insertText", {"text": action.text.get_secret_value()}, session_id=session)
+            else:
+                code = {"Backspace": 8, "Tab": 9, "Enter": 13, "Escape": 27}[action.key]
+                params = {"key": action.key, "code": action.key, "windowsVirtualKeyCode": code}
+                press = {"type": "keyDown", "text": "\r"} if action.key == "Enter" else {"type": "rawKeyDown"}
+                self.call("Input.dispatchKeyEvent", {**params, **press}, session_id=session)
+                self.call("Input.dispatchKeyEvent", {**params, "type": "keyUp"}, session_id=session)
 
 
 @dataclass

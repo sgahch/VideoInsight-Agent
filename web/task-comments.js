@@ -66,7 +66,7 @@
     box.replaceChildren(status, problem, loginPanel, toolbar, actions, list, navigation);
 
     let active = false, offset = 0, timer, currentRequest, lastPageKey;
-    let loginController, disposed = false;
+    let loginController, disposed = false, waitingForAuthorization = false;
     const jobPath = () => `/comment-api/jobs/${encodeURIComponent(jobId)}`;
 
     async function inheritedJob(options) {
@@ -84,6 +84,7 @@
     function updateLogin(job) {
       const platform = {dy: ["抖音", CommentLogin.mount], bili: ["B站", CommentLogin.mountBilibili]}[job.platform];
       loginPanel.hidden = !platform || !["needs_login", "blocked"].includes(job.status);
+      waitingForAuthorization = job.platform === "dy" && !loginPanel.hidden;
       if (loginPanel.hidden || loginController) return;
       const [name, mountLogin] = platform;
       const elements = {
@@ -91,6 +92,7 @@
         sync: button("重试同步授权"),
         status: element("p", "正在检查评论授权…", "comments-summary"),
         qr: element("img", "", "comment-login-qr"),
+        view: element("div"),
       };
       elements.button.disabled = true;
       elements.cancel.hidden = elements.sync.hidden = elements.qr.hidden = true;
@@ -98,9 +100,11 @@
       elements.status.setAttribute("role", "status");
       const controls = element("div", "", "comments-actions");
       controls.append(elements.button, elements.cancel, elements.sync);
-      loginPanel.append(controls, elements.qr, elements.status);
+      loginPanel.append(controls, elements.qr, elements.view, elements.status);
       loginController = mountLogin({
-        elements, api: (path, options) => request(`/comment-api${path}`, options), onSaved: resume,
+        elements, commentJobId: job.platform === "dy" ? jobId : null,
+        api: (path, options) => request(`/comment-api${path}`, options),
+        onSaved: result => result?.resumed_comment_job_id === jobId ? load() : resume(),
       });
       if (job.status === "needs_login") loginController.authorization({authorization_status: "expired"});
     }
@@ -209,6 +213,7 @@
     }
     retry.onclick = resume;
     return {
+      pendingAuthorizationJob() { return waitingForAuthorization ? jobId : null; },
       setActive(value) {
         if (value === active) return;
         active = value;

@@ -1992,6 +1992,9 @@
   }
 
   function cookieLoginLabel() {
+    if (state.qrSessionId && state.cookieAuthorization?.shared_douyin_login && state.cookieAuthorization.mode === "remote") {
+      return "查看当前登录进度";
+    }
     if (state.pendingCookieRetry) return "登录并自动重试该链接";
     if (state.cookieAuthorization?.shared_douyin_login) {
       return state.cookieAuthorization.mode === "desktop" ? "打开抖音登录窗口" : "登录抖音";
@@ -2023,9 +2026,21 @@
 
   /** 拉取 /cookies/status 并刷新两处状态徽章。 */
   async function refreshCookieStatus() {
+    const epoch = accountStateEpoch;
     try {
       const summary = await fetchJson("/cookies/status", {}, 8000);
+      if (epoch !== accountStateEpoch) return null;
       renderCookieAuthorization(summary.authorization);
+      if (summary.login_session && !state.qrSessionId && !state.clearingCookies) {
+        state.qrSessionId = summary.login_session.session_id;
+        state.qrStartedAt = Date.now();
+        els.qrStage.hidden = false;
+        els.qrPlaceholder.textContent = "正在生成二维码...";
+        els.cancelQrLogin.hidden = false;
+        els.startQrLogin.textContent = cookieLoginLabel();
+        renderQrSession(summary.login_session);
+        scheduleQrPoll();
+      }
       window.VideoInsightLocalLogin?.render(summary.local_helper);
       const badge = cookieBadge(summary);
       els.cookieState.className = `badge ${badge.cls}`;
@@ -2035,6 +2050,7 @@
       els.clearCookieLogin.disabled = state.clearingCookies;
       return summary;
     } catch (error) {
+      if (epoch !== accountStateEpoch) return null;
       renderCookieAuthorization(null);
       window.VideoInsightLocalLogin?.render(null);
       els.cookieAuthHint.textContent = "授权状态检查失败";
@@ -2132,12 +2148,15 @@
     }
   }
 
+  let platformLoginView;
+
   function stopQrPolling() {
     window.clearTimeout(state.qrTimer);
     state.qrTimer = null;
     state.qrSessionId = null;
     state.qrAttempts = 0;
     state.qrFailures = 0;
+    platformLoginView?.update(null);
     els.cancelQrLogin.hidden = true;
     els.saveQrImage.hidden = true;
     els.saveQrImage.removeAttribute("href");
@@ -2168,6 +2187,7 @@
   }
 
   function renderQrSession(session) {
+    platformLoginView?.update(session);
     const slow = session.status === "starting" && Date.now() - state.qrStartedAt > 15000;
     setQrMessage(slow ? "抖音页面响应较慢，正在继续加载；无需反复刷新。" : session.message || "等待扫码确认...");
     const imageUrl = session.qr_image_url;
@@ -2209,6 +2229,10 @@
       return;
     }
     const remote = state.cookieAuthorization.mode === "remote";
+    if (remote && state.cookieAuthorization.shared_douyin_login && state.qrSessionId) {
+      await pollQrLogin();
+      return;
+    }
     els.startQrLogin.disabled = true;
     try {
       await window.VideoInsightLocalLogin?.cancel();
@@ -2228,12 +2252,15 @@
     setQrMessage(remote ? "正在加载抖音二维码..." : "正在启动扫码登录窗口...");
 
     try {
-      const session = await fetchJson("/cookies/qr/start", { method: "POST" }, 15000);
+      const job = inlineComments?.pendingAuthorizationJob?.();
+      const path = job && state.cookieAuthorization?.shared_douyin_login
+        ? `/cookies/qr/start?comment_job_id=${encodeURIComponent(job)}` : "/cookies/qr/start";
+      const session = await fetchJson(path, { method: "POST" }, 15000);
       state.qrSessionId = session.session_id;
       state.qrAttempts = 0;
       renderQrSession(session);
       els.cancelQrLogin.hidden = !remote && !state.cookieAuthorization.shared_douyin_login;
-      els.startQrLogin.textContent = remote ? "刷新二维码" : "重新打开登录窗口";
+      els.startQrLogin.textContent = remote ? (state.cookieAuthorization.shared_douyin_login ? cookieLoginLabel() : "刷新二维码") : "重新打开登录窗口";
       await pollQrLogin();
     } catch (error) {
       els.qrPlaceholder.textContent = "二维码未生成";
@@ -2667,6 +2694,9 @@
   function clearStaleAccountState() {
     accountStateEpoch++;
     identityResolved = false;
+    if (state.qrSessionId) stopQrPolling();
+    inlineComments?.dispose();
+    inlineComments = null;
     stopPolling();
     state.chatController?.abort();
     state.chatController = null;
@@ -3349,6 +3379,11 @@
       }
     });
     els.uploadCookieFile.addEventListener("click", uploadCookieFile);
+    platformLoginView = window.CommentLogin?.mountView(document.getElementById("platformDouyinLoginView"), fetchJson,
+      sid => `/comment-api/login/douyin/${sid}/view`);
+    window.addEventListener("hashchange", () => {
+      if (window.location.hash === "#cookies" && identityResolved && !state.qrSessionId) void refreshCookieStatus();
+    });
     els.startQrLogin.addEventListener("click", startQrLogin);
     window.addEventListener("videoinsight:helper-saved", async () => {
       stopQrPolling();

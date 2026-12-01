@@ -1,7 +1,11 @@
 """Account-bound comment authorization through local or server browsers."""
 from ipaddress import ip_address
+import re
+from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request, Response
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
+from starlette.concurrency import run_in_threadpool
 
 from app import account_auth
 from app.comment_login import login_manager
@@ -78,6 +82,15 @@ def qr_payload(request, session, *, allow_remote=False):
     return session
 
 
+def active_remote_session(request):
+    session = login_manager.latest(identity(request), "dy")
+    if session and session.get("browser_mode") == "remote" and session["status"] in {
+        "starting", "waiting", "verifying", "syncing",
+    }:
+        return session
+    return None
+
+
 def sync_callback(owner, *, check_health=False):
     from app import comments_api
     config = settings
@@ -116,12 +129,13 @@ def current(request: Request, response: Response):
             "session": qr_payload(request, login_manager.latest(owner, "dy"), allow_remote=remote)}
 
 
-def start_douyin_login(request: Request, response: Response, *, for_video=False):
+def start_douyin_login(request: Request, response: Response, *, for_video=False,
+                       comment_job_id=None, existing_session_id=None):
     owner = guard(request, response, mutation=True)
     remote_url = remote_douyin_browser(request)
     if not remote_url:
         require_launch_environment(request)
-    if not for_video:
+    if not for_video and not existing_session_id:
         _health_gate()
     def validate():
         # Revalidate the original signed session, including revocation/password changes.
@@ -130,14 +144,32 @@ def start_douyin_login(request: Request, response: Response, *, for_video=False)
         except HTTPException:
             return False
 
+    comment_job = None
+    if comment_job_id:
+        from app import comments_api
+        existing = comments_api.job(comment_job_id, request)
+        if existing.get("platform") == "dy" and existing.get("status") in {"needs_login", "blocked"}:
+            def resume():
+                with account_auth.task_account_scope(owner):
+                    current_job = comments_api.job(comment_job_id, request)
+                    if current_job.get("platform") != "dy" or current_job.get("status") not in {"needs_login", "blocked"}:
+                        return False
+                    comments_api.action(comment_job_id, "retry", request)
+                    return True
+            comment_job = (comment_job_id, resume)
+    if existing_session_id:
+        if not comment_job:
+            raise HTTPException(409, "当前评论任务无需授权。")
+        session = login_manager.attach_comment(existing_session_id, owner, comment_job)
+        return qr_payload(request, session, allow_remote=bool(remote_url))
     session = login_manager.start(owner, CredentialStore(settings.db_path), sync_callback(owner, check_health=for_video),
-                                  validate, platform="dy", remote_browser_url=remote_url)
+                                  validate, platform="dy", remote_browser_url=remote_url, comment_job=comment_job)
     return qr_payload(request, session, allow_remote=bool(remote_url))
 
 
 @router.post("/start")
-def start(request: Request, response: Response):
-    return start_douyin_login(request, response)
+def start(request: Request, response: Response, comment_job_id: str | None = None, existing_session_id: str | None = None):
+    return start_douyin_login(request, response, comment_job_id=comment_job_id, existing_session_id=existing_session_id)
 
 
 @router.post("/sync")
@@ -150,6 +182,52 @@ def sync(request: Request, response: Response):
 def status(session_id: str, request: Request, response: Response):
     session = login_manager.status(session_id, guard(request, response))
     return qr_payload(request, session, allow_remote=bool(remote_douyin_browser(request)))
+
+
+class LoginViewInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    frame: str = Field(pattern=r"^[a-f0-9]{32}$")
+    kind: Literal["click", "scroll", "key", "text"]
+    x: float | None = Field(default=None, ge=0, le=1)
+    y: float | None = Field(default=None, ge=0, le=1)
+    delta: int | None = Field(default=None, ge=-1000, le=1000)
+    key: Literal["Backspace", "Tab", "Enter", "Escape"] | None = None
+    text: SecretStr | None = None
+
+    @model_validator(mode="after")
+    def check_fields(self):
+        expected = {"click": {"x", "y"}, "scroll": {"x", "y", "delta"}, "key": {"key"}, "text": {"text"}}[self.kind]
+        provided = {name for name in ("x", "y", "delta", "key", "text") if getattr(self, name) is not None}
+        if provided != expected or (self.text is not None and not re.fullmatch(r"[0-9]{1,20}", self.text.get_secret_value())):
+            raise ValueError("Invalid login interaction")
+        return self
+
+
+def view_owner(request: Request, response: Response, *, mutation=False):
+    owner = guard(request, response, mutation=mutation)
+    if not remote_douyin_browser(request):
+        raise HTTPException(404, "此入口没有线上抖音登录画面。")
+    return owner
+
+
+@router.get("/{session_id}/view")
+def login_view(session_id: str, request: Request, response: Response):
+    return login_manager.view(session_id, view_owner(request, response))
+
+
+@router.post("/{session_id}/view")
+async def login_view_input(session_id: str, request: Request, response: Response):
+    owner = view_owner(request, response, mutation=True)
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > 1024:
+            raise HTTPException(413, "登录操作过长。")
+        body.extend(chunk)
+    try:
+        action = LoginViewInput.model_validate_json(body)
+    except ValidationError:
+        raise HTTPException(422, "登录操作无效。") from None
+    return await run_in_threadpool(login_manager.view, session_id, owner, action)
 
 
 @router.delete("/{session_id}")

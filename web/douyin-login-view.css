@@ -1,0 +1,21 @@
+.douyin-live-view {
+  margin-top: .5rem;
+}
+
+.douyin-live-view img {
+  display: block;
+  width: min(100%, 800px);
+  height: auto;
+  border: 1px solid currentColor;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.douyin-live-view form,
+.douyin-live-view .comments-actions {
+  margin-top: .5rem;
+}
+
+.douyin-live-view [hidden] {
+  display: none;
+}

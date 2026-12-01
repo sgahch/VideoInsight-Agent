@@ -5,7 +5,8 @@ import os
 
 import pytest
 
-from app.remote_qr import BrowserConnection, PNG_PREFIX
+from app.comment_login_api import LoginViewInput
+from app.remote_qr import BrowserConnection, PNG_PREFIX, RemotePageChanging
 
 
 pytestmark = pytest.mark.skipif(
@@ -18,10 +19,10 @@ BUTTON = '<button onclick="window.loginClicks=(window.loginClicks||0)+1">登录<
 @pytest.fixture
 def browser():
     class OfflineBrowser(BrowserConnection):
-        def call(self, method, params=None, *, page=False):
+        def call(self, method, params=None, *, page=False, session_id=None):
             if method == "Page.navigate":
                 params = {"url": "about:blank"}
-            return super().call(method, params, page=page)
+            return super().call(method, params, page=page, session_id=session_id)
 
     connection = OfflineBrowser(os.environ["QR_TEST_BROWSER_URL"])
     connection.open()
@@ -89,3 +90,25 @@ def test_alternate_sms_login_field_does_not_hide_a_live_qr(browser):
            '<input placeholder="请输入验证码">')
     state = browser.state()
     assert state["image"] == IMAGE and not state["verification"]
+
+
+def test_login_view_types_and_submits_in_the_same_page(browser, monkeypatch):
+    monkeypatch.setattr(browser, "_login_view_url", lambda url: url == "about:blank")
+    render(browser, '<form onsubmit="window.submitted = true; return false">'
+           '<input id="sms" autocomplete="one-time-code" style="position:absolute;left:20px;top:20px;'
+           'width:150px;height:30px"></form>')
+    width, height = evaluate(browser, "[innerWidth, innerHeight]")
+    frame = browser.login_frame()
+    assert frame["image"].startswith("data:image/jpeg;base64,")
+    token = frame["frame"]
+    browser.login_input(LoginViewInput(frame=token, kind="click", x=30/(width-1), y=30/(height-1)))
+    browser.login_input(LoginViewInput(frame=token, kind="text", text="123456"))
+    assert evaluate(browser, "document.getElementById('sms').value") == "123456"
+    browser.login_input(LoginViewInput(frame=token, kind="key", key="Enter"))
+    assert evaluate(browser, "window.submitted") is True
+
+    with pytest.raises(RemotePageChanging):
+        browser.login_input(LoginViewInput(frame="0"*32, kind="key", key="Enter"))
+    evaluate(browser, "history.pushState({}, '', '#new')")
+    with pytest.raises(RemotePageChanging):
+        browser.login_input(LoginViewInput(frame=token, kind="key", key="Enter"))

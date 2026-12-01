@@ -1,13 +1,113 @@
 (function(root) {
   "use strict";
   const active = value => ["starting", "waiting", "verifying", "syncing"].includes(value);
+  function mountView(container, api, pathFor) {
+    if (!container) return null;
+    container.innerHTML = `<button class="btn btn-secondary" type="button" hidden>打开抖音登录画面</button>
+      <div class="douyin-live-view" hidden>
+        <p role="status" aria-live="polite"></p>
+        <img alt="抖音登录画面" hidden>
+        <form hidden><label>短信验证码 <input type="password" inputmode="numeric" pattern="[0-9]{1,20}" maxlength="20" autocomplete="off" required></label>
+        <button class="mini-btn" type="submit">填入抖音</button></form>
+        <div class="comments-actions" hidden><button class="mini-btn" type="button" data-key="Backspace">删除</button>
+        <button class="mini-btn" type="button" data-key="Tab">切换输入框</button>
+        <button class="mini-btn" type="button" data-key="Enter">确认</button></div>
+      </div>`;
+    const toggle = container.querySelector("button");
+    const panel = container.querySelector(".douyin-live-view");
+    const message = panel.querySelector("p");
+    const image = panel.querySelector("img");
+    const form = panel.querySelector("form");
+    const input = form.querySelector("input");
+    const keys = panel.querySelector(".comments-actions");
+    let sid, frame, timer, generation = 0, loading = false, sending = false;
+    function close() {
+      generation++;
+      root.clearTimeout(timer);
+      frame = null;
+      panel.hidden = image.hidden = form.hidden = keys.hidden = true;
+      image.removeAttribute("src");
+      input.value = "";
+      toggle.textContent = "打开抖音登录画面";
+    }
+    async function capture(expected) {
+      if (expected !== generation || panel.hidden) return;
+      const schedule = () => { if (expected === generation && !panel.hidden) timer = root.setTimeout(() => capture(expected), 1200); };
+      if (loading || sending || root.document?.visibilityState === "hidden") { schedule(); return; }
+      loading = true;
+      try {
+        const next = await api(pathFor(encodeURIComponent(sid)));
+        if (expected !== generation || sending) return;
+        if (!/^data:image\/jpeg;base64,/.test(next.image) || !/^[0-9a-f]{32}$/.test(next.frame)) return;
+        image.src = next.image;
+        frame = next.frame;
+        image.hidden = form.hidden = keys.hidden = false;
+        message.textContent = "先点击画面里的验证码输入框，再填写并确认。";
+      } catch (error) {
+        if (expected === generation) message.textContent = "抖音画面正在切换，稍后会刷新。";
+      } finally {
+        loading = false;
+        schedule();
+      }
+    }
+    async function send(action) {
+      if (!frame || sending || panel.hidden) return;
+      const expected = generation;
+      sending = true;
+      try {
+        await api(pathFor(encodeURIComponent(sid)), {method: "POST", headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({...action, frame})});
+      } catch (error) {
+        if (generation === expected) message.textContent = error.message;
+      } finally {
+        sending = false;
+        if (generation === expected && !panel.hidden) {
+          root.clearTimeout(timer);
+          void capture(expected);
+        }
+      }
+    }
+    function position(event) {
+      const box = image.getBoundingClientRect();
+      const normalized = (value, start, size) => Math.max(0, Math.min(1, (value - start) / size));
+      return {x: normalized(event.clientX, box.left, box.width), y: normalized(event.clientY, box.top, box.height)};
+    }
+    image.onclick = event => send({kind: "click", ...position(event)});
+    image.addEventListener("wheel", event => {
+      event.preventDefault();
+      void send({kind: "scroll", ...position(event), delta: Math.round(Math.max(-1000, Math.min(1000, event.deltaY)))});
+    }, {passive: false});
+    keys.onclick = event => { if (event.target.dataset.key) void send({kind: "key", key: event.target.dataset.key}); };
+    form.onsubmit = event => {
+      event.preventDefault();
+      if (!frame || sending) return;
+      const text = input.value;
+      input.value = "";
+      void send({kind: "text", text});
+    };
+    toggle.onclick = () => {
+      if (!panel.hidden) { close(); return; }
+      panel.hidden = false;
+      toggle.textContent = "收起登录画面";
+      message.textContent = "正在加载抖音登录画面…";
+      void capture(generation);
+    };
+    return {update(session) {
+      const next = session?.browser_view_available && active(session.status) ? session.session_id : null;
+      if (next === sid) return;
+      close();
+      sid = next;
+      toggle.hidden = !sid;
+    }};
+  }
   function createController(config) {
     const {
       api, ids, endpoints, messages, elements,
-      onSaved = () => {}, document = root.document,
+      onSaved = () => {}, document = root.document, commentJobId,
       schedule = root.setTimeout, unschedule = root.clearTimeout,
     } = config;
     const $ = key => elements?.[key] || document.getElementById(ids[key]);
+    const view = endpoints.view && mountView($("view"), api, endpoints.view);
     let sid = null, timer = null, epoch = 0, available = false, disposed = false, busy = false, authorizationExpired = false;
     function stop(){epoch++;if(timer!==null)unschedule(timer);timer=null;}
     function message(text){$("status").textContent=text;}
@@ -18,6 +118,7 @@
     function render(value={}){
       const status=statusOf(value)==="active"&&authorizationExpired?"expired":statusOf(value);
       const running=active(status);
+      view?.update(value);
       if(value.session_id)sid=value.session_id;
       $("button").disabled=!available||running||busy;
       $("cancel").hidden=!running;
@@ -42,7 +143,7 @@
         const value=await api(endpoints.status(encodeURIComponent(sid)));
         if(disposed||version!==epoch)return;
         if(render(value))schedulePoll();
-        else if(value.completed)await onSaved();
+        else if(value.completed)await onSaved(value);
       }catch(error){
         if(disposed||version!==epoch)return;
         render({status:"failed",message:`状态查询失败：${error.message} 点击“${messages.button}”可恢复当前会话。`});
@@ -58,6 +159,10 @@
         if(!available)message(value.message||$("status").textContent+" 请通过本机 localhost 或 127.0.0.1 页面打开登录窗口。");
         if(value.session&&active(value.session.status)){
           render(value.session);schedulePoll();
+          if(commentJobId && value.session.browser_mode === "remote") {
+            const path = `${endpoints.start}?comment_job_id=${encodeURIComponent(commentJobId)}&existing_session_id=${encodeURIComponent(sid)}`;
+            void api(path,{method:"POST"}).catch(() => {}); // The polling completion also handles retry.
+          }
         }
       }catch(error){if(!disposed&&version===epoch)render({status:"failed",message:error.message});}
     }
@@ -65,10 +170,11 @@
       stop();busy=true;$("button").disabled=true;
       const version=epoch;
       try{
-        const value=await api(endpoints.start,{method:"POST"});
+        const path = commentJobId ? `${endpoints.start}?comment_job_id=${encodeURIComponent(commentJobId)}` : endpoints.start;
+        const value=await api(path,{method:"POST"});
         if(disposed||version!==epoch)return;
         busy=false;
-        if(render(value))schedulePoll();else if(value.completed)await onSaved();
+        if(render(value))schedulePoll();else if(value.completed)await onSaved(value);
       }catch(error){if(version===epoch){busy=false;render({status:"failed",message:error.message});}}
     };
     $("cancel").onclick=async()=>{
@@ -82,12 +188,12 @@
       $("sync").onclick=async()=>{
         $("sync").disabled=true;
         const version=epoch;
-        try{const value=await api(endpoints.sync,{method:"POST"});if(disposed||version!==epoch)return;render(value);if(value.completed)await onSaved();}
+        try{const value=await api(endpoints.sync,{method:"POST"});if(disposed||version!==epoch)return;render(value);if(value.completed)await onSaved(value);}
         catch(error){if(!disposed&&version===epoch)message(error.message);}
         finally{$("sync").disabled=false;}
       };
     }
-    const controller={refresh,dispose(){disposed=true;stop();},authorization(value){
+    const controller={refresh,dispose(){disposed=true;stop();view?.update(null);},authorization(value){
       if(value?.authorization_status==="expired")authorizationExpired=true;
       else if(value?.cookies_configured)authorizationExpired=false;
       if(value?.authorization_status==="expired"&&$("cancel").hidden){
@@ -100,10 +206,11 @@
   function mount(options={}){
     return createController({
       ...options,
-      ids:{button:"loginDouyin",cancel:"cancelDouyinLogin",sync:"syncDouyinLogin",status:"douyinLoginStatus"},
+      ids:{button:"loginDouyin",cancel:"cancelDouyinLogin",sync:"syncDouyinLogin",status:"douyinLoginStatus",view:"douyinLoginView"},
       endpoints:{
         current:"/login/douyin",start:"/login/douyin/start",sync:"/login/douyin/sync",
         status:sid=>`/login/douyin/${sid}/status`,cancel:sid=>`/login/douyin/${sid}`,
+        view:sid=>`/login/douyin/${sid}/view`,
       },
       messages:{
         button:"登录抖音",
@@ -133,5 +240,5 @@
     });
   }
   if(typeof module!=="undefined"&&module.exports)module.exports={mount,mountBilibili};
-  else root.CommentLogin={mount,mountBilibili};
+  else root.CommentLogin={mount,mountBilibili,mountView};
 })(typeof window!=="undefined"?window:globalThis);

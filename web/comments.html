@@ -5,9 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>评论中心 · VideoInsight</title>
   <link rel="stylesheet" href="/static/comments.css?v=20261201-export">
+  <link rel="stylesheet" href="/static/douyin-login-view.css?v=20261201-douyin-view">
   <script defer src="/static/comment-utils.js?v=20261201-export"></script>
   <script defer src="/static/client-identity.js?v=20261127"></script>
-  <script defer src="/static/comment-login.js?v=20261201-douyin-verification"></script>
+  <script defer src="/static/comment-login.js?v=20261201-douyin-view"></script>
   <script defer src="/static/comments.js?v=20261201-export"></script>
 </head>
 <body>
@@ -21,6 +22,7 @@
       <div id="platforms" class="platforms"></div>
       <div class="douyin-login">
         <div class="row"><button id="loginDouyin" type="button" disabled>登录抖音</button><button id="cancelDouyinLogin" class="secondary" type="button" hidden>取消登录</button><button id="syncDouyinLogin" class="secondary" type="button" hidden>重试同步评论服务</button></div>
+        <div id="douyinLoginView"></div>
         <p id="douyinLoginStatus" class="scope" role="status" aria-live="polite">正在检查抖音授权…</p>
         <p class="muted">本机打开独立无痕窗口，已登录则直接自动保存，未登录请扫码，保存后自动关闭。Cookies 加密保存在当前账号数据库，过期后需重新扫码，无需浏览器插件。</p>
       </div>

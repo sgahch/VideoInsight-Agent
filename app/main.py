@@ -620,9 +620,11 @@ def get_cookies_status(request: Request, response: Response) -> dict[str, object
     shared = shared_douyin_cookie_text(settings)
     summary = ({"exists": True, **summarize_cookie_text(shared)} if shared is not None
                else summarize_cookie_file(_cookie_storage_path()))
+    login_session = comment_login_api.active_remote_session(request) if shared_mode == "remote" else None
     return {
         **summary,
         "authorization": authorization,
+        "login_session": login_session,
         "scope": "account" if account_owner() else "administrator",
         "local_helper": helper_capabilities(request, settings),
     }
@@ -654,9 +656,10 @@ def clear_cookies(request: Request, response: Response) -> dict[str, object]:
 @app.post("/cookies/qr/start")
 def start_qr_cookie_login(
     request: Request, response: Response, x_client_id: str | None = Header(default=None),
+    comment_job_id: str | None = None,
 ) -> dict[str, object]:
     if comment_login_api.shared_platform_login_mode(request):
-        return comment_login_api.start_douyin_login(request, response, for_video=True)
+        return comment_login_api.start_douyin_login(request, response, for_video=True, comment_job_id=comment_job_id)
     response.headers["Cache-Control"] = "no-store"
     try:
         return start_qr_login(settings, _client_id_from_header(x_client_id))

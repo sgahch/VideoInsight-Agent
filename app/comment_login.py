@@ -1,6 +1,7 @@
 """Temporary Douyin and Bilibili login sessions for comment collection."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -14,7 +15,7 @@ from fastapi import HTTPException
 
 from crawler_service.credentials import CredentialStore, cookie_expiry
 from app.cookies import is_douyin_domain
-from app.remote_qr import BrowserConnection, PAGE_STATE, REMOTE_VERIFICATION_MESSAGE, RemotePageChanging
+from app.remote_qr import BrowserConnection, PAGE_STATE, RemotePageChanging, RemoteQRLoginError
 from local_helper.core import (
     BILIBILI_LOGIN_URL,
     DedicatedBrowser,
@@ -144,18 +145,33 @@ class TemporaryBilibiliBrowser(DedicatedBrowser):
 class RemoteCommentDouyinBrowser:
     def __init__(self, endpoint):
         self.connection = BrowserConnection(endpoint)
+        self.lock = threading.RLock()
+        self.closed = False
 
     def open(self, _cancelled):
         self.connection.open()
 
     def cookies(self):
-        return self.connection.cookies()
+        with self.lock:
+            return self.connection.cookies()
 
     def login_state(self):
-        return self.connection.state()
+        with self.lock:
+            return self.connection.state()
+
+    def view(self, action=None):
+        with self.lock:
+            if self.closed:
+                raise HTTPException(409, "本次抖音登录已结束。")
+            if action is None:
+                return self.connection.login_frame()
+            self.connection.login_input(action)
+            return {"ok": True}
 
     def close(self):
-        self.connection.close()
+        with self.lock:
+            self.closed = True
+            self.connection.close()
 
 
 @dataclass
@@ -169,6 +185,10 @@ class Session:
     message: str = "正在打开抖音登录窗口…"
     qr_image_url: str | None = field(default=None, repr=False)
     cancelled: threading.Event = field(default_factory=threading.Event, repr=False)
+    browser: RemoteCommentDouyinBrowser | None = field(default=None, repr=False)
+    validate: Callable[[], bool] | None = field(default=None, repr=False)
+    comment_job: tuple[str, Callable[[], bool]] | None = field(default=None, repr=False)
+    resumed_comment_job_id: str | None = None
 
 
 class LoginManager:
@@ -187,6 +207,9 @@ class LoginManager:
                 "completed": session.status == "confirmed", "expires_in": max(0, int(session.deadline-time.monotonic()))}
         if session.remote:
             data["browser_mode"] = "remote"
+            data["browser_view_available"] = session.browser is not None and session.status not in TERMINAL
+        if session.resumed_comment_job_id:
+            data["resumed_comment_job_id"] = session.resumed_comment_job_id
         if session.status == "waiting" and session.qr_image_url:
             data["qr_image_url"] = session.qr_image_url
         return data
@@ -204,10 +227,13 @@ class LoginManager:
                 raise HTTPException(404, "登录会话不存在。")
             return self._payload(session)
 
-    def start(self, owner, vault, sync, validate, platform="dy", *, remote_browser_url=None):
+    def start(self, owner, vault, sync, validate, platform="dy", *, remote_browser_url=None, comment_job=None):
         with self._lock(owner):
             current = self.latest(owner, platform)
             if current and current["status"] not in TERMINAL:
+                session = self.sessions[current["session_id"]]
+                if comment_job and session.comment_job is None:
+                    session.comment_job = comment_job
                 return current
             with self.guard:
                 if sum(s.status not in TERMINAL for s in self.sessions.values()) >= 3:
@@ -217,13 +243,36 @@ class LoginManager:
                     if session.status in TERMINAL and session.deadline < time.monotonic()-300:
                         self.sessions.pop(sid, None)
                 session = Session(uuid4().hex, owner, time.monotonic()+self.ttl,
-                                  platform=platform, remote=bool(remote_browser_url))
+                                  platform=platform, remote=bool(remote_browser_url), validate=validate, comment_job=comment_job)
                 session.message = ("正在加载抖音授权二维码…" if session.remote
                                    else f"正在打开{PLATFORM_LABELS.get(platform, platform)}登录窗口…")
                 self.sessions[session.id] = session
                 self.latest_ids[(owner, platform)] = session.id
             threading.Thread(target=self._run, args=(session, vault, sync, validate, remote_browser_url), daemon=True,
                              name=f"comment-{platform}-login").start()
+            return self._payload(session)
+
+    def view(self, sid, owner, action=None):
+        with self._lock(owner):
+            self.status(sid, owner)
+            session = self.sessions[sid]
+            if not session.browser or session.status in TERMINAL or session.cancelled.is_set() or time.monotonic() >= session.deadline:
+                raise HTTPException(409, "本次抖音登录画面暂不可用。")
+            if not session.validate or not session.validate():
+                raise HTTPException(401, "网站登录已变更，请重新登录。")
+            try:
+                return session.browser.view(action)
+            except (websocket.WebSocketException, RemoteQRLoginError):
+                raise HTTPException(409, "抖音登录画面正在切换，请刷新画面后重试。") from None
+
+    def attach_comment(self, sid, owner, comment_job):
+        with self._lock(owner):
+            self.status(sid, owner)
+            session = self.sessions[sid]
+            if session.platform != "dy" or session.status in TERMINAL or time.monotonic() >= session.deadline:
+                raise HTTPException(409, "本次抖音登录已结束。")
+            if session.comment_job is None:
+                session.comment_job = comment_job
             return self._payload(session)
 
     def cancel(self, sid, owner):
@@ -252,6 +301,10 @@ class LoginManager:
         with self._lock(owner):
             if platform != "dy":
                 raise HTTPException(409, "该平台登录态直接同步评论服务，无需重试。")
+            sid = self.latest_ids.get((owner, platform))
+            session = self.sessions.get(sid)
+            if session and session.status not in TERMINAL:
+                raise HTTPException(409, "抖音登录仍在进行，请先完成当前验证。")
             value = vault.load(owner, "dy")
             if not value:
                 raise HTTPException(409, "抖音授权已过期，请重新扫码。")
@@ -261,11 +314,20 @@ class LoginManager:
                 except Exception:
                     raise HTTPException(503, "授权已保存到数据库，评论服务暂不可用，请重试同步。") from None
                 vault.set_status(owner, "dy", "active", value["revision"])
-            sid = self.latest_ids.get((owner, platform))
-            if sid and sid in self.sessions:
-                self.sessions[sid].status, self.sessions[sid].message = "confirmed", "抖音授权已保存到当前账号数据库，并同步评论服务。"
-                return self._payload(self.sessions[sid])
+            if session and session.status == "sync_failed":
+                self._resume_comment(session)
+                session.status, session.message = "confirmed", "抖音授权已保存到当前账号数据库，并同步评论服务。"
+                return self._payload(session)
             return {"status": "confirmed", "completed": True, "message": "数据库授权已同步评论服务。"}
+
+    def _resume_comment(self, session):
+        if session.comment_job and not session.resumed_comment_job_id and session.validate and session.validate():
+            job_id, resume = session.comment_job
+            try:
+                if resume():
+                    session.resumed_comment_job_id = job_id
+            except HTTPException:
+                pass  # Cookie is already stored. The task can still be retried from its panel.
 
     def _browser_factory(self, session, vault):
         if self.browser_factory is not None:
@@ -297,6 +359,7 @@ class LoginManager:
                     return
                 session.status = "waiting"
                 if session.remote:
+                    session.browser = browser
                     session.message = "正在等待抖音二维码或手机确认。"
                 else:
                     session.message = f"{platform_label}窗口已连接，正在检测登录状态；已登录会自动保存，未登录请扫码并确认。" + ("如未显示二维码，请先点击抖音窗口中的“登录”。" if session.platform == "dy" else "")
@@ -328,7 +391,10 @@ class LoginManager:
                         if not session.cancelled.is_set():
                             session.status = "verifying"
                             session.qr_image_url = None
-                            session.message = REMOTE_VERIFICATION_MESSAGE if session.remote else (
+                            session.message = (
+                                "抖音要求安全验证。若提示在手机抖音里确认，请先在手机上操作。"
+                                "如需输入验证码，请点击「打开抖音登录画面」，在原会话里填写。"
+                            ) if session.remote else (
                                     "抖音要求二次验证。请在打开的抖音窗口中填写验证码或完成页面提示。验证成功后会自动保存。"
                             )
                     session.cancelled.wait(self.interval)
@@ -345,6 +411,7 @@ class LoginManager:
                     browser.close()
                     browser = None
                     with self._lock(session.owner):
+                        session.browser = None
                         if session.cancelled.is_set() or not validate():
                             final_status, final_message = "cancelled", "登录已取消或网站账号已退出。"
                             return
@@ -365,6 +432,7 @@ class LoginManager:
                         else:
                             if session.platform == "dy":
                                 vault.set_status(session.owner, "dy", "active", saved["revision"])
+                                self._resume_comment(session)
                             final_status, final_message = "confirmed", (
                                 "B站登录态已保存到当前账号，评论抓取可直接使用。"
                                 if session.platform == "bili" else
@@ -414,6 +482,7 @@ class LoginManager:
                 if cleanup_failed:
                     final_status, final_message = "cleanup_failed", "临时登录窗口清理失败，请关闭专用窗口并重试；请检查已保存的授权状态。"
                 session.qr_image_url = None
+                session.browser = None
                 session.status, session.message = final_status, final_message
 
 

@@ -60,6 +60,77 @@ def test_local_scan_is_bound_to_signed_account_and_never_returns_cookie(context)
     assert "synthetic" not in alice.get("/comment-api/login/douyin").text
 
 
+@pytest.mark.parametrize("from_platform", [False, True])
+def test_remote_login_view_is_account_bound_and_resumes_original_job(context, monkeypatch, from_platform):
+    import threading
+
+    config, alice, bob, _, _, manager, _ = context
+    config = replace(config, cookie_login_mode="remote", cookie_qr_browser_url="http://browser.internal:9222",
+                     comment_crawler_url="http://comments.internal", comment_crawler_token="test-token")
+    monkeypatch.setattr(main, "settings", config)
+    monkeypatch.setattr(api, "settings", config)
+    completed = threading.Event()
+    commands = []
+    job_id = "1" * 32
+    calls = []
+
+    class Remote:
+        def __init__(self, _): pass
+        def open(self): pass
+        def close(self): pass
+        def state(self): return {"verification": not completed.is_set(), "authenticated": completed.is_set()}
+        def cookies(self): return Browser().cookies() if completed.is_set() else []
+        def login_frame(self): return {"image": "test-frame", "frame": "a" * 32}
+        def login_input(self, action):
+            commands.append(action.kind)
+            completed.set()
+
+    def upstream(method, path, **kwargs):
+        calls.append((method, path, kwargs.get("params")))
+        if path == "/health":
+            return {"account_cookies": True, "credential_database": True}
+        if path == f"/jobs/{job_id}":
+            return {"platform": "dy", "status": "needs_login", "url": "https://www.douyin.com/video/7694210856855798757"}
+        return {"saved": True}
+
+    monkeypatch.setattr(login, "BrowserConnection", Remote)
+    monkeypatch.setattr(proxy, "service_request", upstream)
+    monkeypatch.setattr(proxy, "canonical_media_url", lambda url, **kwargs: url)
+    signed = TestClient(main.app, base_url="https://testserver")
+    other = TestClient(main.app, base_url="https://testserver")
+    signed.cookies.update(alice.cookies)
+    other.cookies.update(bob.cookies)
+    root = "/comment-api/login/douyin"
+    start_path = "/cookies/qr/start" if from_platform else f"{root}/start?comment_job_id={job_id}"
+    sid = signed.post(start_path).raise_for_status().json()["session_id"]
+    try:
+        wait(manager, sid, "account:" + A, {"verifying"})
+        platform = signed.get("/cookies/status").raise_for_status().json()["login_session"]
+        assert platform["session_id"] == sid and platform["browser_view_available"]
+        assert other.get("/cookies/status").raise_for_status().json()["login_session"] is None
+        if from_platform:
+            attach = f"{root}/start?comment_job_id={job_id}&existing_session_id={sid}"
+            assert signed.post(attach).raise_for_status().json()["session_id"] == sid
+        assert signed.post(f"{root}/sync").status_code == 409
+        view = f"{root}/{sid}/view"
+        assert other.get(view).status_code == 404
+        assert signed.get(view).raise_for_status().json()["image"] == "test-frame"
+        action = {"kind": "text", "frame": "a" * 32, "text": "123456"}
+        assert signed.post(view, json=action, headers={"Origin": "https://outside.invalid"}).status_code == 403
+        invalid = signed.post(view, json={**action, "kind": "navigate"})
+        assert invalid.status_code == 422 and "123456" not in invalid.text
+        assert not CredentialStore(config.db_path).public("account:" + A, "dy")["stored"]
+        signed.post(view, json=action).raise_for_status()
+        result = wait(manager, sid, "account:" + A, {"confirmed"})
+        assert result["resumed_comment_job_id"] == job_id
+        assert commands == ["text"]
+        assert calls.index(("PUT", "/platforms/dy/cookies", {"owner": "account:" + A})) < calls.index(
+            ("POST", f"/jobs/{job_id}/retry", {"owner": "account:" + A}))
+        assert signed.get(view).status_code == 409
+    finally:
+        signed.delete(f"{root}/{sid}")
+
+
 def test_platform_authorization_reuses_comment_session_and_refreshes_download_cookies(context, monkeypatch):
     config, alice, bob, _, _, manager, calls = context
     config = replace(config, comment_crawler_url="http://comments.internal", comment_crawler_token="test-token")
