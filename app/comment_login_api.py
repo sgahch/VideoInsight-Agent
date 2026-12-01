@@ -1,4 +1,4 @@
-"""Account-bound local login; the browser and Cookie never cross the public API."""
+"""Account-bound comment authorization through local or server browsers."""
 from ipaddress import ip_address
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -55,8 +55,15 @@ def require_launch_environment(request):
         raise HTTPException(503, issue)
 
 
-def local_qr_payload(request, session):
-    if session and not local_request(request):
+def remote_douyin_browser(request):
+    if (request.url.scheme == "https" and account_auth.login_required()
+            and settings.cookie_login_mode.strip().lower() in {"auto", "remote"}):
+        return settings.cookie_qr_browser_url
+    return None
+
+
+def qr_payload(request, session, *, allow_remote=False):
+    if session and not local_request(request) and not (allow_remote and session.get("browser_mode") == "remote"):
         return {key: value for key, value in session.items() if key != "qr_image_url"}
     return session
 
@@ -91,14 +98,18 @@ def _health_gate() -> None:
 @router.get("")
 def current(request: Request, response: Response):
     owner = guard(request, response)
-    return {**availability(request), "credential": CredentialStore(settings.db_path).public(owner, "dy"),
-            "session": local_qr_payload(request, login_manager.latest(owner, "dy"))}
+    remote = bool(remote_douyin_browser(request))
+    available = {"available": True, "message": None} if remote else availability(request)
+    return {**available, "credential": CredentialStore(settings.db_path).public(owner, "dy"),
+            "session": qr_payload(request, login_manager.latest(owner, "dy"), allow_remote=remote)}
 
 
 @router.post("/start")
 def start(request: Request, response: Response):
     owner = guard(request, response, mutation=True)
-    require_launch_environment(request)
+    remote_url = remote_douyin_browser(request)
+    if not remote_url:
+        require_launch_environment(request)
     _health_gate()
     def validate():
         # Revalidate the original signed session, including revocation/password changes.
@@ -106,7 +117,9 @@ def start(request: Request, response: Response):
             return identity(request) == owner
         except HTTPException:
             return False
-    return login_manager.start(owner, CredentialStore(settings.db_path), sync_callback(owner), validate, platform="dy")
+    session = login_manager.start(owner, CredentialStore(settings.db_path), sync_callback(owner), validate,
+                                  platform="dy", remote_browser_url=remote_url)
+    return qr_payload(request, session, allow_remote=bool(remote_url))
 
 
 @router.post("/sync")
@@ -117,7 +130,8 @@ def sync(request: Request, response: Response):
 
 @router.get("/{session_id}/status")
 def status(session_id: str, request: Request, response: Response):
-    return local_qr_payload(request, login_manager.status(session_id, guard(request, response)))
+    session = login_manager.status(session_id, guard(request, response))
+    return qr_payload(request, session, allow_remote=bool(remote_douyin_browser(request)))
 
 
 @router.delete("/{session_id}")
@@ -137,7 +151,7 @@ def bili_current(request: Request, response: Response):
     except Exception:
         configured = False
     return {**availability(request), "credential": {"configured": configured},
-            "session": local_qr_payload(request, login_manager.latest(owner, "bili"))}
+            "session": qr_payload(request, login_manager.latest(owner, "bili"))}
 
 
 @bilibili_router.post("/start")
@@ -158,7 +172,7 @@ def bili_start(request: Request, response: Response):
 
 @bilibili_router.get("/{session_id}/status")
 def bili_status(session_id: str, request: Request, response: Response):
-    return local_qr_payload(request, login_manager.status(session_id, guard(request, response)))
+    return qr_payload(request, login_manager.status(session_id, guard(request, response)))
 
 
 @bilibili_router.delete("/{session_id}")

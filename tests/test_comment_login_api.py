@@ -1,10 +1,12 @@
 import time
+from dataclasses import replace
 
 import pytest
 from fastapi.testclient import TestClient
 
 import app.account_auth as accounts
 import app.comments_api as proxy
+import app.comment_login as login
 import app.comment_login_api as api
 import app.main as main
 from app.comment_login import LoginManager
@@ -59,6 +61,67 @@ def test_remote_and_cross_origin_cannot_open_local_browser(context):
     assert remote.post("/comment-api/login/douyin/start").status_code == 403
     assert alice.post("/comment-api/login/douyin/start", headers={"Origin": "https://evil.invalid"}).status_code == 403
     assert not manager.sessions
+
+
+def test_public_https_comment_qr_saves_and_syncs_only_the_signed_account(context, monkeypatch):
+    config, alice, bob, _, http, manager, calls = context
+    endpoint = "http://127.0.0.1:19222"
+    monkeypatch.setattr(api, "settings", replace(config, cookie_login_mode="remote", cookie_qr_browser_url=endpoint))
+    image = "data:image/png;base64,iVBORw0KGgo="
+    browser = Browser()
+    authenticated = False
+
+    class CommentQR:
+        def __init__(self, url):
+            assert url == endpoint
+
+        def open(self):
+            pass
+
+        def cookies(self):
+            return browser.cookies() if authenticated else []
+
+        def state(self):
+            return {"image": image}
+
+        def close(self):
+            browser.close()
+
+    monkeypatch.setattr(login, "BrowserConnection", CommentQR)
+    manager.browser_factory = None
+    https, other = [TestClient(main.app, base_url="https://testserver", client=("203.0.113.10", 12345))
+                    for _ in range(2)]
+    for client, original in ((https, alice), (other, bob), (http, alice)):
+        client.cookies.update(original.cookies)
+
+    root = "/comment-api/login/douyin"
+    assert https.get(root).json()["available"] is True
+    assert http.post(f"{root}/start").status_code == 403
+    assert https.post(f"{root}/start", headers={"Origin": "https://elsewhere.invalid"}).status_code == 403
+    started = https.post(f"{root}/start", headers={"Origin": "https://testserver"})
+    assert started.status_code == 200, started.text
+    sid = started.json()["session_id"]
+    path = f"{root}/{sid}/status"
+    try:
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            public = https.get(path).json()
+            if public.get("qr_image_url"):
+                break
+        assert public["qr_image_url"] == image
+        assert "qr_image_url" not in http.get(path).json()
+        assert other.get(path).status_code == 404
+        authenticated = True
+        wait(manager, sid, "account:"+A, {"confirmed"})
+        assert https.get(path).json()["completed"] is True
+        assert "synthetic" not in https.get(root).text
+        assert browser.closed
+        assert CredentialStore(config.db_path).public("account:"+A, "dy")["status"] == "active"
+        assert not CredentialStore(config.db_path).public("account:"+B, "dy")["stored"]
+        sync = [call for call in calls if call[:2] == ("PUT", "/platforms/dy/cookies")]
+        assert len(sync) == 1 and sync[0][2]["params"] == {"owner": "account:"+A}
+    finally:
+        https.delete(f"{root}/{sid}")
 
 
 def test_qr_is_exposed_only_to_the_local_session_owner(context):

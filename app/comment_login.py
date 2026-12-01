@@ -1,4 +1,4 @@
-"""Local, temporary Douyin/Bilibili login sessions for comment collection."""
+"""Temporary Douyin and Bilibili login sessions for comment collection."""
 from __future__ import annotations
 
 from contextlib import contextmanager
@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 from fastapi import HTTPException
 
 from crawler_service.credentials import CredentialStore, cookie_expiry
+from app.remote_qr import BrowserConnection
 from local_helper.core import (
     BILIBILI_LOGIN_URL,
     DedicatedBrowser,
@@ -125,12 +126,45 @@ class TemporaryBilibiliBrowser(DedicatedBrowser):
         return _login_page_value(self, "passport.bilibili.com", BILIBILI_QR)
 
 
+class RemoteCommentDouyinBrowser:
+    def __init__(self, endpoint):
+        self.connection = BrowserConnection(endpoint)
+        self.image = None
+
+    def open(self, _cancelled):
+        self.connection.open()
+
+    def cookies(self):
+        try:
+            cookies = self.connection.cookies()
+            if douyin_login_cookies(cookies):
+                return cookies
+            state = self.connection.state()
+        except websocket.WebSocketTimeoutException:
+            raise HelperError("抖音扫码浏览器暂时未响应。") from None
+        if state.get("expired"):
+            raise BrowserEnvironmentError("抖音二维码已过期，请重新扫码。")
+        if state.get("verification"):
+            raise BrowserEnvironmentError("抖音要求额外安全验证，请完成平台验证后重试或导入 Cookies。")
+        if state.get("rejected") or state.get("login_error"):
+            raise BrowserEnvironmentError("抖音未完成本次授权，请重新扫码。")
+        self.image = None if state.get("scanned") or state.get("confirming") else state.get("image")
+        return []
+
+    def qr_image(self):
+        return self.image
+
+    def close(self):
+        self.connection.close()
+
+
 @dataclass
 class Session:
     id: str
     owner: str
     deadline: float
     platform: str = "dy"
+    remote: bool = False
     status: str = "starting"
     message: str = "正在打开抖音登录窗口…"
     qr_image_url: str | None = field(default=None, repr=False)
@@ -151,6 +185,8 @@ class LoginManager:
     def _payload(self, session):
         data = {"session_id": session.id, "status": session.status, "message": session.message,
                 "completed": session.status == "confirmed", "expires_in": max(0, int(session.deadline-time.monotonic()))}
+        if session.remote:
+            data["browser_mode"] = "remote"
         if session.status == "waiting" and session.qr_image_url:
             data["qr_image_url"] = session.qr_image_url
         return data
@@ -168,7 +204,7 @@ class LoginManager:
                 raise HTTPException(404, "登录会话不存在。")
             return self._payload(session)
 
-    def start(self, owner, vault, sync, validate, platform="dy"):
+    def start(self, owner, vault, sync, validate, platform="dy", *, remote_browser_url=None):
         with self._lock(owner):
             current = self.latest(owner, platform)
             if current and current["status"] not in TERMINAL:
@@ -180,11 +216,13 @@ class LoginManager:
                 for sid, session in list(self.sessions.items()):
                     if session.status in TERMINAL and session.deadline < time.monotonic()-300:
                         self.sessions.pop(sid, None)
-                session = Session(uuid4().hex, owner, time.monotonic()+self.ttl, platform=platform)
-                session.message = f"正在打开{PLATFORM_LABELS.get(platform, platform)}登录窗口…"
+                session = Session(uuid4().hex, owner, time.monotonic()+self.ttl,
+                                  platform=platform, remote=bool(remote_browser_url))
+                session.message = ("正在加载抖音授权二维码…" if session.remote
+                                   else f"正在打开{PLATFORM_LABELS.get(platform, platform)}登录窗口…")
                 self.sessions[session.id] = session
                 self.latest_ids[(owner, platform)] = session.id
-            threading.Thread(target=self._run, args=(session, vault, sync, validate), daemon=True,
+            threading.Thread(target=self._run, args=(session, vault, sync, validate, remote_browser_url), daemon=True,
                              name=f"comment-{platform}-login").start()
             return self._payload(session)
 
@@ -240,22 +278,26 @@ class LoginManager:
             return lambda: TemporaryBilibiliBrowser(home=home)
         return lambda: TemporaryDouyinBrowser(vault.path.parent / "comment-login")
 
-    def _run(self, session, vault, sync, validate):
+    def _run(self, session, vault, sync, validate, remote_browser_url=None):
         browser, final_status, final_message = None, "failed", "登录未完成，请重新扫码。"
         platform_label = PLATFORM_LABELS.get(session.platform, session.platform)
         try:
             if session.cancelled.is_set() or not validate():
                 final_status, final_message = "cancelled", "网站登录已变更，请重新登录后扫码。"
                 return
-            factory = self._browser_factory(session, vault)
-            browser = factory()
+            browser = (RemoteCommentDouyinBrowser(remote_browser_url) if remote_browser_url
+                       else self._browser_factory(session, vault)())
             browser.open(session.cancelled)
             read_image = getattr(browser, "qr_image", None)
             with self._lock(session.owner):
                 if session.cancelled.is_set():
                     final_status, final_message = "cancelled", "登录已取消。"
                     return
-                session.status, session.message = "waiting", f"{platform_label}窗口已连接，正在检测登录状态；已登录会自动保存，未登录请扫码并确认。" + ("如未显示二维码，请先点击抖音窗口中的“登录”。" if session.platform == "dy" else "")
+                session.status = "waiting"
+                if session.remote:
+                    session.message = "正在等待抖音二维码或手机确认，授权成功后会自动继续抓取。"
+                else:
+                    session.message = f"{platform_label}窗口已连接，正在检测登录状态；已登录会自动保存，未登录请扫码并确认。" + ("如未显示二维码，请先点击抖音窗口中的“登录”。" if session.platform == "dy" else "")
             while time.monotonic() < session.deadline:
                 if session.cancelled.is_set() or not validate():
                     final_status, final_message = "cancelled", "登录已取消或网站账号已退出。"
