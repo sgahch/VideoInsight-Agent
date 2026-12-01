@@ -183,9 +183,89 @@ def test_scanned_state_is_not_downgraded_when_platform_text_changes(login):
     assert not config.ytdlp_cookies_file.exists()
 
 
-@pytest.mark.parametrize("flag,fragment", [
-    ("verification", "安全验证"), ("rejected", "已取消"), ("login_error", "未能完成"),
-])
+def test_mobile_verification_keeps_the_remote_context_and_waits_for_real_login(login):
+    manager, browser, config = login
+    browser.page = {"verification": True, "image": IMAGE}
+    browser.confirmed.set()
+    sid = manager.start(config, "owner")["session_id"]
+    state = wait_for(manager, sid, {"verifying", "failed", "confirmed"})
+    assert state["status"] == "verifying" and state["qr_image_url"] is None
+    assert not browser.closed and not config.ytdlp_cookies_file.exists()
+    browser.page = {}
+    assert not wait_for(manager, sid, {"confirming"})["completed"]
+    assert not config.ytdlp_cookies_file.exists()
+    browser.page = {"authenticated": True}
+    assert wait_for(manager, sid, {"confirmed"})["completed"]
+    assert summarize_cookie_file(config.ytdlp_cookies_file)["has_login_cookie"]
+
+
+def test_remote_confirmation_checks_for_verification_again_after_reading_cookies(login):
+    manager, browser, config = login
+    verified = threading.Event()
+
+    def candidates():
+        browser.page = {"verification": not verified.is_set(), "authenticated": verified.is_set()}
+        return [COOKIE]
+
+    browser.cookies = candidates
+    sid = manager.start(config, "owner")["session_id"]
+    pending = wait_for(manager, sid, {"verifying", "confirmed"})
+    assert pending["status"] == "verifying" and not config.ytdlp_cookies_file.exists()
+    verified.set()
+    browser.page = {}
+    assert wait_for(manager, sid, {"confirmed"})["completed"]
+
+
+def test_remote_confirmation_retries_when_otp_submission_navigates_the_page(login):
+    manager, browser, config = login
+    settling = threading.Event()
+    navigated = threading.Event()
+    browser.confirmed.set()
+    calls = 0
+
+    def state():
+        nonlocal calls
+        calls += 1
+        if calls > 1 and not settling.is_set():
+            navigated.set()
+            raise remote_qr.RemotePageChanging("test navigation")
+        return {"authenticated": True}
+
+    browser.state = state
+    sid = manager.start(config, "owner")["session_id"]
+    assert navigated.wait(2)
+    assert not browser.closed and not config.ytdlp_cookies_file.exists()
+    settling.set()
+    assert wait_for(manager, sid, {"confirmed"})["completed"]
+
+
+def test_remote_state_checks_only_douyin_popups_in_its_own_context():
+    browser = remote_qr.BrowserConnection.__new__(remote_qr.BrowserConnection)
+    browser.context, browser.target, browser.session = "mine", "main", "main-session"
+    browser.login_opened = False
+    attached = []
+
+    def call(method, params=None, *, page=False, session_id=None):
+        if method == "Target.getTargets":
+            return {"targetInfos": [
+                {"type": "page", "targetId": "other", "browserContextId": "not-mine", "url": "https://passport.douyin.com"},
+                {"type": "page", "targetId": "outside", "browserContextId": "mine", "url": "https://douyin.com.example.invalid"},
+                {"type": "page", "targetId": "passport", "browserContextId": "mine", "url": "https://passport.douyin.com"},
+            ]}
+        if method == "Target.attachToTarget":
+            attached.append(params["targetId"])
+            return {"sessionId": "popup-session"}
+        if method == "Target.detachFromTarget":
+            return {}
+        assert method == "Runtime.evaluate" and params["expression"] == remote_qr.PAGE_STATE
+        return {"result": {"value": {"verification": session_id == "popup-session"}}}
+
+    browser.call = call
+    assert browser.state()["verification"] and browser.login_opened
+    assert attached == ["passport"]
+
+
+@pytest.mark.parametrize("flag,fragment", [("rejected", "已取消"), ("login_error", "未能完成")])
 def test_platform_authorization_failure_is_explicit_and_preserves_existing_cookies(login, flag, fragment):
     manager, browser, config = login
     config.ytdlp_cookies_file.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")

@@ -171,6 +171,9 @@ def test_online_platform_authorization_uses_signed_admin_without_a_client_id(con
         def open(self):
             pass
 
+        def state(self):
+            return {}
+
     monkeypatch.setattr(login, "BrowserConnection", AuthorizedBrowser)
     https = TestClient(main.app, base_url="https://testserver", client=("203.0.113.10", 12345))
     https.cookies.update(admin.cookies)

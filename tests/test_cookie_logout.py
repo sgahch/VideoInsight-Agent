@@ -133,6 +133,9 @@ def test_clear_cancels_in_flight_qr_confirmation_before_save(setup, monkeypatch)
         def open(self):
             pass
 
+        def state(self):
+            return {}
+
         def cookies(self):
             entered.set()
             assert release.wait(3)

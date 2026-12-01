@@ -1,6 +1,6 @@
 (function(root) {
   "use strict";
-  const active = value => ["starting", "waiting", "syncing"].includes(value);
+  const active = value => ["starting", "waiting", "verifying", "syncing"].includes(value);
   function createController(config) {
     const {
       api, ids, endpoints, messages, elements,

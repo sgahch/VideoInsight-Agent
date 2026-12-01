@@ -13,7 +13,8 @@ from urllib.parse import urlsplit
 from fastapi import HTTPException
 
 from crawler_service.credentials import CredentialStore, cookie_expiry
-from app.remote_qr import BrowserConnection
+from app.cookies import is_douyin_domain
+from app.remote_qr import BrowserConnection, PAGE_STATE, REMOTE_VERIFICATION_MESSAGE, RemotePageChanging
 from local_helper.core import (
     BILIBILI_LOGIN_URL,
     DedicatedBrowser,
@@ -41,7 +42,11 @@ def _login_page_value(browser, hostname, expression):
                    and urlsplit(item.get("url", "")).hostname == hostname), None)
     if not target:
         return None
-    session = browser.call("Target.attachToTarget", {"targetId": target["targetId"], "flatten": True})["sessionId"]
+    return _target_page_value(browser, target["targetId"], expression)
+
+
+def _target_page_value(browser, target_id, expression):
+    session = browser.call("Target.attachToTarget", {"targetId": target_id, "flatten": True})["sessionId"]
     try:
         result = browser.call("Runtime.evaluate", {"expression": expression, "returnByValue": True}, session_id=session)
         return result.get("result", {}).get("value")
@@ -95,12 +100,22 @@ class TemporaryDouyinBrowser(DedicatedBrowser):
         finally:
             self.call("Target.detachFromTarget", {"sessionId": session})
 
-    def qr_image(self):
-        from app.remote_qr import PAGE_STATE
-        state = _login_page_value(self, "www.douyin.com", PAGE_STATE) or {}
-        if not any(state.get(mark) for mark in ("expired", "verification", "scanned", "confirming")):
-            return state.get("image")
-        return None
+    def login_state(self):
+        current = None
+        for target in self.call("Target.getTargets").get("targetInfos", []):
+            host = urlsplit(target.get("url", "")).hostname or ""
+            if target.get("type") != "page" or not is_douyin_domain(host):
+                continue
+            try:
+                state = _target_page_value(self, target["targetId"], PAGE_STATE)
+            except HelperError:
+                continue  # A verification tab may close while we read it.
+            if state is not None:
+                if state.get("verification"):
+                    return state
+                if current is None or state.get("authenticated") or (state.get("image") and not current.get("authenticated")):
+                    current = state
+        return current
 
 
 class TemporaryBilibiliBrowser(DedicatedBrowser):
@@ -129,30 +144,15 @@ class TemporaryBilibiliBrowser(DedicatedBrowser):
 class RemoteCommentDouyinBrowser:
     def __init__(self, endpoint):
         self.connection = BrowserConnection(endpoint)
-        self.image = None
 
     def open(self, _cancelled):
         self.connection.open()
 
     def cookies(self):
-        try:
-            cookies = self.connection.cookies()
-            if douyin_login_cookies(cookies):
-                return cookies
-            state = self.connection.state()
-        except websocket.WebSocketTimeoutException:
-            raise HelperError("抖音扫码浏览器暂时未响应。") from None
-        if state.get("expired"):
-            raise BrowserEnvironmentError("抖音二维码已过期，请重新扫码。")
-        if state.get("verification"):
-            raise BrowserEnvironmentError("抖音要求额外安全验证，请完成平台验证后重试或导入 Cookies。")
-        if state.get("rejected") or state.get("login_error"):
-            raise BrowserEnvironmentError("抖音未完成本次授权，请重新扫码。")
-        self.image = None if state.get("scanned") or state.get("confirming") else state.get("image")
-        return []
+        return self.connection.cookies()
 
-    def qr_image(self):
-        return self.image
+    def login_state(self):
+        return self.connection.state()
 
     def close(self):
         self.connection.close()
@@ -281,6 +281,7 @@ class LoginManager:
     def _run(self, session, vault, sync, validate, remote_browser_url=None):
         browser, final_status, final_message = None, "failed", "登录未完成，请重新扫码。"
         platform_label = PLATFORM_LABELS.get(session.platform, session.platform)
+        verification_seen = False
         try:
             if session.cancelled.is_set() or not validate():
                 final_status, final_message = "cancelled", "网站登录已变更，请重新登录后扫码。"
@@ -289,6 +290,7 @@ class LoginManager:
                        else self._browser_factory(session, vault)())
             browser.open(session.cancelled)
             read_image = getattr(browser, "qr_image", None)
+            read_state = getattr(browser, "login_state", None)
             with self._lock(session.owner):
                 if session.cancelled.is_set():
                     final_status, final_message = "cancelled", "登录已取消。"
@@ -303,13 +305,34 @@ class LoginManager:
                     final_status, final_message = "cancelled", "登录已取消或网站账号已退出。"
                     return
                 try:
-                    captured = browser.cookies()
+                    state = read_state() if read_state else None
+                    cookies = []
+                    if not (state or {}).get("verification") and (not verification_seen or state is not None):
+                        captured = browser.cookies()
+                        cookies = douyin_login_cookies(captured) if session.platform == "dy" else bilibili_login_cookies(captured)
+                        if cookies and read_state:
+                            state = read_state()
+                            if state is None or (verification_seen and not state.get("authenticated")):
+                                cookies = []
+                except (websocket.WebSocketTimeoutException, RemotePageChanging):
+                    session.cancelled.wait(self.interval)
+                    continue
                 except HelperError as exc:
                     if isinstance(exc.__context__, websocket.WebSocketTimeoutException):
                         session.cancelled.wait(self.interval)
                         continue
                     raise
-                cookies = douyin_login_cookies(captured) if session.platform == "dy" else bilibili_login_cookies(captured)
+                if state and state.get("verification"):
+                    verification_seen = True
+                    with self._lock(session.owner):
+                        if not session.cancelled.is_set():
+                            session.status = "verifying"
+                            session.qr_image_url = None
+                            session.message = REMOTE_VERIFICATION_MESSAGE if session.remote else (
+                                    "抖音要求二次验证。请在打开的抖音窗口中填写验证码或完成页面提示。验证成功后会自动保存。"
+                            )
+                    session.cancelled.wait(self.interval)
+                    continue
                 if cookies:
                     content = "; ".join(f"{item['name']}={item['value']}" for item in cookies)
                     if any(c in content for c in ("\r", "\n", "\x00")):
@@ -349,13 +372,25 @@ class LoginManager:
                             )
                         session.status, session.message = final_status, final_message
                     return
-                if read_image:
-                    try:
-                        image = read_image()
-                    except Exception:
-                        # Showing the QR in the task is optional to the platform login window.
-                        image = None
+                if session.remote and state:
+                    if state.get("expired") and not verification_seen:
+                        final_status, final_message = "expired", "抖音二维码已过期，请重新扫码。"
+                        return
+                    if state.get("rejected") or state.get("login_error"):
+                        raise BrowserEnvironmentError("抖音未完成本次授权，请重新扫码。")
+                if read_image or read_state:
+                    image = None
+                    if state is not None and not any(state.get(mark) for mark in ("expired", "scanned", "confirming")):
+                        image = state.get("image")
+                    elif read_image:
+                        try:
+                            image = read_image()
+                        except Exception:
+                            pass  # The user can still scan in the platform window.
                     with self._lock(session.owner):
+                        if session.status == "verifying":
+                            session.status = "waiting"
+                            session.message = "正在确认抖音登录结果。"
                         session.qr_image_url = (
                             image if isinstance(image, str) and len(image) <= 262144
                             and image.startswith(PNG_PREFIX) else None

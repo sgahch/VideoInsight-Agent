@@ -75,3 +75,17 @@ def test_security_verification_is_detected_only_inside_login_component(browser):
     evaluate(browser, """document.getElementById('douyin_login_comp_scan_code_login_content')
         .textContent = '请完成安全验证'""")
     assert browser.state()["verification"]
+
+
+def test_visible_sms_input_is_recognized_outside_the_old_qr_container(browser):
+    render(browser, '<input id="sms" autocomplete="one-time-code" style="display:none">')
+    assert not browser.state()["verification"]
+    evaluate(browser, "document.getElementById('sms').style.display = 'block'")
+    assert browser.state()["verification"]
+
+
+def test_alternate_sms_login_field_does_not_hide_a_live_qr(browser):
+    render(browser, f'<div id="douyin_login_comp_scan_code_qrcode"><img width="48" height="48" src="{IMAGE}"></div>'
+           '<input placeholder="请输入验证码">')
+    state = browser.state()
+    assert state["image"] == IMAGE and not state["verification"]

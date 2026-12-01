@@ -113,6 +113,79 @@ class Browser:
         self.closed = True
 
 
+@pytest.mark.parametrize("remote", [False, True])
+def test_douyin_sms_verification_holds_the_window_and_defers_saving(tmp_path, monkeypatch, remote):
+    verified = threading.Event()
+
+    class VerificationBrowser(Browser):
+        def open(self, cancelled=None):
+            pass
+
+        def state(self):
+            return {"verification": not verified.is_set(), "authenticated": verified.is_set()}
+
+        login_state = state
+
+    browser = VerificationBrowser()
+    monkeypatch.setattr("app.comment_login.BrowserConnection", lambda _: browser)
+    vault = CredentialStore(tmp_path / "db.sqlite")
+    saved = []
+    manager = LoginManager(browser_factory=lambda: browser, interval=0.005)
+    sid = manager.start("alice", vault, lambda *args: saved.append(args), lambda: True,
+                        remote_browser_url="http://private-browser:9222" if remote else None)["session_id"]
+    try:
+        pending = wait(manager, sid, "alice", {"verifying", "confirmed", "failed"})
+        assert pending["status"] == "verifying" and not pending["completed"]
+        assert "验证码" in pending["message"]
+        assert ("手机抖音" if remote else "抖音窗口") in pending["message"]
+        assert not browser.closed and vault.load("alice", "dy") is None and not saved
+        verified.set()
+        assert wait(manager, sid, "alice", {"confirmed"})["completed"]
+        assert browser.closed and len(saved) == 1
+        assert vault.load("alice", "dy")["content"] == "sessionid=synthetic=private"
+    finally:
+        manager.cancel(sid, "alice")
+
+
+def test_local_sms_state_prefers_owned_passport_popup(tmp_path, monkeypatch):
+    from app import comment_login
+    browser = comment_login.TemporaryDouyinBrowser(tmp_path)
+    browser.call = lambda method: {"targetInfos": [
+        {"type": "page", "targetId": "main", "url": "https://www.douyin.com/user/self"},
+        {"type": "page", "targetId": "outside", "url": "https://douyin.com.example.invalid/"},
+        {"type": "page", "targetId": "passport", "url": "https://passport.douyin.com/verify"},
+    ]}
+    def page_value(_, target_id, expression):
+        assert target_id != "outside"
+        return {"verification": True} if target_id == "passport" else {"image": "test"}
+    monkeypatch.setattr(comment_login, "_target_page_value", page_value)
+    assert browser.login_state()["verification"] is True
+
+
+def test_confirmation_rechecks_for_a_challenge_opened_during_cookie_read(tmp_path):
+    required, verified = threading.Event(), threading.Event()
+
+    class LateChallengeBrowser(Browser):
+        def cookies(self):
+            required.set()
+            return super().cookies()
+
+        def login_state(self):
+            return {"verification": required.is_set() and not verified.is_set(), "authenticated": verified.is_set()}
+
+    browser = LateChallengeBrowser()
+    vault = CredentialStore(tmp_path / "db.sqlite")
+    manager = LoginManager(browser_factory=lambda: browser, interval=0.005)
+    sid = manager.start("alice", vault, lambda *args: None, lambda: True)["session_id"]
+    try:
+        pending = wait(manager, sid, "alice", {"verifying", "confirmed"})
+        assert pending["status"] == "verifying" and vault.load("alice", "dy") is None
+        verified.set()
+        assert wait(manager, sid, "alice", {"confirmed"})["completed"]
+    finally:
+        manager.cancel(sid, "alice")
+
+
 def test_scan_saves_to_private_db_syncs_and_cleans_without_exposing_cookie(tmp_path):
     vault, browser, synced = CredentialStore(tmp_path/"account.db"), Browser(), []
     manager = LoginManager(browser_factory=lambda: browser, interval=0)

@@ -34,6 +34,27 @@ test('pending sync survives refresh and retries without scanning again',async()=
   assert.equal(nodes.syncDouyinLogin.hidden,true);
 });
 
+test('SMS verification keeps polling the same login until it is confirmed', async () => {
+  let verified = false;
+  const {nodes, timers} = setup(async path => {
+    if (path === '/login/douyin') return {available: true};
+    if (path.endsWith('/start')) return {session_id: 'sms', status: 'waiting'};
+    assert.equal(path, '/login/douyin/sms/status');
+    return verified ? {status: 'confirmed', completed: true, message: '授权已保存'}
+      : {status: 'verifying', message: '请在抖音窗口填写验证码'};
+  });
+  await flush();
+  await nodes.loginDouyin.onclick();
+  await timers.pop()();
+  assert.equal(nodes.loginDouyin.disabled, true);
+  assert.equal(nodes.cancelDouyinLogin.hidden, false);
+  assert.match(nodes.douyinLoginStatus.textContent, /验证码/);
+  verified = true;
+  await timers.pop()();
+  assert.equal(nodes.douyinLoginStatus.textContent, '授权已保存');
+  assert.equal(nodes.cancelDouyinLogin.hidden, true);
+});
+
 test('restricted server shows its startup remedy instead of remote-access advice',async()=>{
   const {nodes}=setup(async()=>({available:false,message:'请从普通 PowerShell 启动本机服务，无需管理员权限。',credential:{status:'missing'}}));
   await flush();

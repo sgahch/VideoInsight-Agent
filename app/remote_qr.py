@@ -26,20 +26,37 @@ POLL_SECONDS = 2
 TERMINAL = {"confirmed", "expired", "cancelled", "failed"}
 PNG_PREFIX = "data:" + "image/png;" + "base64,"
 LOGGER = logging.getLogger("uvicorn.error")
+REMOTE_VERIFICATION_MESSAGE = (
+    "抖音要求安全验证。请先在手机抖音里完成验证，页面会继续检测。"
+    "如果必须在浏览器填写验证码，请使用本机抖音登录窗口完成后导入授权。"
+)
 PAGE_STATE = r"""(() => {
     const box = document.querySelector('#douyin_login_comp_scan_code_qrcode');
     const img = box?.querySelector('img');
     const root = document.querySelector('#douyin_login_comp_scan_code_login_content')
         || document.querySelector('#douyin_login_comp_scan_code')
         || box?.parentElement?.parentElement;
+    const visible = (node) => {
+        if (!node) return false;
+        const rect = node.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0 && getComputedStyle(node).visibility === 'visible';
+    };
     const text = (root?.innerText || '').slice(0, 3000);
+    const otp = !visible(img) && [...document.querySelectorAll('input[autocomplete="one-time-code"], input[placeholder*="验证码"], input[aria-label*="验证码"]')].some(visible);
+    const douyinPage = location.protocol === 'https:' && (location.hostname === 'douyin.com' || location.hostname.endsWith('.douyin.com'));
+    const challengeTitle = douyinPage && /验证码|安全验证|人机验证|短信验证|手机号验证/.test(document.title);
+    let authenticated = false;
+    if (douyinPage) {
+        try { authenticated = localStorage.getItem('HasUserLogin') === '1'; } catch (_) {}
+    }
     return {
         image: img?.src?.startsWith('data:image/png;base64,') ? img.src : null,
         login_visible: !!root && root.getBoundingClientRect().width > 0,
         scanned: /扫码成功|扫描成功|请在手机上确认|请在抖音.*确认/.test(text),
         confirming: /登录成功|授权成功|正在登录|登录中/.test(text),
         expired: /二维码已失效|二维码已过期|点击刷新/.test(text),
-        verification: /请完成.*验证|安全验证|滑块验证|短信验证|验证失败/.test(text),
+        verification: challengeTitle || otp || (visible(root) && /请完成.*验证|安全验证|滑块验证|短信验证|手机号验证|验证手机号|验证失败/.test(text)),
+        authenticated,
         rejected: /已取消登录|登录已取消|授权已取消|已拒绝登录|已拒绝授权/.test(text),
         login_error: /登录失败|授权失败|登录异常|操作过于频繁|系统繁忙|网络异常/.test(text)
     };
@@ -58,6 +75,10 @@ class RemoteQRLoginError(Exception):
     def __init__(self, message: str, status_code: int = 400):
         super().__init__(message)
         self.status_code = status_code
+
+
+class RemotePageChanging(RemoteQRLoginError):
+    """The login document changed during a CDP evaluation."""
 
 
 class BrowserConnection:
@@ -80,30 +101,37 @@ class BrowserConnection:
         )
         self.ids = itertools.count(1)
         self.context: str | None = None
+        self.target: str | None = None
         self.session: str | None = None
         self.login_opened = False
 
-    def call(self, method: str, params: dict | None = None, *, page: bool = False) -> dict:
+    def call(self, method: str, params: dict | None = None, *, page: bool = False,
+             session_id: str | None = None) -> dict:
         number = next(self.ids)
         command = {"id": number, "method": method, "params": params or {}}
-        if page:
-            command["sessionId"] = self.session
+        if page or session_id:
+            command["sessionId"] = session_id or self.session
         self.ws.send(json.dumps(command))
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             response = json.loads(self.ws.recv())
             if response.get("id") == number:
                 if "error" in response:
+                    message = response["error"].get("message", "").casefold()
+                    if method == "Runtime.evaluate" and any(reason in message for reason in (
+                        "execution context was destroyed", "cannot find context", "cannot find default execution context",
+                    )):
+                        raise RemotePageChanging("正在切换抖音验证页面。")
                     raise RemoteQRLoginError("扫码浏览器响应异常，请刷新二维码重试。")
                 return response.get("result", {})
         raise RemoteQRLoginError("扫码浏览器响应超时，请刷新二维码重试。")
 
     def open(self) -> None:
         self.context = self.call("Target.createBrowserContext", {"disposeOnDetach": True})["browserContextId"]
-        target = self.call("Target.createTarget", {
+        self.target = self.call("Target.createTarget", {
             "url": "about:blank", "browserContextId": self.context,
         })["targetId"]
-        self.session = self.call("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
+        self.session = self.call("Target.attachToTarget", {"targetId": self.target, "flatten": True})["sessionId"]
         self.call("Page.enable", page=True)
         self.call("Network.enable", page=True)
         self.call("Network.setBlockedURLs", {
@@ -122,14 +150,39 @@ class BrowserConnection:
             and (item.get("expires", -1) <= 0 or item["expires"] > time.time())
         ]
 
-    def state(self) -> dict:
-        result = self.call("Runtime.evaluate", {
-            "expression": PAGE_STATE, "returnByValue": True,
-        }, page=True)
+    def _page_state(self, session_id: str | None = None) -> dict:
+        route = {"session_id": session_id} if session_id else {"page": True}
+        result = self.call("Runtime.evaluate", {"expression": PAGE_STATE, "returnByValue": True}, **route)
         if result.get("exceptionDetails"):
             raise RemoteQRLoginError("登录页面状态读取失败，请刷新二维码重试。")
-        state = result.get("result", {}).get("value") or {}
-        if state.get("image") or state.get("login_visible"):
+        return result.get("result", {}).get("value") or {}
+
+    def state(self) -> dict:
+        state = self._page_state()
+        if self.context and not state.get("verification"):
+            for target in self.call("Target.getTargets").get("targetInfos", []):
+                if target.get("browserContextId") != self.context or target.get("type") != "page":
+                    continue
+                target_id = target["targetId"]
+                host = urlsplit(target.get("url", "")).hostname or ""
+                if target_id == self.target or not is_douyin_domain(host):
+                    continue
+                try:
+                    popup = self.call("Target.attachToTarget", {"targetId": target_id, "flatten": True})["sessionId"]
+                    try:
+                        popup_state = self._page_state(popup)
+                    finally:
+                        self.call("Target.detachFromTarget", {"sessionId": popup})
+                except RemotePageChanging:
+                    raise
+                except RemoteQRLoginError:
+                    continue  # Douyin may have just closed this verification window.
+                if popup_state.get("verification"):
+                    state = popup_state
+                    break
+                if popup_state.get("authenticated"):
+                    state["authenticated"] = True
+        if state.get("image") or state.get("login_visible") or state.get("verification"):
             self.login_opened = True
         # A disappearing QR is part of authorization, not a reason to reopen login.
         if not self.login_opened:
@@ -241,7 +294,7 @@ class RemoteQRLoginManager:
         with self.lock:
             if session.cancel.is_set() and status != "cancelled":
                 return
-            if status in {"scanned", "confirming"} and session.authorization_started is None:
+            if status in {"scanned", "confirming", "verifying"} and session.authorization_started is None:
                 session.authorization_started = time.monotonic()
             if session.status != status:
                 LOGGER.info(
@@ -249,13 +302,14 @@ class RemoteQRLoginManager:
                     session.session_id[:8], status, time.monotonic() - session.started,
                 )
             session.status, session.message = status, message
-            if status in TERMINAL:
+            if status in TERMINAL or status == "verifying":
                 session.image = None
             elif image:
                 session.image = image
 
     def _run(self, session: LoginSession, runtime_settings: Settings) -> None:
         browser = None
+        verification_seen = False
         try:
             browser = BrowserConnection(runtime_settings.cookie_qr_browser_url or "")
             browser.open()
@@ -267,8 +321,21 @@ class RemoteQRLoginManager:
                         message = "二维码已过期，请点击刷新。"
                     self._update(session, "expired", message)
                     return
-                cookies = browser.cookies()
-                if any(cookie["name"] in LOGIN_COOKIE_NAMES for cookie in cookies):
+                try:
+                    state = browser.state()
+                    cookies = [] if state.get("verification") else browser.cookies()
+                    has_login = any(cookie["name"] in LOGIN_COOKIE_NAMES for cookie in cookies)
+                    if has_login:
+                        state = browser.state()
+                except (websocket.WebSocketTimeoutException, RemotePageChanging):
+                    session.cancel.wait(POLL_SECONDS)
+                    continue
+                if state.get("verification"):
+                    verification_seen = True
+                    self._update(session, "verifying", REMOTE_VERIFICATION_MESSAGE)
+                    session.cancel.wait(POLL_SECONDS)
+                    continue
+                if has_login and (not verification_seen or state.get("authenticated")):
                     with self.lock:
                         if session.cancel.is_set():
                             return
@@ -278,7 +345,6 @@ class RemoteQRLoginManager:
                             raise RemoteQRLoginError("已收到抖音登录态，但服务器保存失败，请联系管理员处理。") from exc
                         self._update(session, "confirmed", "登录成功，Cookies 已自动保存。")
                     return
-                state = browser.state()
                 image = state.get("image")
                 if image:
                     # Only accept a bounded PNG from the owned login component.
@@ -287,11 +353,9 @@ class RemoteQRLoginManager:
                     raw = base64.b64decode(image.removeprefix("data:image/png;base64,"), validate=True)
                     if not image.startswith("data:image/png;base64,") or not raw.startswith(b"\x89PNG\r\n\x1a\n") or len(raw) > 256_000:
                         raise RemoteQRLoginError("平台返回的二维码无效，请刷新重试。")
-                if state.get("expired"):
+                if state.get("expired") and not verification_seen:
                     self._update(session, "expired", "二维码已过期，请点击刷新。")
                     return
-                if state.get("verification"):
-                    raise RemoteQRLoginError("抖音要求额外安全验证，尚未完成登录。请完成平台验证后重试，或手动导入 Cookies。")
                 if state.get("rejected"):
                     raise RemoteQRLoginError("本次抖音登录授权已取消，请重新扫码。")
                 if state.get("login_error"):
@@ -301,14 +365,14 @@ class RemoteQRLoginManager:
                     if session.authorization_started is not None and time.monotonic() - session.authorization_started > 15:
                         message = "已扫码；若已在手机上确认，请稍候，正在等待抖音返回登录结果。"
                     self._update(session, "scanned", message, image)
-                elif state.get("confirming") or (session.image and not image):
+                elif state.get("confirming") or session.status == "verifying" or (session.image and not image):
                     message = "登录页面已更新，正在核验抖音返回的登录结果，请勿重复扫码或刷新。"
                     if session.authorization_started is not None and time.monotonic() - session.authorization_started > 20:
                         message = "尚未收到有效登录态，请检查抖音 App 是否需要额外验证；本页会继续检测。"
                     self._update(session, "confirming", message)
                 elif image and session.status not in {"scanned", "confirming"}:
                     self._update(session, "waiting", "使用抖音 App 扫码，并在手机上确认登录。", image)
-                elif elapsed > PAGE_LOAD_SECONDS and not session.image:
+                elif elapsed > PAGE_LOAD_SECONDS and session.authorization_started is None and not session.image:
                     raise RemoteQRLoginError("抖音二维码加载失败，请刷新重试；平台可能暂时限制了服务器访问。")
                 session.cancel.wait(POLL_SECONDS)
         except Exception as exc:

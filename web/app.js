@@ -2176,6 +2176,7 @@
     }
     els.qrImage.hidden = !imageUrl;
     els.qrPlaceholder.hidden = !!imageUrl;
+    if (session.status === "verifying") els.qrPlaceholder.textContent = "等待抖音验证";
     els.qrStage.setAttribute("aria-busy", String(session.status === "starting"));
     els.saveQrImage.hidden = !imageUrl;
     els.qrMobileHint.hidden = !imageUrl;
