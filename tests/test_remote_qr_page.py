@@ -82,7 +82,8 @@ def test_visible_sms_input_is_recognized_outside_the_old_qr_container(browser):
     render(browser, '<input id="sms" autocomplete="one-time-code" style="display:none">')
     assert not browser.state()["verification"]
     evaluate(browser, "document.getElementById('sms').style.display = 'block'")
-    assert browser.state()["verification"]
+    state = browser.state()
+    assert state["verification"] and state["code_only_verification"]
 
 
 def test_alternate_sms_login_field_does_not_hide_a_live_qr(browser):

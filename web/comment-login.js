@@ -44,7 +44,8 @@
         image.hidden = form.hidden = keys.hidden = false;
         message.textContent = "先点击画面里的验证码输入框，再填写并确认。";
       } catch (error) {
-        if (expected === generation) message.textContent = "抖音画面正在切换，稍后会刷新。";
+        if (expected === generation) message.textContent = error.status && error.message
+          ? error.message : "抖音登录画面暂时加载不到，正在重试。";
       } finally {
         loading = false;
         schedule();

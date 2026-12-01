@@ -46,6 +46,7 @@ PAGE_STATE = r"""(() => {
     const otp = !visible(img) && [...document.querySelectorAll('input[autocomplete="one-time-code"], input[placeholder*="验证码"], input[aria-label*="验证码"]')].some(visible);
     const douyinPage = location.protocol === 'https:' && (location.hostname === 'douyin.com' || location.hostname.endsWith('.douyin.com'));
     const challengeTitle = douyinPage && /验证码|安全验证|人机验证|短信验证|手机号验证/.test(document.title);
+    const challenge = challengeTitle || (visible(root) && /请完成.*验证|安全验证|滑块验证|短信验证|手机号验证|验证手机号|验证失败/.test(text));
     let authenticated = false;
     if (douyinPage) {
         try { authenticated = localStorage.getItem('HasUserLogin') === '1'; } catch (_) {}
@@ -53,10 +54,11 @@ PAGE_STATE = r"""(() => {
     return {
         image: img?.src?.startsWith('data:image/png;base64,') ? img.src : null,
         login_visible: !!root && root.getBoundingClientRect().width > 0,
-        scanned: /扫码成功|扫描成功|请在手机上确认|请在抖音.*确认/.test(text),
+        scanned: /扫码成功|扫描成功|已扫码|扫码已完成|请在手机(?:抖音)?上确认|请在抖音.*确认/.test(text),
         confirming: /登录成功|授权成功|正在登录|登录中/.test(text),
         expired: /二维码已失效|二维码已过期|点击刷新/.test(text),
-        verification: challengeTitle || otp || (visible(root) && /请完成.*验证|安全验证|滑块验证|短信验证|手机号验证|验证手机号|验证失败/.test(text)),
+        verification: challenge || otp,
+        code_only_verification: otp && !challenge,
         authenticated,
         rejected: /已取消登录|登录已取消|授权已取消|已拒绝登录|已拒绝授权/.test(text),
         login_error: /登录失败|授权失败|登录异常|操作过于频繁|系统繁忙|网络异常/.test(text)

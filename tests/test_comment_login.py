@@ -1,5 +1,6 @@
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from fastapi import HTTPException
@@ -111,6 +112,92 @@ class Browser:
         return [{"name": "sessionid", "value": "synthetic=private", "domain": ".douyin.com", "expires": time.time()+60}]
     def close(self):
         self.closed = True
+
+
+def test_remote_scan_reports_phone_confirmation_without_showing_the_old_qr(tmp_path, monkeypatch):
+    from app.remote_qr import PNG_PREFIX
+
+    qr = PNG_PREFIX + "synthetic"
+    stage = {"state": {"verification": True, "code_only_verification": True}, "initial_reads": 0}
+    initial_read, returned_to_qr = threading.Event(), threading.Event()
+
+    class ScanBrowser(Browser):
+        def open(self):
+            pass
+
+        def state(self):
+            if stage["state"].get("code_only_verification"):
+                stage["initial_reads"] += 1
+                if stage["initial_reads"] == 2:
+                    initial_read.set()
+            if "returned" in stage:
+                stage["returned"] += 1
+                if stage["returned"] == 2:
+                    returned_to_qr.set()
+            return stage["state"]
+
+        def cookies(self):
+            return []
+
+    monkeypatch.setattr("app.comment_login.BrowserConnection", lambda _: ScanBrowser())
+    manager = LoginManager(interval=.005)
+    vault = CredentialStore(tmp_path / "db.sqlite")
+    sid = manager.start("alice", vault, lambda *_: None, lambda: True,
+                        remote_browser_url="http://private-browser:9222")["session_id"]
+    try:
+        assert initial_read.wait(1)
+        assert manager.status(sid, "alice")["status"] == "waiting"
+        stage["state"] = {"image": qr}
+        until = time.monotonic() + 1
+        while manager.status(sid, "alice").get("qr_image_url") != qr:
+            assert time.monotonic() < until, "No QR was displayed"
+            time.sleep(.005)
+        stage["state"] = {"scanned": True}
+        scanned = wait(manager, sid, "alice", {"verifying"})
+        assert "手机抖音" in scanned["message"] and "qr_image_url" not in scanned
+        stage.update(state={"image": qr}, returned=0)
+        assert returned_to_qr.wait(1)
+        pending = manager.status(sid, "alice")
+        assert pending["status"] == "verifying" and "qr_image_url" not in pending
+        assert vault.load("alice", "dy") is None
+    finally:
+        manager.cancel(sid, "alice")
+
+
+def test_remote_frame_request_does_not_block_cancelling_the_same_login(tmp_path, monkeypatch):
+    capturing, release = threading.Event(), threading.Event()
+
+    class SlowFrameBrowser(Browser):
+        def open(self):
+            pass
+
+        def cookies(self):
+            return []
+
+        def state(self):
+            return {}
+
+        def login_frame(self):
+            capturing.set()
+            assert release.wait(3)
+            return {"image": "private frame"}
+
+    monkeypatch.setattr("app.comment_login.BrowserConnection", lambda _: SlowFrameBrowser())
+    manager = LoginManager(interval=.005)
+    sid = manager.start("alice", CredentialStore(tmp_path / "db.sqlite"), lambda *_: None, lambda: True,
+                        remote_browser_url="http://private-browser:9222")["session_id"]
+    wait(manager, sid, "alice", {"waiting"})
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        frame = executor.submit(manager.view, sid, "alice")
+        try:
+            assert capturing.wait(1)
+            cancelled = executor.submit(manager.cancel, sid, "alice").result(timeout=.75)
+            assert cancelled["status"] == "cancelled"
+        finally:
+            release.set()
+        with pytest.raises(HTTPException) as exc:
+            frame.result(timeout=1)
+        assert exc.value.status_code == 409
 
 
 @pytest.mark.parametrize("remote", [False, True])

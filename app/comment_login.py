@@ -252,18 +252,33 @@ class LoginManager:
                              name=f"comment-{platform}-login").start()
             return self._payload(session)
 
+    def _active_view_browser(self, sid, owner):
+        session = self.sessions.get(sid)
+        if not session or session.owner != owner:
+            raise HTTPException(404, "登录会话不存在。")
+        if not session.browser or session.status in TERMINAL or session.cancelled.is_set() or time.monotonic() >= session.deadline:
+            raise HTTPException(409, "本次抖音登录画面暂不可用。")
+        if not session.validate or not session.validate():
+            raise HTTPException(401, "网站登录已变更，请重新登录。")
+        return session.browser
+
     def view(self, sid, owner, action=None):
-        with self._lock(owner):
-            self.status(sid, owner)
-            session = self.sessions[sid]
-            if not session.browser or session.status in TERMINAL or session.cancelled.is_set() or time.monotonic() >= session.deadline:
-                raise HTTPException(409, "本次抖音登录画面暂不可用。")
-            if not session.validate or not session.validate():
-                raise HTTPException(401, "网站登录已变更，请重新登录。")
-            try:
-                return session.browser.view(action)
-            except (websocket.WebSocketException, RemoteQRLoginError):
-                raise HTTPException(409, "抖音登录画面正在切换，请刷新画面后重试。") from None
+        try:
+            with self._lock(owner):
+                browser = self._active_view_browser(sid, owner)
+                if action is not None:
+                    return browser.view(action)
+            # A slow screenshot must not hold up status requests or cancellation.
+            frame = browser.view()
+            with self._lock(owner):
+                self._active_view_browser(sid, owner)
+            return frame
+        except websocket.WebSocketConnectionClosedException:
+            raise HTTPException(503, "抖音登录浏览器连接已断开，请重新扫码。") from None
+        except websocket.WebSocketTimeoutException:
+            raise HTTPException(503, "抖音登录画面响应超时，正在重试。") from None
+        except (websocket.WebSocketException, RemoteQRLoginError):
+            raise HTTPException(409, "抖音登录画面正在切换，稍后会刷新。") from None
 
     def attach_comment(self, sid, owner, comment_job):
         with self._lock(owner):
@@ -344,6 +359,7 @@ class LoginManager:
         browser, final_status, final_message = None, "failed", "登录未完成，请重新扫码。"
         platform_label = PLATFORM_LABELS.get(session.platform, session.platform)
         verification_seen = False
+        scan_started = qr_offered = False
         try:
             if session.cancelled.is_set() or not validate():
                 final_status, final_message = "cancelled", "网站登录已变更，请重新登录后扫码。"
@@ -360,7 +376,7 @@ class LoginManager:
                 session.status = "waiting"
                 if session.remote:
                     session.browser = browser
-                    session.message = "正在等待抖音二维码或手机确认。"
+                    session.message = "正在等待抖音二维码…"
                 else:
                     session.message = f"{platform_label}窗口已连接，正在检测登录状态；已登录会自动保存，未登录请扫码并确认。" + ("如未显示二维码，请先点击抖音窗口中的“登录”。" if session.platform == "dy" else "")
             while time.monotonic() < session.deadline:
@@ -385,7 +401,13 @@ class LoginManager:
                         session.cancelled.wait(self.interval)
                         continue
                     raise
+                if session.remote and state and (state.get("scanned") or state.get("confirming")):
+                    scan_started = True
                 if state and state.get("verification"):
+                    if session.remote and not qr_offered and not scan_started and state.get("code_only_verification"):
+                        session.cancelled.wait(self.interval)
+                        continue
+                    scan_started = scan_started or qr_offered
                     verification_seen = True
                     with self._lock(session.owner):
                         if not session.cancelled.is_set():
@@ -441,7 +463,7 @@ class LoginManager:
                         session.status, session.message = final_status, final_message
                     return
                 if session.remote and state:
-                    if state.get("expired") and not verification_seen:
+                    if state.get("expired") and not scan_started:
                         final_status, final_message = "expired", "抖音二维码已过期，请重新扫码。"
                         return
                     if state.get("rejected") or state.get("login_error"):
@@ -455,18 +477,29 @@ class LoginManager:
                             image = read_image()
                         except Exception:
                             pass  # The user can still scan in the platform window.
+                    valid_qr = image if isinstance(image, str) and len(image) <= 262144 and image.startswith(PNG_PREFIX) else None
                     with self._lock(session.owner):
-                        if session.status == "verifying":
-                            session.status = "waiting"
-                            session.message = "正在确认抖音登录结果。"
-                        session.qr_image_url = (
-                            image if isinstance(image, str) and len(image) <= 262144
-                            and image.startswith(PNG_PREFIX) else None
-                        )
+                        if session.cancelled.is_set():
+                            continue
+                        if session.remote and scan_started:
+                            if (state or {}).get("scanned"):
+                                session.message = "已扫码，请在手机抖音上确认登录。"
+                            elif (state or {}).get("confirming"):
+                                session.message = "抖音正在确认登录结果。"
+                            session.status, session.qr_image_url = "verifying", None
+                        else:
+                            if session.remote and valid_qr:
+                                qr_offered = True
+                                session.status, session.message = "waiting", "请用手机抖音扫码并确认。"
+                            elif session.status == "verifying" and not session.remote:
+                                session.status, session.message = "waiting", "正在确认抖音登录结果。"
+                            session.qr_image_url = valid_qr
                 session.cancelled.wait(self.interval)
             final_status, final_message = "expired", "扫码等待已超时，请重新扫码。"
         except BrowserEnvironmentError as exc:
             final_status, final_message = "failed", str(exc)
+        except websocket.WebSocketConnectionClosedException:
+            final_status, final_message = "failed", "抖音登录浏览器连接已断开，请重新扫码。"
         except Exception:
             final_status, final_message = "failed", "登录窗口已关闭或授权保存失败，请重新扫码。"
         finally:
