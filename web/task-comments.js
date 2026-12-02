@@ -53,9 +53,10 @@
     const refresh = button("刷新评论");
     const retry = button("继续抓取");
     retry.hidden = true;
-    actions.append(refresh, retry, exportAll, exportFiltered);
-    const loginPanel = element("div", "", "comment-login-inline");
-    loginPanel.hidden = true;
+    const authorize = element("a", "更新平台授权", "btn btn-secondary");
+    authorize.href = "/#cookies";
+    authorize.hidden = true;
+    actions.append(refresh, authorize, retry, exportAll, exportFiltered);
     const list = element("ul", "", "comment-list");
     const navigation = element("div", "", "comments-actions");
     const previous = button("上一页");
@@ -63,10 +64,10 @@
     const pageLabel = element("span", "", "comments-summary");
     navigation.append(previous, pageLabel, next);
     navigation.hidden = true;
-    box.replaceChildren(status, problem, loginPanel, toolbar, actions, list, navigation);
+    box.replaceChildren(status, problem, toolbar, actions, list, navigation);
 
     let active = false, offset = 0, timer, currentRequest, lastPageKey;
-    let loginController, disposed = false, waitingForAuthorization = false;
+    let disposed = false;
     const jobPath = () => `/comment-api/jobs/${encodeURIComponent(jobId)}`;
 
     async function inheritedJob(options) {
@@ -79,34 +80,6 @@
         id = diagnostics?.source_task_id;
       }
       return null;
-    }
-
-    function updateLogin(job) {
-      const platform = {dy: ["抖音", CommentLogin.mount], bili: ["B站", CommentLogin.mountBilibili]}[job.platform];
-      loginPanel.hidden = !platform || !["needs_login", "blocked"].includes(job.status);
-      waitingForAuthorization = job.platform === "dy" && !loginPanel.hidden;
-      if (loginPanel.hidden || loginController) return;
-      const [name, mountLogin] = platform;
-      const elements = {
-        button: button(`登录${name}`), cancel: button("取消登录"),
-        sync: button("重试同步授权"),
-        status: element("p", "正在检查评论授权…", "comments-summary"),
-        qr: element("img", "", "comment-login-qr"),
-        view: element("div"),
-      };
-      elements.button.disabled = true;
-      elements.cancel.hidden = elements.sync.hidden = elements.qr.hidden = true;
-      elements.qr.alt = "评论授权二维码";
-      elements.status.setAttribute("role", "status");
-      const controls = element("div", "", "comments-actions");
-      controls.append(elements.button, elements.cancel, elements.sync);
-      loginPanel.append(controls, elements.qr, elements.view, elements.status);
-      loginController = mountLogin({
-        elements, commentJobId: job.platform === "dy" ? jobId : null,
-        api: (path, options) => request(`/comment-api${path}`, options),
-        onSaved: result => result?.resumed_comment_job_id === jobId ? load() : resume(),
-      });
-      if (job.status === "needs_login") loginController.authorization({authorization_status: "expired"});
     }
 
     function filters() {
@@ -147,12 +120,14 @@
         const [job, page] = await Promise.all([request(base, options), request(`${base}/comments?${params}`, options)]);
         if (controller.signal.aborted) return;
         shouldPoll = IN_PROGRESS.has(job.status);
+        const needsAuthorization = CommentUtils.needsCookieAuthorization(job);
+        authorize.hidden = !needsAuthorization;
         status.textContent = [
           STATUS[job.status] || job.status,
           `已采集 ${job.total} 条（一级 ${job.roots}，回复 ${job.replies}）`,
-          job.message,
+          needsAuthorization ? "更新授权后可继续抓取。" :
+            job.status === "needs_login" ? "此任务缺少平台登录态。" : job.message,
         ].filter(Boolean).join(" · ");
-        updateLogin(job);
         retry.hidden = shouldPoll || job.status === "completed" || job.source === "local-browser";
         exportAll.hidden = exportFiltered.hidden = !job.total;
         updateExport();
@@ -213,7 +188,6 @@
     }
     retry.onclick = resume;
     return {
-      pendingAuthorizationJob() { return waitingForAuthorization ? jobId : null; },
       setActive(value) {
         if (value === active) return;
         active = value;
@@ -227,7 +201,6 @@
       dispose() {
         this.setActive(false);
         disposed = true;
-        loginController?.dispose();
       },
     };
   }

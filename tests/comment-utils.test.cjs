@@ -23,6 +23,16 @@ test("engine labels distinguish persisted API jobs and local imports while suppo
   assert.equal(engineLabel({engine:"<script>"}), "未知引擎");
 });
 
+test("only supported comment jobs with a login problem prompt for platform authorization", () => {
+  const {needsCookieAuthorization} = globalThis.CommentUtils;
+  for (const platform of ["ks", "dy", "bili"]) {
+    assert.equal(needsCookieAuthorization({platform, status: "needs_login"}), true);
+  }
+  assert.equal(needsCookieAuthorization({platform: "bili", status: "blocked", message: "平台风控"}), false);
+  assert.equal(needsCookieAuthorization({platform: "dy", status: "blocked", message: "请重新扫码"}), true);
+  assert.equal(needsCookieAuthorization({platform: "xhs", status: "needs_login"}), false);
+});
+
 test("timestamps normalize seconds, milliseconds, ISO, missing and invalid times", () => {
   assert.equal(timestamp(1700000000), 1700000000000);
   assert.equal(timestamp("1700000000000"), 1700000000000);

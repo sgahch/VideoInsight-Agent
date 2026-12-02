@@ -21,7 +21,7 @@ from crawler_service.store import platform_for_url
 
 
 MESSAGES = {
-    "login": "B站登录缺失或已失效，请重新导入当前账号的 Cookies 后继续。",
+    "login": "B站登录缺失或已失效，请前往“平台 Cookies 授权”完成授权后继续。",
     "restricted": "B站拒绝访问、要求验证或限制请求，已停止；请处理平台限制后手动继续。",
     "limit": "已达到B站接口分页上限，已停止；不会切换排序、账号或引擎。",
     "malformed": "B站返回的数据或分页字段无效，尚未核对完整。",

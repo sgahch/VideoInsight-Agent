@@ -3,7 +3,7 @@ ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PLAYWRIGHT_BROWSERS_PATH=/ms-pl
 WORKDIR /srv
 COPY mediacrawler /opt/MediaCrawler
 COPY crawler_service /srv/crawler_service
-COPY app/__init__.py app/url_safety.py app/media_urls.py /srv/app/
+COPY app/__init__.py app/url_safety.py app/media_urls.py app/cookies.py /srv/app/
 RUN pip install --no-cache-dir -r crawler_service/requirements.txt \
     && pip check \
     && python -m crawler_service.runtime --engine bilibili_api \

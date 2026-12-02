@@ -2,8 +2,10 @@
 import asyncio
 import importlib
 import json
+import time
 from unittest.mock import AsyncMock
 
+import pytest
 from fastapi.testclient import TestClient
 
 from crawler_service import bilibili_client, bilibili_collector, worker
@@ -11,7 +13,8 @@ from crawler_service.store import Store
 from tests.test_bilibili_collector import page, reply
 
 
-def test_owned_job_full_pipeline_export_and_missing_other_owner_cookies(monkeypatch, tmp_path, caplog):
+@pytest.mark.parametrize("use_replica", [True, False])
+def test_owned_job_full_pipeline_export_and_missing_other_owner_cookies(monkeypatch, tmp_path, caplog, use_replica):
     monkeypatch.setenv("COMMENT_CRAWLER_STATE", str(tmp_path))
     monkeypatch.setenv("COMMENT_CRAWLER_TOKEN", "synthetic-token")
     monkeypatch.setenv("COMMENT_CRAWLER_BILI_ENGINE", "bilibili_api")
@@ -38,7 +41,20 @@ def test_owned_job_full_pipeline_export_and_missing_other_owner_cookies(monkeypa
     monkeypatch.setattr(worker, "runtime_status", lambda: (_ for _ in ()).throw(AssertionError("No MediaCrawler preflight")))
     monkeypatch.setattr(api, "schedule", lambda job_id: asyncio.run(worker.run(job_id)))
     client = TestClient(api.app, headers={"Authorization": "Bearer synthetic-token"})
-    client.put("/platforms/bili/cookies", params={"owner": owner_a}, json={"content": "SESSDATA=synthetic=a; bili_jct=fixture"}).raise_for_status()
+    if use_replica:
+        content = ("# Netscape HTTP Cookie File\n"
+                   ".bilibili.com\tTRUE\t/\tTRUE\t0\tSESSDATA\tsynthetic=a\n"
+                   ".bilibili.com\tTRUE\t/\tTRUE\t0\tbili_jct\tfixture\n"
+                   "www.bilibili.com\tFALSE\t/\tTRUE\t0\tSESSDATA\twrong-host\n"
+                   "api.bilibili.com\tFALSE\t/private\tTRUE\t0\tSESSDATA\twrong-path\n")
+        now = time.time()
+        client.put("/platforms/bili/credential", params={"owner": owner_a}, json={
+            "content": content, "expires_at": None, "verified_at": now,
+            "revision": "example", "updated_at": now, "status": "active",
+        }).raise_for_status()
+    else:
+        client.put("/platforms/bili/cookies", params={"owner": owner_a},
+                   json={"content": "SESSDATA=synthetic=a; bili_jct=fixture"}).raise_for_status()
     job = client.post("/jobs", json={"owner": owner_a, "url": "https://www.bilibili.com/video/av123"}).json()
     result = client.get(f"/jobs/{job['id']}", params={"owner": owner_a}).json()
     assert result["engine"] == "bilibili_api" and result["status"] == "completed"

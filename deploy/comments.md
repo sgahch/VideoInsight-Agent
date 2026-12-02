@@ -71,7 +71,7 @@ docker run -d --name videoinsight-comments --restart unless-stopped \
 
 主应用运行时也添加 `--network videoinsight-network`。
 
-构建目录还需保留 `app/__init__.py`、`app/url_safety.py` 和 `app/media_urls.py`，供短链解析和公共 DNS 校验使用。构建时排除 `.env`、数据库、Cookies、浏览器目录和虚拟环境。Dockerfile 安装固定依赖后执行 `pip check` 和新引擎离线接口检查，并提供 `/health` 容器健康检查。平台登录和网络连通性由实际抓取验证。
+构建目录还需保留 `app/__init__.py`、`app/url_safety.py`、`app/media_urls.py` 和 `app/cookies.py`，用于短链解析、公共 DNS 校验及 Netscape Cookie 的域名和路径过滤。构建时排除 `.env`、数据库、Cookies、浏览器目录和虚拟环境。Dockerfile 安装固定依赖后执行 `pip check` 和新引擎离线接口检查，并提供 `/health` 容器健康检查。平台登录和网络连通性由实际验证和抓取确认。
 
 本次目标服务器内核 4.4、Docker 20.10.7 的 seccomp 会阻断较新的 glibc 调用，因此仅评论容器额外使用 `--security-opt seccomp=unconfined`。依赖安装在受此参数控制的临时构建容器完成后提交为镜像，源码和运行配置与 Dockerfile 一致。主应用仍保留原有 seccomp 配置。现代 Docker 可直接使用上述 Dockerfile 构建。
 

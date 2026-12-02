@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 
-function workspace(hash = '') {
+function workspace(hash = '', pathname = '/') {
   const nodes = new Map();
   function node(id) {
     if (!nodes.has(id)) nodes.set(id, {id, attributes:{}, listeners:{}, textContent:'', value:'',
@@ -18,22 +18,24 @@ function workspace(hash = '') {
   }
   const home=node('queueHomeLink'); home.attributes.href='/';
   const settings=node('settingsLink'); settings.attributes.href='#settings';
+  const cookies=node('cookiesLink'); cookies.attributes.href='/#cookies';
   const agent=node('agentLink'); agent.attributes.href='#agent';
   const tabs=['summaryOutput','transcriptOutput','commentsOutput','rawOutput'].map(id=>{
     const tab=node('tab-'+id); tab.dataset={target:id}; return tab;
   });
   const listeners={};
-  const location={pathname:'/',hash};
+  const location={pathname,hash};
   const document={body:{dataset:{view:'queue'}},createElement:()=>node('new-'+nodes.size),
     querySelector:()=>node('main'),getElementById:node,
-    querySelectorAll:selector=>selector==='.tab-btn'?tabs:[home,settings,agent],
+    querySelectorAll:selector=>selector==='.tab-btn'?tabs:[home,settings,cookies,agent],
     addEventListener(type,listener){listeners[type]=listener;}
   };
   const context={document,location,history:{pushState(state,title,path){const url=new URL(path,'https://example.test'); location.pathname=url.pathname; location.hash=url.hash;}},
-    addEventListener(type,listener){listeners[type]=listener;},scrollTo(){}};
+    Event, addEventListener(type,listener){listeners[type]=listener;},
+    dispatchEvent(event){listeners[event.type](event);},scrollTo(){}};
   context.window=context;
   vm.runInNewContext(fs.readFileSync('web/workspace.js','utf8'),context);
-  return {document,location,node,click(target){listeners.click({target});},hashchange(value){location.hash=value;listeners.hashchange();}};
+  return {document,location,node,click(target){listeners.click({target,preventDefault(){}});},hashchange(value){location.hash=value;listeners.hashchange();}};
 }
 
 test('returning home removes settings hash and restores the workspace without losing an import draft',()=>{
@@ -61,4 +63,13 @@ test('hash navigation opens the requested configuration and can return to chat',
   page.hashchange('#agent');
   assert.equal(page.document.body.dataset.panel,undefined);
   assert.equal(page.document.body.dataset.readerPane,'chat');
+});
+
+test('an authorization link from task detail opens the canonical location without replacing the page',()=>{
+  const page=workspace('', '/view/example');
+  page.click(page.node('cookiesLink'));
+  assert.equal(page.location.pathname,'/');
+  assert.equal(page.location.hash,'#cookies');
+  assert.equal(page.document.body.dataset.panel,'cookies');
+  assert.equal(page.node('cookiesLink').attributes['aria-current'],'page');
 });

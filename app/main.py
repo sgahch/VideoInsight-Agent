@@ -267,9 +267,10 @@ app.include_router(helper_router)
 # 评论中心扫码登录路由必须直接挂到 app 上：FastAPI 0.141 的 include_router
 # 是惰性嵌套（_IncludedRouter），二级嵌套不会被展开，导致 /comment-api/login/*
 # 全部 404。不要改回在 comments_api 模块尾部嵌套 include。
-from app import comment_login_api
+from app import comment_login_api, platform_cookies_api
 app.include_router(comment_login_api.router)
 app.include_router(comment_login_api.bilibili_router)
+app.include_router(platform_cookies_api.router)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 WEB_DIR = PROJECT_ROOT / "web"
@@ -347,13 +348,17 @@ def delete_auth_session(response: Response) -> dict[str, object]:
 
 
 @app.get("/config")
-def public_model_config(x_client_id: Annotated[str | None, Header()] = None) -> dict[str, object]:
+def public_model_config(request: Request, x_client_id: Annotated[str | None, Header()] = None) -> dict[str, object]:
     """Authenticated UI configuration; credentials never leave the server."""
     from app.asr_settings import public_settings
     from app.adapters.multi_asr import provider_catalog
     owner = _client_id_from_header(x_client_id)
     asr = public_settings(settings, owner) if owner or settings.auth_password_hash else {"default": settings.asr_provider, "providers": provider_catalog(settings)}
-    return {"asr": asr, "llm": LlmSettingsStore(settings).public(owner)}
+    return {
+        "asr": asr,
+        "llm": LlmSettingsStore(settings).public(owner),
+        "platform_cookie_https_url": platform_cookies_api.https_entry_url(request, settings.local_https_origin),
+    }
 
 
 @app.get('/llm/settings')

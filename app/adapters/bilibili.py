@@ -45,7 +45,7 @@ def _cookie_jar(cookie_args: list[str]) -> CookieJar:
         return YoutubeDL({**options, "quiet": True}).cookiejar
     except Exception as exc:
         raise WorkflowError(
-            "读取 B 站 Cookies 失败，请在「平台 Cookies」上传有效的 cookies.txt 后重试。"
+            "读取 B 站 Cookie 失败，请在「平台 Cookies 授权」更新后重试。"
         ) from exc
 
 

@@ -4,16 +4,32 @@ import asyncio
 import importlib
 import logging
 import os
+import sqlite3
 import sys
+from copy import copy
+from functools import partial
+
+from app.cookies import netscape_cookie_header, netscape_cookie_objects, platform_cookie_host
 from crawler_service.pagination import Pager
 from crawler_service.runtime import browser_options, runtime_status, state_dir as runtime_state_dir, upstream_dir
-from crawler_service.store import Store
+from crawler_service.store import PLATFORMS, Store
 from crawler_service.cookie_storage import cookie_path
 from crawler_service.engines import ENGINES, WORKER_STATES
 from crawler_service.credentials import CredentialStore, CredentialError, LoginExpired, service_owner
 
 
+COOKIE_ORIGINS = {
+    "dy": "https://www.douyin.com/",
+    "ks": "https://www.kuaishou.com/",
+    "bili": "https://api.bilibili.com/",
+}
+
+
 class PlatformVerificationRequired(Exception):
+    pass
+
+
+class PlatformAuthorizationUnconfirmed(Exception):
     pass
 
 
@@ -28,6 +44,7 @@ async def wait_for_douyin_verification(client, store, job_id, *, interactive, pa
         return False
     if not interactive:
         raise PlatformVerificationRequired()
+    await page.bring_to_front()
     store.status(job_id, "running", "抖音要求人机验证，请在弹出的抓取浏览器中手动完成验证；授权已保留，最多等待 3 分钟。", expected=WORKER_STATES)
     deadline = asyncio.get_running_loop().time() + 180
     while challenge(await page.title()):
@@ -63,7 +80,7 @@ async def check_douyin_account_page(browser_context, store, job_id, *, interacti
         await page.close()
 
 
-async def run(job_id: str):
+async def run(job_id: str, *, interactive: bool = False):
     state_dir = runtime_state_dir()
     store = Store(state_dir / "comments.db")
     job = store.job(job_id)
@@ -73,24 +90,34 @@ async def run(job_id: str):
     if job["engine"] not in ENGINES or (platform != "bili" and job["engine"] != "mediacrawler"):
         store.status(job_id, "blocked", "任务保存的评论引擎无效，已停止；请检查配置和任务记录。", expected=WORKER_STATES)
         return
-    authorization = cookie_path(state_dir, platform, job["owner"])
-    database_credential, credential_revision = False, None
-    credentials = CredentialStore(state_dir / "comments.db") if platform == "dy" else None
-    meta = credentials.public(service_owner(job["owner"]), platform) if credentials else {}
-    if meta.get("stored"):
-        database_credential = True
-        try:
-            saved = credentials.load(service_owner(job["owner"]), platform)
-        except CredentialError:
-            saved = None
-        if not saved:
-            store.status(job_id, "needs_login", "抖音授权已过期或不可用，请点击“登录抖音”重新扫码。", expected=WORKER_STATES)
-            return
-        cookies, credential_revision = saved["content"], saved["revision"]
-    else:
-        cookies = authorization.read_text(encoding="utf-8").strip() if authorization.exists() else ""
-    if not cookies:
-        store.status(job_id, "needs_login", "请先在评论中心导入该平台的登录 Cookies，再点击继续。", expected=WORKER_STATES)
+    platform_name = PLATFORMS[platform]
+    login_message = ("小红书登录 Cookies 尚未配置，请联系管理员后继续。" if platform == "xhs" else
+                     f"{platform_name}授权缺失、过期或不可用，请前往“平台 Cookies 授权”完成授权后继续。")
+    cookies, cookie_entries, credential_revision, managed = "", None, None, False
+    try:
+        owner = service_owner(job["owner"])
+        credentials = CredentialStore(state_dir / "comments.db") if platform in COOKIE_ORIGINS else None
+        if credentials and credentials.public(owner, platform)["stored"]:
+            saved = credentials.load(owner, platform)
+            if saved:
+                cookies, credential_revision, managed = saved["content"], saved["revision"], saved["managed"]
+                if managed:
+                    if job["engine"] == "mediacrawler":
+                        cookie_entries = [entry for entry in netscape_cookie_objects(cookies)
+                                          if platform_cookie_host(entry["domain"], platform)]
+                    cookies = netscape_cookie_header(cookies, COOKIE_ORIGINS[platform])
+        else:
+            authorization = cookie_path(state_dir, platform, owner)
+            if authorization.exists():
+                cookies = authorization.read_text(encoding="utf-8").strip()
+    except (CredentialError, ValueError):
+        store.status(job_id, "needs_login", login_message, expected=WORKER_STATES)
+        return
+    except (OSError, sqlite3.Error):
+        store.status(job_id, "blocked", "暂时无法读取平台授权，评论采集已停止。请稍后重试。", expected=WORKER_STATES)
+        return
+    if not cookies and not cookie_entries:
+        store.status(job_id, "needs_login", login_message, expected=WORKER_STATES)
         return
     # Dispatch by the persisted job, never today's environment switch.
     if platform == "bili" and job["engine"] == "bilibili_api":
@@ -99,7 +126,7 @@ async def run(job_id: str):
         return
     pager = Pager(store, job_id, platform)
     crawler = None
-    client_class, original_pong = None, None
+    client_class, original_pong, original_short_resolver = None, None, None
     original_dir = os.getcwd()
     try:
         status = runtime_status()
@@ -126,9 +153,7 @@ async def run(job_id: str):
         sys.path.insert(0, os.getcwd())
         import config
         config.PLATFORM = platform
-        # Local Windows users must be able to complete a platform challenge.
-        # Use a temporary context; login state is still persisted only in SQLite.
-        config.HEADLESS = not (platform == "dy" and sys.platform == "win32")
+        config.HEADLESS = platform != "dy" or sys.platform != "win32" or (managed and not interactive)
         config.ENABLE_CDP_MODE = False
         config.SAVE_LOGIN_STATE = False
         config.LOGIN_TYPE = "cookie"
@@ -146,8 +171,9 @@ async def run(job_id: str):
         config.CRAWLER_MAX_NOTES_COUNT = 1
         config.USER_DATA_DIR = str(state_dir / "profiles" / "%s")
         setattr(config, {"dy": "DY_SPECIFIED_ID_LIST", "ks": "KS_SPECIFIED_ID_LIST", "bili": "BILI_SPECIFIED_ID_LIST", "xhs": "XHS_SPECIFIED_NOTE_URL_LIST"}[platform], [target_url])
-        # No full comment text or credentials in container logs.
-        logging.getLogger("MediaCrawler").setLevel(logging.ERROR)
+        # Upstream may include request details in error logs.
+        log_level = logging.CRITICAL + 1 if managed else logging.ERROR
+        logging.getLogger("MediaCrawler").setLevel(log_level)
         module_name, class_name, client_name, method_name = {
             "dy": ("douyin", "DouYinCrawler", "DouYinClient", "get_aweme_all_comments"),
             "ks": ("kuaishou", "KuaishouCrawler", "KuaiShouClient", "get_video_all_comments"),
@@ -155,27 +181,50 @@ async def run(job_id: str):
             "xhs": ("xhs", "XiaoHongShuCrawler", "XiaoHongShuClient", "get_note_all_comments"),
         }[platform]
         core = importlib.import_module(f"media_platform.{module_name}.core")
-        logging.getLogger("MediaCrawler").setLevel(logging.ERROR)
+        logging.getLogger("MediaCrawler").setLevel(log_level)
         client_module = importlib.import_module(f"media_platform.{module_name}.client")
         client_class = getattr(client_module, client_name)
         login_expired = False
-        if platform == "dy" and database_credential:
+        if platform == "dy" and credential_revision is not None:
             original_pong = client_class.pong
             async def authenticated_pong(client, *args, **kwargs):
+                if managed:
+                    client.cookie_urls = [COOKIE_ORIGINS[platform]]
                 interactive = not config.HEADLESS
-                await wait_for_douyin_verification(client, store, job_id, interactive=interactive)
+                refresh_session = await wait_for_douyin_verification(client, store, job_id, interactive=interactive)
                 authenticated = await original_pong(client, *args, **kwargs)
                 context = kwargs.get("browser_context") or (args[0] if args else None)
                 if not authenticated and context is not None:
                     authenticated = await check_douyin_account_page(context, store, job_id, interactive=interactive)
-                    if authenticated:
-                        await client.update_cookies(browser_context=context)
+                    refresh_session = refresh_session or authenticated
+                if refresh_session and context is not None:
+                    await client.update_cookies(browser_context=context)
                 if not authenticated:
                     store.status(job_id, "running", "抖音账号页暂未确认登录，正在请求评论。已保留授权。", expected=WORKER_STATES)
                 # Credentials are already loaded. Let the platform accept or reject
                 # this request; upstream's fallback would re-import the same Cookies.
                 return True
             client_class.pong = authenticated_pong
+        elif managed:
+            original_pong = client_class.pong
+
+            async def verify_loaded_session(client, *args, **kwargs):
+                client.cookie_urls = [COOKIE_ORIGINS[platform]]
+                if not await original_pong(client, *args, **kwargs):
+                    # Upstream's Cookie login fallback would replace domain and path.
+                    raise PlatformAuthorizationUnconfirmed()
+                return True
+
+            client_class.pong = verify_loaded_session
+        if managed and platform == "ks":
+            original_short_resolver = client_class.resolve_short_url
+
+            async def resolve_public_short_url(client, url):
+                resolver = copy(client)
+                resolver.headers = {name: value for name, value in client.headers.items() if name.lower() != "cookie"}
+                return await original_short_resolver(resolver, url)
+
+            client_class.resolve_short_url = resolve_public_short_url
 
         async def collect(client, *args, **kwargs):
             nonlocal login_expired
@@ -197,6 +246,8 @@ async def run(job_id: str):
 
         setattr(client_class, method_name, collect)
         crawler = getattr(core, class_name)()
+        if managed:
+            crawler.cookie_urls = [COOKIE_ORIGINS[platform]]
         original_launch = crawler.launch_browser
 
         class ConfiguredChromium:
@@ -218,13 +269,27 @@ async def run(job_id: str):
             else:
                 kwargs["chromium"] = ConfiguredChromium(kwargs["chromium"])
             context = await original_launch(*args, **kwargs)
-            domain = {"dy": ".douyin.com", "ks": ".kuaishou.com", "bili": ".bilibili.com", "xhs": ".xiaohongshu.com"}[platform]
-            entries = []
-            for part in cookies.split(";"):
-                name, sep, value = part.strip().partition("=")
-                if name and sep:
-                    entries.append({"name": name, "value": value, "domain": domain, "path": "/"})
+            entries = cookie_entries
+            if entries is None:
+                domain = {"dy": ".douyin.com", "ks": ".kuaishou.com", "bili": ".bilibili.com", "xhs": ".xiaohongshu.com"}[platform]
+                entries = []
+                for part in cookies.split(";"):
+                    name, sep, value = part.strip().partition("=")
+                    if name and sep:
+                        entries.append({"name": name, "value": value, "domain": domain, "path": "/"})
             await context.add_cookies(entries)
+            if platform == "dy" and interactive:
+                original_new_page = context.new_page
+
+                async def entry_page():
+                    context.new_page = original_new_page
+                    page = await original_new_page()
+                    # The verification document can be ready while other resources are still loading.
+                    page.goto = partial(page.goto, wait_until="domcontentloaded")
+                    return page
+
+                context.new_page = entry_page
+                store.status(job_id, "running", "抖音抓取窗口已打开，正在加载抖音页面。", expected=WORKER_STATES)
             if platform == "bili":
                 from urllib.parse import urlsplit
                 if urlsplit(job["url"]).hostname == "b23.tv":
@@ -253,22 +318,42 @@ async def run(job_id: str):
             store.status(job_id, "partial" if current["total"] else "blocked", message, expected=WORKER_STATES)
     except PlatformVerificationRequired:
         current = store.job(job_id)
+        message = "抖音要求人机验证，评论采集已停止。授权已保留，请在抖音核验账号后重试。"
+        if not config.HEADLESS:
+            message = "抖音人机验证未完成，评论采集已停止。授权已保留，可重试并在抓取窗口完成验证。"
         store.status(job_id, "partial" if current["total"] else "blocked",
-                     "抖音要求人机验证，抓取已停止；登录授权已保留。请在本机可见抓取窗口手动完成验证后继续。", expected=WORKER_STATES)
+                     message, expected=WORKER_STATES)
+    except PlatformAuthorizationUnconfirmed:
+        current = store.job(job_id)
+        store.status(job_id, "partial" if current["total"] else "blocked",
+                     f"{platform_name}暂未确认账号登录，评论采集已停止。授权已保留，请前往“平台 Cookies 授权”检查后重试。",
+                     expected=WORKER_STATES)
     except LoginExpired:
-        credentials.expire(service_owner(job["owner"]), platform, revision=credential_revision)
-        store.status(job_id, "needs_login", "抖音登录已失效，请点击“登录抖音”重新扫码；已保存评论保留。", expected=WORKER_STATES)
+        if credentials and credential_revision is not None and not managed:
+            credentials.expire(owner, platform, revision=credential_revision)
+        store.status(job_id, "needs_login",
+                     f"{platform_name}登录已失效，请前往“平台 Cookies 授权”重新授权。已保存评论保留。", expected=WORKER_STATES)
     except BaseException as exc:
         current = store.job(job_id)
         detail = str(exc)
         if "BrowserType.launch" in detail and "mkdtemp" in detail and any(code in detail for code in ("EPERM", "EACCES")):
-            message = "抓取浏览器启动失败：本机临时目录权限不足。请双击项目 restart.bat 修复启动环境后点击继续；已有登录授权保留，无需重新扫码。"
+            message = "因本机临时目录权限不足，抓取浏览器未能启动。请双击 restart.bat 修复环境后继续。已有登录授权保留。"
+        elif platform == "dy" and interactive and type(exc).__name__ == "TimeoutError":
+            if "BrowserType.launch" in detail:
+                stage = "启动"
+            elif "Page.goto" in detail:
+                stage = "加载抖音页面"
+            else:
+                stage = "等待页面响应"
+            message = f"抖音人机验证窗口{stage}超时。授权已保留，可点「继续抓取」重试。"
         else:
             message = f"抓取未完成（{type(exc).__name__}）。请检查登录状态、平台验证或服务器 IP 限制，已抓到的数据已保存。"
         store.status(job_id, "partial" if current["total"] else "blocked", message, expected=WORKER_STATES)
     finally:
         if client_class is not None and original_pong is not None:
             client_class.pong = original_pong
+        if client_class is not None and original_short_resolver is not None:
+            client_class.resolve_short_url = original_short_resolver
         if crawler and getattr(crawler, "browser_context", None):
             try:
                 await crawler.browser_context.close()
@@ -278,4 +363,4 @@ async def run(job_id: str):
 
 
 if __name__ == "__main__":
-    asyncio.run(run(sys.argv[1]))
+    asyncio.run(run(sys.argv[1], interactive="--interactive" in sys.argv[2:]))

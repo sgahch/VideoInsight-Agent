@@ -128,8 +128,8 @@ def test_friendly_download_error_for_stale_configured_cookies() -> None:
         cookies_configured=True,
     )
 
-    assert "抖音拒绝了当前请求" in message
-    assert "重新登录" in message
+    assert "平台拒绝了当前登录态" in message
+    assert "平台 Cookies 授权" in message
     assert "Fresh cookies" not in message
 
 
@@ -143,8 +143,8 @@ def test_friendly_download_error_for_unavailable_proxy() -> None:
 def test_friendly_download_error_for_missing_cookies() -> None:
     message = friendly_download_error("ERROR: Fresh cookies are needed")
 
-    assert "需要登录态 cookies" in message
-    assert "上传后重试" in message
+    assert "需要登录态 Cookies" in message
+    assert "粘贴" in message
     assert "Fresh cookies" not in message
 
 
@@ -262,7 +262,8 @@ def test_audio_download_limits_to_single_item_and_skips_info_file(monkeypatch, t
     monkeypatch.setattr(downloader_module, "resolve_ffmpeg", lambda: "ffmpeg")
     monkeypatch.setattr(downloader_module, "resolve_cookies_file", lambda _settings: None)
 
-    def fake_run(command) -> FakeResult:
+    def fake_run(command, *, refresh_browser) -> FakeResult:
+        assert not refresh_browser
         # 下载器现在传入「返回命令」的可调用对象，以便每次重试前重新暂存 cookies。
         cmd = command() if callable(command) else command
         commands.append(cmd)

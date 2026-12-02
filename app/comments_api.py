@@ -4,6 +4,7 @@ import ssl
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -11,7 +12,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.config import Settings, settings
-from app.account_auth import account_owner, task_account_scope
+from app.account_auth import _check_origin, account_owner, task_account_scope
 from app.media_urls import canonical_media_url
 from app.url_safety import UnsafeURL
 from crawler_service.exports import ExportFormat, MEDIA_TYPES
@@ -51,11 +52,20 @@ def private_service_params(config: Settings | None = None) -> dict:
     return {"params": {"owner": account_owner()}}
 
 
-def prepare_account_cookies(config: Settings) -> None:
+def prepare_account_cookies(config: Settings, platform: str | None = "dy") -> None:
     params = private_service_params(config)
+    from app.platform_cookies_api import COMMENT_PLATFORMS, credential_owner, sync_comment_credential
     from crawler_service.credentials import CredentialStore
-    identity = account_owner() or ("admin:" + config.auth_username if config.auth_password_hash else "local")
-    credential = CredentialStore(config.db_path).public(identity, "dy")
+    if platform not in COMMENT_PLATFORMS:
+        return
+    identity = credential_owner(config)
+    vault = CredentialStore(config.db_path)
+    credential = vault.public(identity, platform)
+    if credential["managed"]:
+        sync_comment_credential(vault, config, identity, platform)
+        return
+    if platform != "dy":
+        return
     if credential["stored"]:
         if credential["status"] == "revoked":
             # A previous clear may have reached only the main DB while the service was offline.
@@ -79,13 +89,14 @@ def prepare_account_cookies(config: Settings) -> None:
 
 
 def start_for_analysis(url: str, client_id: str | None, config: Settings):
+    from app.cookies import cookie_platform_for_media
     with task_account_scope(client_id):
         if account_owner():
             try:
                 url = canonical_media_url(url, resolve_short=True)
             except (UnsafeURL, httpx.HTTPError) as exc:
                 raise HTTPException(400, f"评论链接无法安全解析：{exc}") from exc
-        prepare_account_cookies(config)
+        prepare_account_cookies(config, cookie_platform_for_media(url))
     return service_request("POST", "/jobs", config=config, json={"url": url, "owner": client_id or ""})
 
 
@@ -131,6 +142,8 @@ def cookies(platform: str, payload: CookieInput, request: Request):
         _check_origin(request)
         account = identity(request)
         with login_manager.invalidating(account):
+            if CredentialStore(settings.db_path).public(account, platform)["managed"]:
+                raise HTTPException(409, "请在平台 Cookies 授权页更新此授权。")
             result = service_request("PUT", f"/platforms/{platform}/cookies", json=payload.model_dump(), **private_service_params())
             CredentialStore(settings.db_path).save(account, "dy", payload.content)
             return result
@@ -149,6 +162,8 @@ def delete_cookies(platform: str, request: Request):
         _check_origin(request)
         account = identity(request)
         with login_manager.invalidating(account):
+            if CredentialStore(settings.db_path).public(account, platform)["managed"]:
+                raise HTTPException(409, "请在平台 Cookies 授权页清除该授权。")
             CredentialStore(settings.db_path).revoke(account, "dy")
             return service_request("DELETE", f"/platforms/{platform}/cookies", **private_service_params())
     return service_request("DELETE", f"/platforms/{platform}/cookies", **private_service_params())
@@ -197,19 +212,25 @@ def job(job_id: str, request: Request):
 def action(job_id: str, action: str, request: Request):
     if action not in {"retry", "cancel"}:
         raise HTTPException(404)
+    params = {"owner": owner(request)}
     if action == "retry":
+        from app.comment_login_api import local_request
+        from app.cookies import cookie_platform_for_media
+        existing = job(job_id, request)
         if account_owner():
-            existing = service_request(
-                "GET", f"/jobs/{checked_id(job_id)}", params={"owner": owner(request)},
-            )
             try:
                 safe_url = canonical_media_url(existing.get("url", ""), resolve_short=True)
             except (UnsafeURL, httpx.HTTPError) as exc:
                 raise HTTPException(400, f"评论链接无法安全解析：{exc}") from exc
             if safe_url != existing.get("url"):
                 raise HTTPException(400, "旧评论任务的链接需要更新，请使用作品的官方完整链接重新创建任务。")
-        prepare_account_cookies(settings)
-    return service_request("POST", f"/jobs/{checked_id(job_id)}/{action}", params={"owner": owner(request)})
+        platform = existing.get("platform") or cookie_platform_for_media(existing.get("url", ""))
+        worker_host = urlsplit(settings.comment_crawler_url or "").hostname
+        if platform == "dy" and worker_host in {"127.0.0.1", "::1", "localhost"} and local_request(request):
+            _check_origin(request)
+            params["interactive"] = True
+        prepare_account_cookies(settings, platform)
+    return service_request("POST", f"/jobs/{checked_id(job_id)}/{action}", params=params)
 
 
 @router.get("/comment-api/jobs/{job_id}/comments")

@@ -195,7 +195,8 @@ def test_retry_refreshes_signed_bilibili_urls(api, monkeypatch, tmp_path):
     monkeypatch.setattr(downloader_module, "resolve_ffmpeg", lambda: "ffmpeg")
     monkeypatch.setattr(downloader_module, "resolve_cookies_file", lambda _: None)
 
-    def run(build):
+    def run(build, *, refresh_browser):
+        assert not refresh_browser
         command = build()
         source = Path(command[command.index("--load-info-json") + 1])
         assert json.loads(source.read_text(encoding="utf-8"))["formats"][0]["url"].endswith("audio.m4s")
@@ -314,7 +315,8 @@ def test_downloads_use_api_info_instead_of_webpage(api, monkeypatch, tmp_path, k
     monkeypatch.setattr(downloader_module, "resolve_ffmpeg", lambda: "ffmpeg")
     monkeypatch.setattr(downloader_module, "resolve_cookies_file", lambda _: None)
 
-    def run(command):
+    def run(command, *, refresh_browser):
+        assert not refresh_browser
         cmd = command()
         assert URL not in cmd
         source = Path(cmd[cmd.index("--load-info-json") + 1])

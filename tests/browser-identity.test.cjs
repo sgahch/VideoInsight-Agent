@@ -31,7 +31,7 @@ function page({ records = new Map(), account, storageFailure, handler = () => nu
       listeners: {}, value: "", innerHTML: "", textContent: "", hidden: true, isConnected: true,
       style: {}, dataset: {}, classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
       addEventListener(event, fn) { this.listeners[event] = fn; },
-      querySelectorAll: () => [], setAttribute() {}, focus() {}, scrollIntoView() {},
+      querySelectorAll: () => [], setAttribute() {}, removeAttribute() {}, load() {}, focus() {}, scrollIntoView() {},
       closest() { return null; },
       children: [],
       get selectedOptions() { return this.children.filter(child => child.value === this.value); },
@@ -97,7 +97,7 @@ function page({ records = new Map(), account, storageFailure, handler = () => nu
         return json(accountModels.get(owner) || fallback);
       }
       if (path === "/llm/models") return json({ models: [{ id: "listed-model", name: "Listed Model" }], endpoint: "https://api.deepseek.com/v1/models", has_more: false });
-      if (path === "/auth/logout" || path === "/cookies/status" || path === "/llm/test") return json({});
+      if (path === "/auth/logout" || path === "/cookies/platforms" || path === "/llm/test") return json({});
       if (path === "/analyze") return json({ task_id: "submitted" });
       if (path.startsWith("/comment-api/")) return json([]);
       if (path.endsWith("/chat/stream")) return new Response(
@@ -177,6 +177,19 @@ test('ordinary and cookie-login retries retain the original ASR destination', as
   const bodies = browser.requests.filter(r => r.path === '/analyze').map(r => JSON.parse(r.body));
   assert.equal(bodies.length, 2);
   assert.ok(bodies.every(b => b.asr_provider === 'faster_whisper' && b.asr_require_timestamps === true));
+});
+
+test('a failed video links to platform authorization and retries only after that platform is saved', async () => {
+  const browser = page();
+  await browser.ready;
+  const task = {task_id: 'needs-cookies', status: 'failed', error: '该平台需要登录态 cookies',
+    request: {url: 'https://www.bilibili.com/video/BVsynthetic', mode: 'transcript'}};
+  browser.context.testApi.applyTask(task);
+  assert.equal(browser.node('taskCookieNotice').hidden, false);
+  await browser.context.testApi.retryPendingCookieTask('dy');
+  assert.ok(!browser.requests.some(call => call.path === '/analyze'));
+  await browser.context.testApi.retryPendingCookieTask('bili');
+  assert.equal(analyzeBody(browser).url, task.request.url);
 });
 
 test('an unavailable default blocks new tasks and switching retry uses the chosen provider', async () => {

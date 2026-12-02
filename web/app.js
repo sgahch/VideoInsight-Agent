@@ -19,11 +19,7 @@
    * ==================================================================== */
 
   const POLL_INTERVAL_MS = 2000;
-  const QR_POLL_INTERVAL_MS = 3000;
-  const QR_POLL_MAX_ATTEMPTS = 100; // 约 5 分钟
-  const QR_POLL_MAX_ERRORS = 5;
   const DEFAULT_TIMEOUT_MS = 20000;
-  const CAPTURE_TIMEOUT_MS = 30000;
 
   const STATUS_TEXT = {
     queued: "排队中",
@@ -110,6 +106,7 @@
     taskId: $("#taskId"),
     taskSource: $("#taskSource"),
     taskMessage: $("#taskMessage"),
+    taskCookieNotice: $("#taskCookieNotice"),
     progressBar: $("#progressBar"),
     progressPercent: $("#progressPercent"),
 
@@ -150,37 +147,7 @@
     historyMessage: $("#historyMessage"),
     refreshHistory: $("#refreshHistory"),
 
-    // Cookies
-    cookieState: $("#cookieState"),
-    clearCookieLogin: $("#clearCookieLogin"),
     sidebarCookieStatus: $("#sidebarCookieStatus"),
-    cookieText: $("#cookieText"),
-    cookieFile: $("#cookieFile"),
-    cookieMessage: $("#cookieMessage"),
-    cookieAuthHint: $("#cookieAuthHint"),
-    cookieAdminControls: $("#cookieAdminControls"),
-    cookieReadOnly: $("#cookieReadOnly"),
-    refreshSharedCookies: $("#refreshSharedCookies"),
-    cookieImport: $("#cookieImport"),
-    cookieImportSummary: $("#cookieImportSummary"),
-    cookieTextActions: $("#cookieTextActions"),
-    desktopCookieActions: $("#desktopCookieActions"),
-    qrImage: $("#qrImage"),
-    qrMessage: $("#qrMessage"),
-    qrView: $("#qrView"),
-    qrStage: $("#qrStage"),
-    qrPlaceholder: $("#qrPlaceholder"),
-    qrExpiry: $("#qrExpiry"),
-    saveQrImage: $("#saveQrImage"),
-    qrMobileHint: $("#qrMobileHint"),
-    cancelQrLogin: $("#cancelQrLogin"),
-    saveCookieText: $("#saveCookieText"),
-    verifyCookies: $("#verifyCookies"),
-    uploadCookieFile: $("#uploadCookieFile"),
-    startQrLogin: $("#startQrLogin"),
-    openCookieBrowser: $("#openCookieBrowser"),
-    checkCookieBrowser: $("#checkCookieBrowser"),
-    captureCookieBrowser: $("#captureCookieBrowser"),
 
     // AI 对话
     agentContext: $("#agentContext"),
@@ -237,16 +204,7 @@
     chatController: null,
     renderedTaskId: null,
     mediaKey: null,
-    qrSessionId: null,
-    qrTimer: null,
-    qrAttempts: 0,
-    qrFailures: 0,
-    qrPolling: false,
-    qrStartedAt: 0,
     pendingCookieRetry: null,
-    cookieAuthorization: null,
-    clearingCookies: false,
-    accountIsAdmin: false,
     accountId: null, // 当前账号身份（account:<id> / admin:<name>），未登录为 null
     parsedLink: null, // 最新的 /parse-link 解析结果（含干净 url 与建议标签）
     transcriptText: "",
@@ -265,6 +223,7 @@
   let accountLoginEnabled = false;
   let serverModelConfig = null;
   let queueView = null;
+  let platformCookies = null;
   let uploadClient = null;
   let identityResolved = false;
   let accountStateEpoch = 0;
@@ -617,8 +576,18 @@
   }
 
   function isCookieFailure(message) {
-    const value = String(message || "").toLowerCase();
-    return value.includes("cookies 已失效") || value.includes("需要登录态 cookies");
+    return /cookies?\s*已失效|需要登录态\s*cookies?|缺少抖音\s*cookies?|平台\s*cookies?\s*授权/i.test(message || "");
+  }
+
+  function cookiePlatformForUrl(url) {
+    try {
+      const host = new URL(url).hostname;
+      if (/(^|\.)(douyin\.com|iesdouyin\.com)$/.test(host)) return "dy";
+      if (/(^|\.)(bilibili\.com|b23\.tv)$/.test(host)) return "bili";
+      if (/(^|\.)(kuaishou\.com|gifshow\.com)$/.test(host)) return "ks";
+      if (/(^|\.)(youtube\.com|youtu\.be)$/.test(host)) return "youtube";
+    } catch (error) { /* Non-link tasks have no platform authorization. */ }
+    return null;
   }
 
   function analysisModelPayload(mode, useMock) {
@@ -669,7 +638,9 @@
     els.progressBar.classList.toggle("is-failed", status === "failed");
     els.progressBar.style.width = `${percent}%`;
     els.progressPercent.textContent = `${Math.round(percent)}%`;
-    els.taskMessage.textContent = message;
+    const needsCookie = status === "failed" && isCookieFailure(message);
+    els.taskMessage.textContent = needsCookie ? "请更新平台登录授权后重试。" : message;
+    els.taskCookieNotice.hidden = !needsCookie;
     els.taskMessage.classList.toggle("is-error", status === "failed");
   }
 
@@ -1009,6 +980,7 @@
       inlineComments?.dispose();
       inlineComments = null;
       els.commentsOutput.textContent = "暂无观众评论";
+      state.pendingCookieRetry = null;
       els.copyActionMessage.hidden = true;
       els.copyActionMessage.textContent = "";
       els.transcriptCopyStatus.textContent = "";
@@ -1055,22 +1027,17 @@
       }
     } else if (task.status === "failed") {
       setTaskStatus("failed", task.error || "任务失败。");
-      if (!task.result?.output) els.summaryOutput.textContent = task.error || "任务失败。";
-      if (task.request && isCookieFailure(task.error)) {
+      if (!task.result?.output) els.summaryOutput.textContent = els.taskMessage.textContent;
+      const platform = isCookieFailure(task.error) && cookiePlatformForUrl(task.request?.url);
+      if (platform) {
         state.pendingCookieRetry = {
+          platform,
           url: String(task.request.url || ""),
           mode: task.request.mode || "summary",
           useMock: Boolean(task.request.use_mock),
           label: task.request.label,
           ...retryAsrChoice(task),
         };
-        setCookieMessage(
-          ["desktop", "remote"].includes(state.cookieAuthorization?.mode)
-            ? "该链接需要更新登录态，登录成功后会自动重试。"
-            : "该链接需要更新登录态，导入对应平台 Cookies 后会自动重试。",
-          "error",
-        );
-        renderCookieAuthorization(state.cookieAuthorization);
       }
     } else if (task.status === "succeeded") {
       setTaskStatus("succeeded", "分析完成。");
@@ -1423,6 +1390,7 @@
     els.taskSource.textContent = "—";
     els.taskMessage.classList.remove("is-error");
     els.taskMessage.textContent = "已新建干净对话，粘贴链接或上传文件开始分析。";
+    els.taskCookieNotice.hidden = true;
     els.progressBar.classList.remove("is-done", "is-failed");
     els.progressBar.style.width = "0%";
     els.progressPercent.textContent = "0%";
@@ -1720,13 +1688,8 @@
         20000,
       );
       state.pendingCookieRetry = null;
-      renderCookieAuthorization(state.cookieAuthorization);
       els.videoUrl.value = url;
       els.linkMode.value = mode;
-      setCookieMessage(
-        automaticRetry ? "Cookies 已刷新，链接任务已自动重新提交。" : "链接任务已提交。",
-        "ok",
-      );
       await queueView.onSubmitted(data.task_id);
     } catch (error) {
       setTaskStatus("failed", `提交失败：${error.message}`);
@@ -1793,12 +1756,10 @@
     els.linkPreview.classList.toggle("hidden", !data.url);
   }
 
-  async function retryPendingCookieTask() {
-    if (!state.pendingCookieRetry) {
-      return;
-    }
+  async function retryPendingCookieTask(platform) {
     const pending = state.pendingCookieRetry;
-    setCookieMessage("Cookies 已保存，正在自动重试刚才的链接...", "ok");
+    if (!pending || (platform && pending.platform !== platform)) return;
+    state.pendingCookieRetry = null;
     await startLinkAnalysis(pending, true);
   }
 
@@ -1916,6 +1877,7 @@
 
   /** 回看某个历史任务。 */
   async function openHistoryTask(taskId) {
+    els.taskCookieNotice.hidden = true;
     queueView?.showDetail(taskId);
     stopPolling();
     inlineComments?.setActive(false);
@@ -1971,409 +1933,8 @@
     }
   }
 
-  /* ======================================================================
-   * 8. Cookies 授权
-   * ==================================================================== */
-
-  function setCookieMessage(message, kind = "") {
-    els.cookieMessage.textContent = message;
-    els.cookieMessage.className = `cookie-message${kind ? ` is-${kind}` : ""}`;
-  }
-
-  /** 根据后端返回的摘要渲染状态徽章。 */
-  function cookieBadge(summary) {
-    if (!summary || !summary.exists) {
-      return { text: "未配置", cls: "badge-danger" };
-    }
-    if (summary.has_login_cookie) {
-      return { text: `已登录（${summary.count} 条）`, cls: "badge-success" };
-    }
-    return { text: `已配置，无登录态（${summary.count} 条）`, cls: "badge-accent" };
-  }
-
-  function cookieLoginLabel() {
-    if (state.qrSessionId && state.cookieAuthorization?.shared_douyin_login && state.cookieAuthorization.mode === "remote") {
-      return "查看当前登录进度";
-    }
-    if (state.pendingCookieRetry) return "登录并自动重试该链接";
-    if (state.cookieAuthorization?.shared_douyin_login) {
-      return state.cookieAuthorization.mode === "desktop" ? "打开抖音登录窗口" : "登录抖音";
-    }
-    return "登录/刷新抖音 Cookies";
-  }
-
-  function renderCookieAuthorization(capabilities) {
-    const previousMode = state.cookieAuthorization?.mode;
-    const desktop = capabilities?.mode === "desktop" && capabilities.desktop_available === true;
-    const remote = capabilities?.mode === "remote" && capabilities.qr_available === true;
-    state.cookieAuthorization = { ...capabilities, mode: remote ? "remote" : desktop ? "desktop" : "import" };
-    const legacyDesktop = desktop && !capabilities?.shared_douyin_login;
-    els.cookieAdminControls.hidden = false;
-    els.cookieReadOnly.hidden = true;
-    els.startQrLogin.hidden = !desktop && !remote;
-    els.checkCookieBrowser.hidden = !legacyDesktop;
-    els.desktopCookieActions.hidden = !legacyDesktop;
-    els.cookieTextActions.classList.toggle("two", legacyDesktop);
-    els.cookieTextActions.classList.toggle("single", !legacyDesktop);
-    els.cookieImportSummary.textContent = desktop || remote ? "手动导入与故障排查" : "导入平台 Cookies";
-    els.cookieAuthHint.textContent = !state.accountIsAdmin ? "我的抖音授权 · 仅当前账号使用" : remote ? "管理员抖音授权" : desktop
-      ? "本地桌面授权 · 抖音扫码 / 文件导入" : "文件 / 文本导入 · 当前服务无桌面登录窗口";
-    els.startQrLogin.textContent = cookieLoginLabel();
-    if (previousMode !== state.cookieAuthorization.mode) {
-      els.cookieImport.open = !desktop && !remote;
-    }
-  }
-
-  /** 拉取 /cookies/status 并刷新两处状态徽章。 */
-  async function refreshCookieStatus() {
-    const epoch = accountStateEpoch;
-    try {
-      const summary = await fetchJson("/cookies/status", {}, 8000);
-      if (epoch !== accountStateEpoch) return null;
-      renderCookieAuthorization(summary.authorization);
-      if (summary.login_session && !state.qrSessionId && !state.clearingCookies) {
-        state.qrSessionId = summary.login_session.session_id;
-        state.qrStartedAt = Date.now();
-        els.qrStage.hidden = false;
-        els.qrPlaceholder.textContent = "正在生成二维码...";
-        els.cancelQrLogin.hidden = false;
-        els.startQrLogin.textContent = cookieLoginLabel();
-        renderQrSession(summary.login_session);
-        scheduleQrPoll();
-      }
-      window.VideoInsightLocalLogin?.render(summary.local_helper);
-      const badge = cookieBadge(summary);
-      els.cookieState.className = `badge ${badge.cls}`;
-      els.cookieState.textContent = badge.text;
-      els.sidebarCookieStatus.className = `badge ${badge.cls}`;
-      els.sidebarCookieStatus.textContent = badge.text;
-      els.clearCookieLogin.disabled = state.clearingCookies;
-      return summary;
-    } catch (error) {
-      if (epoch !== accountStateEpoch) return null;
-      renderCookieAuthorization(null);
-      window.VideoInsightLocalLogin?.render(null);
-      els.cookieAuthHint.textContent = "授权状态检查失败";
-      els.cookieState.className = "badge badge-danger";
-      els.cookieState.textContent = "检查失败";
-      els.sidebarCookieStatus.className = "badge badge-danger";
-      els.sidebarCookieStatus.textContent = "检查失败";
-      els.clearCookieLogin.disabled = true;
-      return null;
-    }
-  }
-
-  /** 描述 Cookie 摘要为一句中文说明。 */
-  function describeCookieSummary(summary) {
-    if (!summary || !summary.exists) {
-      return "未保存 Cookies";
-    }
-    const loginState = summary.has_login_cookie ? "检测到登录态" : "未检测到关键登录态";
-    const present = summary.present_important && summary.present_important.length
-      ? `；已有：${summary.present_important.join(", ")}`
-      : "";
-    const missing = summary.missing_important && summary.missing_important.length
-      ? `；缺少：${summary.missing_important.join(", ")}`
-      : "";
-    return `共 ${summary.count || 0} 条，${loginState}${present}${missing}`;
-  }
-
-  async function clearCookieLogin() {
-    if (state.clearingCookies || !window.confirm("清除当前账号保存的抖音登录态？不会删除历史任务，也不会影响其他账号。")) return;
-    state.clearingCookies = true;
-    const controls = [...els.cookieAdminControls.querySelectorAll("button, input, textarea")];
-    const disabled = controls.map(control => control.disabled);
-    controls.forEach(control => { control.disabled = true; });
-    state.pendingCookieRetry = null;
-    stopQrPolling();
-    setCookieMessage("正在清除本账号的抖音登录态...");
-    try {
-      const result = await fetchJson("/cookies", { method: "DELETE" }, 50000);
-      els.cookieText.value = "";
-      els.cookieFile.value = "";
-      els.qrImage.removeAttribute("src");
-      els.qrView.hidden = true;
-      window.VideoInsightLocalLogin?.cleared();
-      await refreshCookieStatus();
-      setCookieMessage(result.comments_cleared
-        ? "本账号的抖音登录态已清除，历史任务已保留。"
-        : "视频授权已清除；评论授权同步暂时失败，请稍后再次清除。", result.comments_cleared ? "ok" : "error");
-    } catch (error) {
-      setCookieMessage(`清除失败：${error.message}`, "error");
-    } finally {
-      state.clearingCookies = false;
-      controls.forEach((control, index) => { control.disabled = disabled[index]; });
-      els.clearCookieLogin.disabled = false;
-    }
-  }
-
-  /** 保存粘贴的 Cookie 文本或 JSON。 */
-  async function saveCookieText() {
-    const text = els.cookieText.value.trim();
-    if (!text) {
-      setCookieMessage("请先粘贴 Cookie 或 Cookie Editor JSON。", "error");
-      return;
-    }
-    const form = new FormData();
-    form.append("file", new Blob([text], { type: "text/plain" }), "cookies.txt");
-    setCookieMessage("正在保存粘贴内容...");
-    try {
-      const data = await fetchJson("/cookies", { method: "POST", body: form }, 15000);
-      els.cookieText.value = "";
-      setCookieMessage(`已保存 ${data.count} 条 Cookies（${data.size} bytes）。`, "ok");
-      await refreshCookieStatus();
-      await retryPendingCookieTask();
-    } catch (error) {
-      setCookieMessage(`保存失败：${error.message}`, "error");
-    }
-  }
-
-  /** 上传 cookies.txt / JSON 文件。 */
-  async function uploadCookieFile() {
-    const file = els.cookieFile.files && els.cookieFile.files[0];
-    if (!file) {
-      setCookieMessage("请先选择 cookies.txt 或 Cookie Editor JSON 文件。", "error");
-      return;
-    }
-    const form = new FormData();
-    form.append("file", file);
-    setCookieMessage("正在保存上传文件...");
-    try {
-      const data = await fetchJson("/cookies", { method: "POST", body: form }, 15000);
-      setCookieMessage(`已保存 ${data.count} 条 Cookies（${data.size} bytes）。`, "ok");
-      await refreshCookieStatus();
-      await retryPendingCookieTask();
-    } catch (error) {
-      setCookieMessage(`保存失败：${error.message}`, "error");
-    }
-  }
-
-  let platformLoginView;
-
-  function stopQrPolling() {
-    window.clearTimeout(state.qrTimer);
-    state.qrTimer = null;
-    state.qrSessionId = null;
-    state.qrAttempts = 0;
-    state.qrFailures = 0;
-    platformLoginView?.update(null);
-    els.cancelQrLogin.hidden = true;
-    els.saveQrImage.hidden = true;
-    els.saveQrImage.removeAttribute("href");
-    els.qrMobileHint.hidden = true;
-    els.qrExpiry.hidden = true;
-    els.qrStage.setAttribute("aria-busy", "false");
-    els.startQrLogin.textContent = cookieLoginLabel();
-  }
-
-  function scheduleQrPoll() {
-    window.clearTimeout(state.qrTimer);
-    if (state.qrSessionId) {
-      state.qrTimer = window.setTimeout(pollQrLogin, QR_POLL_INTERVAL_MS);
-    }
-  }
-
-  function resumeQrLogin() {
-    if (document.visibilityState === "visible" && state.qrSessionId) {
-      window.clearTimeout(state.qrTimer);
-      state.qrFailures = 0;
-      void pollQrLogin();
-    }
-  }
-
-  function setQrMessage(message) {
-    els.qrView.hidden = false;
-    if (els.qrMessage.textContent !== message) els.qrMessage.textContent = message;
-  }
-
-  function renderQrSession(session) {
-    platformLoginView?.update(session);
-    const slow = session.status === "starting" && Date.now() - state.qrStartedAt > 15000;
-    setQrMessage(slow ? "抖音页面响应较慢，正在继续加载；无需反复刷新。" : session.message || "等待扫码确认...");
-    const imageUrl = session.qr_image_url;
-    if (imageUrl && imageUrl !== els.qrImage.getAttribute("src")) {
-      els.qrImage.src = imageUrl;
-    }
-    els.qrImage.hidden = !imageUrl;
-    els.qrPlaceholder.hidden = !!imageUrl;
-    if (session.status === "verifying") els.qrPlaceholder.textContent = "等待抖音验证";
-    els.qrStage.setAttribute("aria-busy", String(session.status === "starting"));
-    els.saveQrImage.hidden = !imageUrl;
-    els.qrMobileHint.hidden = !imageUrl;
-    if (imageUrl) els.saveQrImage.href = imageUrl;
-    else els.saveQrImage.removeAttribute("href");
-    els.qrExpiry.hidden = session.expires_in == null || session.completed;
-    if (session.expires_in != null && !session.completed) {
-      els.qrExpiry.textContent = `本次登录会话剩余 ${session.expires_in} 秒`;
-    }
-  }
-
-  async function cancelQrLogin() {
-    const sessionId = state.qrSessionId;
-    stopQrPolling();
-    els.qrImage.hidden = true;
-    els.qrImage.removeAttribute("src");
-    els.qrPlaceholder.textContent = "登录已取消";
-    els.qrPlaceholder.hidden = false;
-    setQrMessage("已取消扫码登录。");
-    if (sessionId && sessionId !== "browser") {
-      await fetchJson(`/cookies/qr/${sessionId}`, { method: "DELETE" }, 20000);
-    }
-  }
-
-  /** 启动扫码登录会话并轮询状态。 */
-  async function startQrLogin() {
-    if (!["desktop", "remote"].includes(state.cookieAuthorization?.mode)) {
-      els.cookieImport.open = true;
-      els.cookieFile.focus();
-      return;
-    }
-    const remote = state.cookieAuthorization.mode === "remote";
-    if (remote && state.cookieAuthorization.shared_douyin_login && state.qrSessionId) {
-      await pollQrLogin();
-      return;
-    }
-    els.startQrLogin.disabled = true;
-    try {
-      await window.VideoInsightLocalLogin?.cancel();
-      if (state.qrSessionId) await cancelQrLogin();
-    } catch (error) {
-      setQrMessage(`取消旧会话失败：${error.message}`);
-      els.startQrLogin.disabled = false;
-      return;
-    }
-    stopQrPolling();
-    state.qrStartedAt = Date.now();
-    els.qrStage.hidden = !remote;
-    els.qrImage.hidden = true;
-    els.qrImage.removeAttribute("src");
-    els.qrPlaceholder.textContent = "正在生成二维码...";
-    els.qrPlaceholder.hidden = false;
-    setQrMessage(remote ? "正在加载抖音二维码..." : "正在启动扫码登录窗口...");
-
-    try {
-      const job = inlineComments?.pendingAuthorizationJob?.();
-      const path = job && state.cookieAuthorization?.shared_douyin_login
-        ? `/cookies/qr/start?comment_job_id=${encodeURIComponent(job)}` : "/cookies/qr/start";
-      const session = await fetchJson(path, { method: "POST" }, 15000);
-      state.qrSessionId = session.session_id;
-      state.qrAttempts = 0;
-      renderQrSession(session);
-      els.cancelQrLogin.hidden = !remote && !state.cookieAuthorization.shared_douyin_login;
-      els.startQrLogin.textContent = remote ? (state.cookieAuthorization.shared_douyin_login ? cookieLoginLabel() : "刷新二维码") : "重新打开登录窗口";
-      await pollQrLogin();
-    } catch (error) {
-      els.qrPlaceholder.textContent = "二维码未生成";
-      setQrMessage(`启动失败：${error.message}`);
-    } finally {
-      els.startQrLogin.disabled = false;
-    }
-  }
-
-  /** 轮询扫码登录状态直至完成或超时。 */
-  async function pollQrLogin() {
-    if (!state.qrSessionId) {
-      return;
-    }
-    if (state.qrPolling) return;
-    const sessionId = state.qrSessionId;
-    state.qrAttempts += 1;
-    if (state.qrAttempts > QR_POLL_MAX_ATTEMPTS) {
-      stopQrPolling();
-      setQrMessage("扫码检测已暂停（超过 5 分钟），如需继续请重新点击「扫码登录」。");
-      return;
-    }
-    state.qrPolling = true;
-    try {
-      const status = await fetchJson(`/cookies/qr/${sessionId}/status`, {}, 10000);
-      if (state.qrSessionId !== sessionId) return;
-      state.qrFailures = 0;
-      if (status.completed || status.status === "sync_failed") {
-        stopQrPolling();
-        els.qrImage.hidden = true;
-        els.qrImage.removeAttribute("src");
-        els.qrView.hidden = true;
-        const message = status.message || "扫码登录成功，Cookies 已保存。";
-        setCookieMessage(message, status.completed ? "ok" : "error");
-        await refreshCookieStatus();
-        await retryPendingCookieTask();
-        return;
-      }
-      renderQrSession(status);
-      if (["expired", "failed", "cancelled", "cleanup_failed"].includes(status.status)) {
-        stopQrPolling();
-        els.qrPlaceholder.textContent = status.status === "expired" ? "二维码已过期" : "二维码不可用";
-        els.qrImage.removeAttribute("src");
-        els.startQrLogin.textContent = status.status === "expired" ? "刷新二维码" : "重新生成二维码";
-      }
-    } catch (error) {
-      if (state.qrSessionId !== sessionId) return;
-      state.qrFailures += 1;
-      if (![400, 401, 403, 404].includes(error.status) && state.qrFailures <= QR_POLL_MAX_ERRORS) {
-        setQrMessage(`连接暂时中断，正在自动重连（${state.qrFailures}/${QR_POLL_MAX_ERRORS}）；原登录会话仍保留。`);
-        return;
-      }
-      stopQrPolling();
-      els.qrImage.hidden = true;
-      els.qrImage.removeAttribute("src");
-      els.qrPlaceholder.hidden = false;
-      els.qrPlaceholder.textContent = "连接中断";
-      setQrMessage(`检测失败：${error.message}`);
-      els.startQrLogin.textContent = "重新连接扫码登录";
-    } finally {
-      state.qrPolling = false;
-      scheduleQrPoll();
-    }
-  }
-
-  /** 打开专用登录窗口。 */
-  async function openCookieBrowser() {
-    setCookieMessage("正在打开专用登录窗口...");
-    try {
-      const data = await fetchJson("/cookies/browser/start", { method: "POST" }, 15000);
-      setCookieMessage(data.message || "请在新打开的浏览器窗口登录抖音，登录后点击「抓取登录态」。");
-    } catch (error) {
-      setCookieMessage(`打开失败：${error.message}`, "error");
-    }
-  }
-
-  /** 检查专用登录窗口连接状态。 */
-  async function checkCookieBrowser() {
-    setCookieMessage("正在检查专用登录窗口...");
-    try {
-      const data = await fetchJson("/cookies/browser/status", {}, 10000);
-      if (!data.running) {
-        setCookieMessage("专用登录窗口未连接，请先点击「打开登录窗口」。", "error");
-        return;
-      }
-      const tabText = data.has_douyin_tab ? "已找到抖音页面" : "未找到抖音页面，可再次点击「打开登录窗口」";
-      const count = Array.isArray(data.tabs) ? data.tabs.length : 0;
-      setCookieMessage(`DevTools 已连接（端口 ${data.port}），${tabText}，标签页 ${count} 个。`);
-    } catch (error) {
-      setCookieMessage(`检查失败：${error.message}`, "error");
-    }
-  }
-
-  /** 抓取专用窗口中的登录态。 */
-  async function captureCookieBrowser() {
-    setCookieMessage("正在抓取专用窗口里的 douyin.com cookies...");
-    try {
-      const data = await fetchJson("/cookies/browser/capture", { method: "POST" }, CAPTURE_TIMEOUT_MS);
-      const savedText = data.saved
-        ? `已保存 ${data.count} 条 cookies`
-        : `抓到 ${data.count} 条 cookies，未覆盖本地文件`;
-      const loginState = data.has_login_cookie ? "检测到登录态" : "未检测到关键登录态";
-      const missing = data.missing_important && data.missing_important.length
-        ? `；缺少：${data.missing_important.join(", ")}`
-        : "";
-      setCookieMessage(`${savedText}，${loginState}${missing}。`, data.saved ? "ok" : "error");
-      await refreshCookieStatus();
-      if (data.saved) {
-        await retryPendingCookieTask();
-      }
-    } catch (error) {
-      setCookieMessage(`抓取失败：${error.message}`, "error");
-    }
+  function refreshCookieStatus() {
+    return platformCookies?.refresh();
   }
 
   /* ======================================================================
@@ -2657,8 +2218,9 @@
 
   /** 只读取当前身份的旧配置；共用旧 Key 无法确定归属。 */
   function applyAccountIdentity(account) {
-    state.accountId = account?.account_id ?? null;
-    state.accountIsAdmin = account ? account.is_admin === true : true;
+    const accountId = account?.account_id ?? null;
+    if (identityResolved && state.accountId !== accountId) clearStaleAccountState();
+    state.accountId = accountId;
     state.uploadOwner = account?.username ?? null; // Keep existing resumable upload records accessible.
 
     identityResolved = true;
@@ -2685,6 +2247,7 @@
   }
 
   function setIdentityControls(ready) {
+    platformCookies?.setEnabled(ready);
     syncModelControls(ready);
     els.linkSubmit.disabled = !ready;
     setUploadBusy(Boolean(uploadClient?.running));
@@ -2694,7 +2257,7 @@
   function clearStaleAccountState() {
     accountStateEpoch++;
     identityResolved = false;
-    if (state.qrSessionId) stopQrPolling();
+    els.taskCookieNotice.hidden = true;
     inlineComments?.dispose();
     inlineComments = null;
     stopPolling();
@@ -3167,6 +2730,8 @@
       setAuthMessage(`保存失败：${error.message}`, "error");
       return;
     }
+    platformCookies?.setEnabled(false);
+    platformCookies?.setEnabled(identityResolved);
     renderAuthState(true);
     setAuthMessage("令牌已验证，媒体预览与下载也已生效。", "ok");
     // 鉴权通过后把之前失败的请求补上
@@ -3176,6 +2741,7 @@
   }
 
   async function clearAuthToken() {
+    platformCookies?.setEnabled(false);
     try {
       localStorage.removeItem(AUTH_TOKEN_KEY);
     } catch (error) {
@@ -3189,6 +2755,8 @@
     }
     renderAuthState();
     setAuthMessage("已清除本地令牌。", "ok");
+    platformCookies?.setEnabled(identityResolved);
+    await refreshCookieStatus();
   }
 
   function bindAuthSettings() {
@@ -3357,59 +2925,18 @@
 
     els.refreshHistory.addEventListener("click", loadHistory);
 
-    els.saveCookieText.addEventListener("click", saveCookieText);
-    els.clearCookieLogin.addEventListener("click", clearCookieLogin);
-    els.refreshSharedCookies.addEventListener("click", async () => {
-      els.refreshSharedCookies.disabled = true;
-      setCookieMessage("正在刷新授权状态...");
-      try {
-        const data = await refreshCookieStatus();
-        setCookieMessage(data ? `${describeCookieSummary(data)}。` : "刷新失败，请稍后重试。", data ? "" : "error");
-      } finally {
-        els.refreshSharedCookies.disabled = false;
-      }
+    platformCookies = window.PlatformCookies?.mount({
+      panel: $("#cookies"),
+      request: fetchJson,
+      sidebarBadge: els.sidebarCookieStatus,
+      onActive: platform => void retryPendingCookieTask(platform),
     });
-    els.verifyCookies.addEventListener("click", async () => {
-      setCookieMessage("正在检查已保存的 Cookies...");
-      const data = await refreshCookieStatus();
-      if (data) {
-        setCookieMessage(`${describeCookieSummary(data)}。`);
-      } else {
-        setCookieMessage("检查 Cookies 失败，请确认服务已启动。", "error");
-      }
-    });
-    els.uploadCookieFile.addEventListener("click", uploadCookieFile);
-    platformLoginView = window.CommentLogin?.mountView(document.getElementById("platformDouyinLoginView"), fetchJson,
-      sid => `/comment-api/login/douyin/${sid}/view`);
     window.addEventListener("hashchange", () => {
-      if (window.location.hash === "#cookies" && identityResolved && !state.qrSessionId) void refreshCookieStatus();
+      if (window.location.hash === "#cookies" && identityResolved) void refreshCookieStatus();
     });
-    els.startQrLogin.addEventListener("click", startQrLogin);
-    window.addEventListener("videoinsight:helper-saved", async () => {
-      stopQrPolling();
-      els.qrView.hidden = true;
-      setCookieMessage("抖音登录成功，Cookies 已保存到当前账号。", "ok");
-      await refreshCookieStatus();
-      await retryPendingCookieTask();
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && accountLoginEnabled && identityResolved) void refreshCookieStatus();
     });
-    window.addEventListener("videoinsight:helper-starting", () => {
-      if (state.qrSessionId) void cancelQrLogin().catch(() => {});
-    });
-    els.cancelQrLogin.addEventListener("click", () => cancelQrLogin().catch(error => setQrMessage(`取消失败：${error.message}`)));
-    els.qrImage.addEventListener("error", () => {
-      if (!els.qrImage.getAttribute("src")) return;
-      els.qrImage.hidden = true;
-      els.qrPlaceholder.hidden = false;
-      els.qrPlaceholder.textContent = "二维码图片加载失败";
-      els.saveQrImage.hidden = true;
-      setQrMessage("二维码未能显示，请点击刷新二维码重试。");
-    });
-    document.addEventListener("visibilitychange", resumeQrLogin);
-    window.addEventListener("pageshow", resumeQrLogin);
-    window.addEventListener("online", resumeQrLogin);
-    els.openCookieBrowser.addEventListener("click", openCookieBrowser);
-    els.checkCookieBrowser.addEventListener("click", checkCookieBrowser);
-    els.captureCookieBrowser.addEventListener("click", captureCookieBrowser);
 
     els.sendChatBtn.addEventListener("click", () => sendChat(els.chatInput.value));
     els.newChatBtn.addEventListener("click", () => {
@@ -3449,6 +2976,7 @@
         if (error.status !== 409 && error.status !== 401) {
           identityResolved = true;
           setIdentityControls(true);
+          void refreshCookieStatus();
           window.alert(`退出失败：${error.message}`);
         }
         return;
@@ -3458,10 +2986,15 @@
       clearStaleAccountState();
       window.location.replace("/login");
     });
+    window.addEventListener("pagehide", () => platformCookies?.setEnabled(false));
     window.addEventListener("pageshow", (event) => {
-      if (event.persisted && accountLoginEnabled) {
+      if (!event.persisted) return;
+      if (accountLoginEnabled) {
         clearStaleAccountState();
         window.location.reload();
+      } else {
+        platformCookies?.setEnabled(identityResolved);
+        void refreshCookieStatus();
       }
     });
     bindThemeToggle();
@@ -3479,6 +3012,7 @@
         inlineComments?.setActive(false);
       },
       title: taskDisplayTitle,
+      isCookieFailure,
       usedAt: taskUsedAt,
       onTasks: renderHistory,
       onRefreshError: (error) => {
@@ -3498,11 +3032,13 @@
     if (!identityResolved) return;
     renderUploadResumeHint();
     queueView.start();
+    const cookieStatus = refreshCookieStatus();
     try {
       const configEpoch = accountStateEpoch;
       const configModelOperation = modelOperationEpoch;
       const config = await fetchJson("/config");
       if (!identityResolved || configEpoch !== accountStateEpoch) return;
+      platformCookies?.setHttpsUrl(config.platform_cookie_https_url);
       renderAsrProviders(config.asr);
       asrSettingsView?.load(config.asr, config.asr?.default);
       if (configModelOperation === modelOperationEpoch) applyModelMetadata(config.llm);
@@ -3517,7 +3053,7 @@
         }
       }
     } catch (error) { /* Service state already reports connection errors. */ }
-    await refreshCookieStatus().catch(() => {});
+    await cookieStatus;
   }
 
   boot();

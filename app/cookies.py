@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
+from dataclasses import dataclass
 from http.cookiejar import Cookie, MozillaCookieJar
 from pathlib import Path
 from time import time
+from urllib.parse import urlsplit
 
 
 DEFAULT_COOKIE_DOMAIN = ".douyin.com"
@@ -20,6 +23,127 @@ IMPORTANT_DOUYIN_COOKIES = {
     "s_v_web_id",
 }
 LOGIN_COOKIE_NAMES = {"sessionid", "sid_guard", "sid_tt"}
+
+PLATFORM_COOKIE_DOMAINS = {
+    "ks": ("kuaishou.com",),
+    "dy": ("douyin.com", "iesdouyin.com"),
+    "bili": ("bilibili.com",),
+    "youtube": ("youtube.com",),
+}
+PLATFORM_SESSION_COOKIES = {
+    "ks": {"kuaishou.server.web_st", "kuaishou.server.web_ph"},
+    "dy": LOGIN_COOKIE_NAMES,
+    "bili": {"SESSDATA"},
+    "youtube": {"SID", "SAPISID", "__Secure-1PSID", "__Secure-3PSID", "__Secure-1PAPISID", "__Secure-3PAPISID", "LOGIN_INFO"},
+}
+NETSCAPE_HEADER = "# Netscape HTTP Cookie File"
+HTTP_ONLY = "#HttpOnly_"
+COOKIE_DOMAIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+\Z")
+COOKIE_NAME = re.compile(r"[!#$%&'*+.^_|~0-9A-Za-z\-\x60]+\Z")
+
+
+class ExpiredPlatformCookies(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class _NetscapeCookie:
+    domain: str
+    subdomains: bool
+    path: str
+    secure: bool
+    expires: int
+    name: str
+    value: str
+    http_only: bool
+
+    def line(self) -> str:
+        return "\t".join((HTTP_ONLY + self.domain if self.http_only else self.domain,
+                          "TRUE" if self.subdomains else "FALSE", self.path,
+                          "TRUE" if self.secure else "FALSE", str(self.expires), self.name, self.value))
+
+
+def platform_cookie_host(host: str, platform: str) -> bool:
+    name = host.lower().removeprefix(".")
+    # Existing Xiaohongshu downloads may still have a legacy cookie file.
+    domains = ("xiaohongshu.com",) if platform == "xhs" else PLATFORM_COOKIE_DOMAINS.get(platform, ())
+    return any(name == domain or name.endswith("." + domain)
+               for domain in domains)
+
+
+def cookie_platform_for_media(url: str) -> str | None:
+    from app.media_urls import media_platform
+    return {"kuaishou": "ks", "douyin": "dy", "bilibili": "bili", "youtube": "youtube",
+            "xiaohongshu": "xhs"}.get(media_platform(url))
+
+
+def _netscape_rows(text: str) -> list[_NetscapeCookie]:
+    rows = []
+    for line in text.removeprefix("\ufeff").split("\n"):
+        line = line.removesuffix("\r")
+        http_only = line.startswith(HTTP_ONLY)
+        if not line.strip() or (line.startswith("#") and not http_only):
+            continue
+        fields = line.removeprefix(HTTP_ONLY).split("\t")
+        if len(fields) != 7:
+            raise ValueError("请粘贴 Cookie-Editor 导出的 Netscape 文本。")
+        domain, subdomains, path, secure, expires, name, value = fields
+        if (not COOKIE_DOMAIN.fullmatch(domain.removeprefix(".")) or len(domain) > 254
+                or subdomains not in {"TRUE", "FALSE"} or domain.startswith(".") != (subdomains == "TRUE")
+                or secure not in {"TRUE", "FALSE"} or not path.startswith("/")
+                or not expires.isascii() or not expires.isdigit() or len(expires) > 12
+                or (name and not COOKIE_NAME.fullmatch(name)) or ";" in value
+                or any(ord(ch) < 32 or ord(ch) > 126 for ch in path + value)):
+            raise ValueError("Netscape Cookie 格式无效，请重新导出。")
+        # Some browser exports contain an unnamed row. Never forward it as a Cookie pair.
+        if not name:
+            continue
+        rows.append(_NetscapeCookie(domain.lower(), subdomains == "TRUE", path, secure == "TRUE",
+                                    int(expires), name, value, http_only))
+    return rows
+
+
+def normalize_platform_netscape(text: str, platform: str) -> str:
+    rows = _netscape_rows(text)
+    if not rows:
+        raise ValueError("请粘贴 Cookie-Editor 导出的 Netscape 文本。")
+    matches = [row for row in rows if platform_cookie_host(row.domain, platform)]
+    if not matches:
+        raise ValueError("Cookie 不属于所选平台，请从对应的官方网站重新导出。")
+    now = time()
+    current = [row for row in matches if row.expires == 0 or row.expires > now]
+    if not current:
+        raise ExpiredPlatformCookies("导出内容中的该平台 Cookie 已过期，请重新登录并导出。")
+    return "\n".join([NETSCAPE_HEADER, *(row.line() for row in current)]) + "\n"
+
+
+def platform_cookie_expiry(text: str, platform: str) -> int | None:
+    return min((row.expires for row in _netscape_rows(text)
+                if row.name in PLATFORM_SESSION_COOKIES[platform] and row.expires > 0), default=None)
+
+
+def netscape_cookie_objects(text: str) -> list[dict]:
+    now = time()
+    return [
+        {"domain": row.domain, "path": row.path, "secure": row.secure, "httpOnly": row.http_only,
+         "name": row.name, "value": row.value, **({"expires": row.expires} if row.expires else {})}
+        for row in _netscape_rows(text) if row.expires == 0 or row.expires > now
+    ]
+
+
+def netscape_cookie_header(text: str, url: str) -> str:
+    request = urlsplit(url)
+    host, path = request.hostname or "", request.path or "/"
+    now = time()
+    matched = [
+        row for row in _netscape_rows(text)
+        if (host == row.domain.lstrip(".") or (row.subdomains and host.endswith(row.domain)))
+        and (path == row.path or path.startswith(row.path.removesuffix("/") + "/"))
+        and (not row.secure or request.scheme == "https")
+        and (row.expires == 0 or row.expires > now)
+    ]
+    matched.sort(key=lambda row: len(row.path), reverse=True)
+    return "; ".join(f"{row.name}={row.value}" for row in matched)
 
 
 def normalize_cookie_upload(raw: bytes, domain: str = DEFAULT_COOKIE_DOMAIN) -> str:

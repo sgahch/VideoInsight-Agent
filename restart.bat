@@ -47,6 +47,13 @@ if errorlevel 1 (
     exit /b 1
 )
 
+"%PY%" -m app.serve_local --port %PORT% --check
+if errorlevel 1 (
+    echo [ERROR] Local server configuration is invalid. No service was stopped.
+    pause
+    exit /b 1
+)
+
 if exist "%PROJ%.venv-comments\Scripts\python.exe" (
     "%PROJ%.venv-comments\Scripts\python.exe" -m local_helper.process >nul 2>&1
     if errorlevel 1 icacls "%PROJ%.venv-comments\Scripts\python.exe" /setintegritylevel M >nul 2>&1
@@ -85,12 +92,12 @@ echo [2/3] Waiting for the port to settle ...
 timeout /t 1 /nobreak >nul
 
 echo [3/3] Starting uvicorn ...
-echo     URL: http://127.0.0.1:%PORT%/
+echo     Uvicorn will print the workspace URL below.
 echo     Press Ctrl+C in this window to stop the service.
 echo ============================================================
 echo.
 
-"%PY%" -m uvicorn app.main:app --host 127.0.0.1 --port %PORT% --log-level info
+"%PY%" -m app.serve_local --port %PORT%
 
 echo.
 echo Service has stopped.

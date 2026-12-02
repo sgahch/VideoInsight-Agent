@@ -22,13 +22,14 @@
     const isSettings = panel === 'cookies' || panel === 'settings';
     if (isSettings) {
       document.body.dataset.panel = panel;
-      title.textContent = panel === 'cookies' ? '平台授权' : '模型设置';
+      title.textContent = '模型设置';
     } else {
       delete document.body.dataset.panel;
     }
     if (panel === 'agent') setReaderPane('chat');
+    const panelHref = panel === 'cookies' ? '/#cookies' : '#' + panel;
     document.querySelectorAll('.sidebar-nav-item').forEach(link => {
-      const selected = isSettings ? link.getAttribute('href') === '#' + panel :
+      const selected = isSettings ? link.getAttribute('href') === panelHref :
         panel === 'agent' ? link.getAttribute('href') === '#agent' : link.id === 'queueHomeLink';
       link.classList.toggle('active', selected);
       if (selected) link.setAttribute('aria-current', 'page');
@@ -43,6 +44,13 @@
     const link = event.target.closest('a');
     if (!link) return;
     const href = link.getAttribute('href');
+    if (href === '/#cookies' && location.pathname !== '/' && !event.defaultPrevented &&
+        !event.button && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) {
+      event.preventDefault();
+      history.pushState({}, '', href);
+      window.dispatchEvent(new Event('hashchange'));
+      return;
+    }
     if (href === '#agent') setReaderPane('chat');
     if (href === '/' || href?.startsWith('/view/')) {
       // The queue router keeps '/' when already on the home pathname.

@@ -6,7 +6,7 @@
   const active = (job) => job && ["queued","running"].includes(job.status);
   let selected = new URLSearchParams(location.search).get("job"), offset = 0, current = null, busy = false, poll = null;
   let detailVersion = 0, renderedPage = "";
-  const {formatTime,engineLabel} = CommentUtils;
+  const {formatTime,engineLabel,needsCookieAuthorization} = CommentUtils;
   function filters() {
     const mode = $("commentSort").value;
     const params = new URLSearchParams({sort:mode==="top10"?"likes":mode,scope:$("commentScope").value});
@@ -66,8 +66,6 @@
     return node;
   }
   const clientId = getClientId();
-  let loginController;
-  let biliLoginController;
   async function api(path, options = {}) {
     const headers = {"X-Client-Id":clientId,...options.headers};
     let token = "";
@@ -84,8 +82,14 @@
   function el(tag, text, cls) {const node=document.createElement(tag);if(text!==undefined)node.textContent=text;if(cls)node.className=cls;return node;}
   async function platforms() {
     const values = await api("/platforms");
-    loginController?.authorization(values.find(p=>p.id==="dy"));
-    $("platforms").replaceChildren(...values.map(p=>{const item=el("div",undefined,`platform ${p.cookies_configured?"configured":""}`);item.append(el("strong",p.name),el("span",p.authorization_status==="expired"?"已过期 · 请重新扫码":p.cookies_configured?"已保存 · 待任务验证":"需要登录"));return item;}));
+    const labels = {active: "已授权", pending_sync: "待同步", expired: "已过期", revoked: "已清除", unverified: "待验证"};
+    $("platforms").replaceChildren(...values.map(platform => {
+      const configured = platform.authorization_status === "active";
+      const item = el("div", undefined, configured ? "platform configured" : "platform");
+      const label = labels[platform.authorization_status] || (platform.cookies_configured ? "已保存 · 待任务验证" : "未授权");
+      item.append(el("strong", platform.name), el("span", label));
+      return item;
+    }));
   }
   async function jobs() {
     const list=await api("/jobs");
@@ -99,14 +103,15 @@
     const id = selected, version=++detailVersion, params=filters(), pageOffset=offset, size=Number($("pageSize").value);
     const job=await api(`/jobs/${id}`);
     if(id!==selected||version!==detailVersion)return;
-    const authorizationChanged=job.platform==="dy"&&job.status==="needs_login"&&(current?.id!==job.id||current?.status!==job.status);
+    const needsAuthorization = needsCookieAuthorization(job);
     current=job;$("empty").hidden=true;$("detail").hidden=false;
-    if(authorizationChanged)await platforms();
-    if(job.platform==="bili"&&job.status==="needs_login")biliLoginController?.authorization({authorization_status:"expired"});
+    $("jobAuthorization").hidden = !needsAuthorization;
     $("detailTitle").textContent=`${names[job.platform]}评论`;
     $("jobStatus").textContent=`${labels[job.status]||job.status} · ${engineLabel(job)}`;
     $("sourceUrl").href=job.url;$("sourceUrl").textContent=job.url;
-    $("jobMessage").textContent=job.message||"等待任务开始。";
+    $("jobMessage").textContent = needsAuthorization
+      ? "更新对应平台的授权后，点击继续抓取。已采集的评论会保留。"
+      : job.status === "needs_login" ? "此任务缺少平台登录态。已采集的评论会保留。" : job.message || "等待任务开始。";
     $("stats").replaceChildren(...[[job.total,"全部评论"],[job.roots,"一级评论"],[job.replies,"子评论"],[job.pages,"已保存分页"]].map(([n,label])=>{const node=el("div",undefined,"stat");node.append(el("strong",n.toLocaleString()),el("span",label));return node;}));
     $("retry").hidden=active(job)||job.status==="completed"||job.source==="local-browser";
     $("retry").textContent=job.crawl_report?.roots_end&&job.crawl_report?.displayed_gap?"重新核对":"继续抓取";
@@ -127,9 +132,6 @@
     $("previous").disabled=pageOffset===0;$("next").disabled=pageOffset+size>=page.total;
   }
   async function refresh() {if(busy)return;busy=true;try{await jobs();}catch(error){notice(error.message,true);}finally{busy=false;}}
-  $("cookieForm").onsubmit=async(event)=>{event.preventDefault();const button=event.submitter||event.currentTarget.querySelector('button[type="submit"]');button.disabled=true;try{await api(`/platforms/${$("cookiePlatform").value}/cookies`,{method:"PUT",body:JSON.stringify({content:$("cookieContent").value})});$("cookieContent").value="";$("cookieFile").value="";notice("Cookies 已保存。登录是否有效会在抓取时验证；已有等待任务请点击继续抓取。");await platforms();}catch(error){notice(error.message,true);}finally{button.disabled=false;}};
-  $("cookieFile").onchange=async()=>{const file=$("cookieFile").files[0];if(!file)return;if(file.size>200000){notice("Cookies 文件过大，请导出对应平台的 Cookies。",true);return;}$("cookieContent").value=await file.text();};
-  $("removeCookies").onclick=async()=>{try{await api(`/platforms/${$("cookiePlatform").value}/cookies`,{method:"DELETE"});$("cookieContent").value="";notice("已清除此平台的登录信息。");if($("cookiePlatform").value==="dy")await loginController?.refresh();await platforms();}catch(error){notice(error.message,true);}};
   $("jobForm").onsubmit=async(event)=>{event.preventDefault();const button=event.submitter||event.currentTarget.querySelector('button[type="submit"]');button.disabled=true;try{const job=await api("/jobs",{method:"POST",body:JSON.stringify({url:$("videoUrl").value.trim()})});notice("已创建后台任务，一级评论和子评论会逐页保存。");await choose(job.id);}catch(error){notice(error.message,true);}finally{button.disabled=false;}};
   $("browserImportForm").onsubmit=async(event)=>{
     event.preventDefault();const button=event.submitter||event.currentTarget.querySelector('button[type="submit"]');button.disabled=true;
@@ -152,9 +154,7 @@
   $("refresh").onclick=async()=>{await refresh();try{await platforms();}catch(error){notice(error.message,true);}};
   const initialUrl=new URLSearchParams(location.search).get("url");
   if(initialUrl)$("videoUrl").value=initialUrl;
-  loginController=window.CommentLogin?.mount({api,onSaved:platforms});
-  biliLoginController=window.CommentLogin?.mountBilibili({api,onSaved:platforms});
   Promise.all([platforms(),refresh()]).catch(error=>notice(error.message,true));
   poll=setInterval(()=>{if(!document.hidden)refresh();},4000);
-  window.addEventListener("pagehide",()=>{clearInterval(poll);loginController?.dispose();biliLoginController?.dispose();});
+  window.addEventListener("pagehide",()=>clearInterval(poll));
 })();

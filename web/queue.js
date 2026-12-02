@@ -47,7 +47,7 @@
         $("taskDetailHeader").hidden = true;
         if (push && location.pathname !== "/") history.pushState({}, "", "/");
         document.title = "任务工作台 · VideoInsight Agent";
-        $("queueHomeLink").classList.add("active");
+        if (!document.body.dataset.panel) $("queueHomeLink").classList.add("active");
         renderTasks();
         refresh();
       }
@@ -150,6 +150,7 @@
         subtitle.title = platform.label;
         content.append(title, subtitle);
         const stage = element("div", "queue-task-stage");
+        const needsAuthorization = task.status === "failed" && options.isCookieFailure?.(task.error);
         let label = STATUS[task.status] || task.status;
         if (task.status === "running") {
           label = task.request?.url?.startsWith("regenerate://") ? "正在生成分析" : (STAGES[task.stage] || "准备处理");
@@ -157,7 +158,7 @@
         } else if (task.status === "queued" && task.queue_position) {
           label = `排队第 ${task.queue_position} 位`;
         } else if (task.status === "failed") {
-          label = task.error || "处理失败";
+          label = needsAuthorization ? "需要平台登录授权" : task.error || "处理失败";
         }
         const stageLabel = element("span", "queue-task-stage-label", label);
         stageLabel.title = label;
@@ -184,6 +185,12 @@
           options.openTask(task.task_id);
         });
         const actions = element("div", "queue-task-actions");
+        if (needsAuthorization) {
+          const authorize = element("a", "queue-icon-button", "授权");
+          authorize.href = "/#cookies";
+          authorize.title = "更新平台授权";
+          actions.append(authorize);
+        }
         if (task.status === "failed" && !task.request?.url?.startsWith("upload://")) {
           actions.append(iconButton("↻", "重新提交", () => options.retry(task)));
           if (/^ASR \[(configuration|capability|cost_policy|authentication|access)\]/.test(task.error || "")) {

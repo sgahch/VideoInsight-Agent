@@ -80,6 +80,7 @@ class Settings:
         Path(os.environ["YTDLP_COOKIES_FILE"]) if os.getenv("YTDLP_COOKIES_FILE") else None
     )
     ytdlp_cookies_from_browser: str | None = os.getenv("YTDLP_COOKIES_FROM_BROWSER") or None
+    local_https_origin: str | None = os.getenv("VIDEOINSIGHT_LOCAL_HTTPS_ORIGIN") or None
     cookie_login_mode: str = os.getenv("COOKIE_LOGIN_MODE", "auto")
     cookie_qr_browser_url: str | None = field(default=os.getenv("COOKIE_QR_BROWSER_URL") or None, repr=False)
     # MediaCrawler-backed background jobs use our authenticated comment service.

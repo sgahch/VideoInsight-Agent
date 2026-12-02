@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 from urllib.parse import urlsplit
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -26,8 +27,11 @@ from app.config import Settings, settings
 from app.account_auth import account_owner
 from app.cookies import (
     cookie_logout_path,
+    cookie_platform_for_media,
     is_douyin_share_domain,
+    netscape_cookie_header,
     normalize_cookie_upload,
+    normalize_platform_netscape,
     summarize_cookie_file,
     summarize_cookie_text,
 )
@@ -117,6 +121,7 @@ class YtDlpDownloader:
 
         cmd_base = [
             *yt_dlp_command,
+            "--ignore-config",
             "-f",
             "bestaudio/best",
             "-x",
@@ -132,20 +137,17 @@ class YtDlpDownloader:
             "-o",
             output_template,
         ]
-        cookies_file = resolve_cookies_file(settings)
-        # 传入可调用对象：每次尝试前重新暂存 cookies，这样浏览器刷新 cookies 后重试才生效。
-        completed = _run_yt_dlp_with_cookie_recovery(
-            lambda: [
-                *cmd_base, *_cookie_args(cookies_file, task_dir),
-                *self._input_args(url, task_dir, cookies_file),
-            ]
-        )
+        with _task_cookie_file(url, task_dir) as cookies_file:
+            cookie_args = ["--cookies", str(cookies_file)] if cookies_file else []
+            completed = _run_yt_dlp_with_cookie_recovery(
+                lambda: [*cmd_base, *cookie_args, *self._input_args(url, task_dir, None, cookie_args=cookie_args)],
+                refresh_browser=False,
+            )
         if completed.returncode != 0:
             detail = completed.stderr.strip() or completed.stdout.strip()
-            LOGGER.warning("yt-dlp audio download failed: %s", detail)
-            cookies_configured = bool(cookies_file or (browser_cookie_fallback_allowed() and settings.ytdlp_cookies_from_browser))
+            LOGGER.warning("yt-dlp audio download failed (exit %s)", completed.returncode)
             raise WorkflowError(
-                f"视频下载失败：{friendly_download_error(detail, cookies_configured=cookies_configured)}"
+                f"视频下载失败：{friendly_download_error(detail, cookies_configured=bool(cookie_args), include_detail=not cookie_args)}"
             )
 
         metadata = self._parse_metadata(completed.stdout)
@@ -179,6 +181,7 @@ class YtDlpDownloader:
 
         cmd_base = [
             *yt_dlp_command,
+            "--ignore-config",
             "-f",
             "bv*+ba/b",
             "--merge-output-format",
@@ -189,19 +192,17 @@ class YtDlpDownloader:
             "-o",
             output_template,
         ]
-        cookies_file = resolve_cookies_file(settings)
-        completed = _run_yt_dlp_with_cookie_recovery(
-            lambda: [
-                *cmd_base, *_cookie_args(cookies_file, task_dir),
-                *self._input_args(url, task_dir, cookies_file),
-            ]
-        )
+        with _task_cookie_file(url, task_dir) as cookies_file:
+            cookie_args = ["--cookies", str(cookies_file)] if cookies_file else []
+            completed = _run_yt_dlp_with_cookie_recovery(
+                lambda: [*cmd_base, *cookie_args, *self._input_args(url, task_dir, None, cookie_args=cookie_args)],
+                refresh_browser=False,
+            )
         if completed.returncode != 0:
             detail = completed.stderr.strip() or completed.stdout.strip()
-            LOGGER.warning("yt-dlp video download failed: %s", detail)
-            cookies_configured = bool(cookies_file or (browser_cookie_fallback_allowed() and settings.ytdlp_cookies_from_browser))
+            LOGGER.warning("yt-dlp video download failed (exit %s)", completed.returncode)
             raise WorkflowError(
-                f"源视频下载失败：{friendly_download_error(detail, cookies_configured=cookies_configured)}"
+                f"源视频下载失败：{friendly_download_error(detail, cookies_configured=bool(cookie_args), include_detail=not cookie_args)}"
             )
 
         candidates = sorted(task_dir.glob("*.video.mp4"))
@@ -210,7 +211,7 @@ class YtDlpDownloader:
         return candidates[0]
 
     @staticmethod
-    def _input_args(url: str, task_dir: Path, cookies_file: Path | None) -> list[str]:
+    def _input_args(url: str, task_dir: Path, cookies_file: Path | None, *, cookie_args: list[str] | None = None) -> list[str]:
         if account_owner():
             try:
                 url = canonical_media_url(url, resolve_short=True)
@@ -218,7 +219,7 @@ class YtDlpDownloader:
                 raise WorkflowError(f"视频链接无法安全解析：{exc}") from exc
         if not is_bilibili_video_url(url):
             return [url]
-        info = resolve_bilibili_info(url, _cookie_args(cookies_file, task_dir))
+        info = resolve_bilibili_info(url, cookie_args if cookie_args is not None else _cookie_args(cookies_file, task_dir))
         info_file = task_dir / ".bilibili-source.json"
         info_file.write_text(json.dumps(info, ensure_ascii=False), encoding="utf-8")
         # B 站 CDN 可能拒绝整文件 GET（567），但接受 Range；先测候选节点，
@@ -314,6 +315,18 @@ class KuaishouDownloader:
         raise WorkflowError("无法从快手分享链接解析 photoId，请确认链接有效。")
 
     def _extract_media(self, photo_id: str) -> tuple[str, str | None, str | None]:
+        _, credential = _managed_download_cookie(settings, "ks")
+        if credential:
+            official_page = f"https://www.kuaishou.com/short-video/{photo_id}"
+            header = netscape_cookie_header(credential, official_page)
+            if header:
+                try:
+                    authorized = _media_get(official_page, timeout=15, follow_redirects=False,
+                                            headers={"User-Agent": self.MOBILE_UA, "Cookie": header}, trust_env=False)
+                    if authorized.status_code == 200 and '"mainMvUrls"' in authorized.text:
+                        return self._media_from_page(authorized.text)
+                except (httpx.HTTPError, WorkflowError):
+                    pass  # The legacy share page remains a public, uncredentialed fallback.
         try:
             page = _media_get(
                 f"https://v.m.chenzhongtech.com/fw/photo/{photo_id}",
@@ -325,8 +338,10 @@ class KuaishouDownloader:
             raise WorkflowError(f"快手页面获取失败：{exc}") from exc
         if page.status_code != 200:
             raise WorkflowError(f"快手页面返回异常状态码：{page.status_code}")
+        return self._media_from_page(page.text)
 
-        match = re.search(r'"mainMvUrls"\s*:\s*(\[[^\]]+\])', page.text)
+    def _media_from_page(self, html: str) -> tuple[str, str | None, str | None]:
+        match = re.search(r'"mainMvUrls"\s*:\s*(\[[^\]]+\])', html)
         if not match:
             raise WorkflowError(
                 "该快手作品没有可解析的视频直链（可能为图文帖）。"
@@ -339,9 +354,9 @@ class KuaishouDownloader:
         url = next((item.get("url") for item in items if item.get("url")), None)
         if not url:
             raise WorkflowError("快手视频信息中未找到可用的直链。")
-        return url, self._page_text_field(page.text, "caption"), (
-            self._page_text_field(page.text, "userName")
-            or self._page_text_field(page.text, "user_name")
+        return url, self._page_text_field(html, "caption"), (
+            self._page_text_field(html, "userName")
+            or self._page_text_field(html, "user_name")
         )
 
     @staticmethod
@@ -476,17 +491,18 @@ class DouyinShareDownloader:
         raise WorkflowError("无法从抖音链接解析视频 ID，请确认分享链接是否完整。")
 
     def _fetch_item(self, video_id: str) -> dict:
-        cookie_header = self._douyin_cookie_header()
-        if "ttwid" not in cookie_header:
+        share_page = self.SHARE_PAGE_URL.format(video_id=video_id)
+        cookie_header = self._douyin_cookie_header(share_page)
+        if not any(cookie.strip().startswith("ttwid=") for cookie in cookie_header.split(";")):
             raise WorkflowError(
                 "缺少抖音 Cookies（ttwid），无法读取移动分享页。"
-                "请在左侧「平台 Cookies」扫码登录并抓取最新状态后重试。"
+                "请在「平台 Cookies 授权」更新抖音 Cookie 后重试。"
             )
         last_issue = ""
         for attempt in range(self._SHARE_FETCH_ATTEMPTS):
             try:
                 response = _media_get(
-                    self.SHARE_PAGE_URL.format(video_id=video_id),
+                    share_page,
                     headers={
                         "User-Agent": self.MOBILE_UA,
                         "Cookie": cookie_header,
@@ -565,12 +581,27 @@ class DouyinShareDownloader:
             "请稍后重试，或改用上传本地视频分析。"
         )
 
-    def _douyin_cookie_header(self) -> str:
+    def _douyin_cookie_header(self, url: str | None = None) -> str:
         """读取当前账号授权，只向抖音分享页发送对应域的 Cookie。
 
         分享页数据只依赖 ttwid；发送其余同名 cookie 无害，但 365yg/amemv 等
         第三方域的 cookie 一律不发送。
         """
+        managed, text = _managed_download_cookie(settings, "dy")
+        if managed:
+            if not text:
+                return ""
+            target = url or "https://www.douyin.com/"
+            scoped = netscape_cookie_header(text, target)
+            if not is_douyin_share_domain(media_hostname(target) or ""):
+                return scoped
+            if any(cookie.strip().startswith("ttwid=") for cookie in scoped.split(";")):
+                return scoped
+            # The official mobile share page uses this anonymous visitor marker.
+            # Account/session cookies keep their original domain and path.
+            visitor = next((cookie.strip() for cookie in netscape_cookie_header(text, "https://www.douyin.com/").split(";")
+                            if cookie.strip().startswith("ttwid=")), "")
+            return "; ".join(part for part in (scoped, visitor) if part)
         text = shared_douyin_cookie_text(settings, for_download=True)
         if text is None:
             cookies_file = resolve_cookies_file(settings)
@@ -760,6 +791,8 @@ def shared_douyin_cookie_text(runtime_settings: Settings, *, for_download: bool 
         saved = CredentialStore(runtime_settings.db_path).load(owner, "dy")
         if not saved:
             return None
+        if saved["managed"]:
+            return saved["content"]
         text = normalize_cookie_upload(saved["content"].encode("utf-8"))
     except (AttributeError, CredentialError, OSError, ValueError, sqlite3.Error):
         return None
@@ -779,6 +812,52 @@ def shared_douyin_cookie_text(runtime_settings: Settings, *, for_download: bool 
     except OSError:
         pass
     return text
+
+
+def _managed_download_cookie(runtime_settings: Settings, platform: str) -> tuple[bool, str | None]:
+    if not runtime_settings.db_path.is_file():
+        return False, None
+    from app.platform_cookies_api import credential_owner
+    owner = credential_owner(runtime_settings)
+    try:
+        vault = CredentialStore(runtime_settings.db_path)
+        current = vault.public(owner, platform)
+        if current["status"] in {"revoked", "expired"}:
+            return True, None
+        if not current["managed"]:
+            return False, None
+        saved = vault.load(owner, platform)
+        return True, saved["content"] if saved else None
+    except (CredentialError, OSError, sqlite3.Error):
+        raise WorkflowError("平台授权暂时无法读取，请到「平台 Cookies 授权」检查后重试。") from None
+
+
+@contextmanager
+def _task_cookie_file(url: str, task_dir: Path):
+    platform = cookie_platform_for_media(url)
+    text = None
+    if platform:
+        managed, text = _managed_download_cookie(settings, platform)
+        if not managed:
+            try:
+                text = shared_douyin_cookie_text(settings, for_download=True) if platform == "dy" else None
+                if text is None:
+                    previous = resolve_cookies_file(settings)
+                    text = previous.read_text(encoding="utf-8") if previous else None
+                text = normalize_platform_netscape(text, platform) if text else None
+            except (OSError, ValueError):
+                text = None
+    if not text:
+        yield None
+        return
+    fd, filename = tempfile.mkstemp(prefix=".platform-cookies-", suffix=".txt", dir=task_dir)
+    staged = Path(filename)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write(text)
+        yield staged
+    finally:
+        _best_effort_unlink(staged)
 
 
 def resolve_cookies_file(runtime_settings: Settings = settings) -> Path | None:
@@ -923,7 +1002,7 @@ def _cookie_args(cookies_file: Path | None, task_dir: Path) -> list[str]:
 
 
 def _run_yt_dlp_with_cookie_recovery(
-    cmd: list[str] | Callable[[], list[str]],
+    cmd: list[str] | Callable[[], list[str]], *, refresh_browser: bool = True,
 ) -> subprocess.CompletedProcess[str]:
     """执行 yt-dlp；失败时重试，遇到 cookies 失效先刷新再重试。
 
@@ -938,7 +1017,7 @@ def _run_yt_dlp_with_cookie_recovery(
 
         # yt-dlp 的 Fresh cookies/403 可能只是抖音临时风控；即使当前
         # 没有可用浏览器，也要继续重试，而不是第一次失败就直接结束任务。
-        if _needs_fresh_cookies(completed):
+        if refresh_browser and _needs_fresh_cookies(completed):
             _refresh_project_cookies_from_browser()
 
         LOGGER.warning(
@@ -977,12 +1056,12 @@ def _refresh_project_cookies_from_browser() -> bool:
     return False
 
 
-def friendly_download_error(detail: str, *, cookies_configured: bool = False) -> str:
+def friendly_download_error(detail: str, *, cookies_configured: bool = False, include_detail: bool = True) -> str:
     lower = detail.lower()
     if "could not copy chrome cookie database" in lower or "failed to decrypt with dpapi" in lower:
         return (
             "无法读取本机浏览器 cookies。请在浏览器中导出 Netscape 格式 cookies.txt，"
-            "然后在网页左侧“平台 Cookies”区域上传后重试。"
+            "然后在「平台 Cookies 授权」粘贴并验证。"
         )
     if "could not create temporary directory" in lower:
         return (
@@ -999,18 +1078,17 @@ def friendly_download_error(detail: str, *, cookies_configured: bool = False) ->
     if "http error 567" in lower:
         return (
             "B 站下载节点拒绝了请求（HTTP 567）。请稍后重试，"
-            "或上传有效的 B 站 Cookies；仍失败可改用「上传文件分析」。"
+            "或在「平台 Cookies 授权」更新 B 站 Cookie。仍失败可改用「上传文件分析」。"
         )
     if "no video formats found" in lower or "requested format is not available" in lower:
         return "该链接没有可用的视频流（可能是图文帖、直播回放或已下架），请改用上传文件分析。"
     if "fresh cookies" in lower or "cookies are needed" in lower:
         if cookies_configured:
             return (
-                "抖音拒绝了当前请求，即使已检测到 Cookies。请在左侧“平台 Cookies”重新登录并抓取最新状态；"
-                "若仍失败，可能是抖音临时风控，请稍后重试或改用上传本地视频。"
+                "平台拒绝了当前登录态。请在「平台 Cookies 授权」更新 Cookie。"
+                "若仍失败，可能是临时风控，请稍后重试或改用上传本地视频。"
             )
         return (
-            "该平台需要登录态 cookies。请先导出对应平台的 cookies.txt，"
-            "在网页左侧“平台 Cookies”区域上传后重试。"
+            "该平台需要登录态 Cookies。请在「平台 Cookies 授权」粘贴对应平台的导出文本后重试。"
         )
-    return detail
+    return detail if include_detail else "平台暂时未返回可下载内容，请稍后重试。"

@@ -44,11 +44,16 @@
     if (job.engine === "bilibili_api") return "B站 API";
     return !job.engine || job.engine === "mediacrawler" ? "MediaCrawler" : "未知引擎";
   }
+  function needsCookieAuthorization(job) {
+    if (!["ks", "dy", "bili"].includes(job.platform)) return false;
+    return job.status === "needs_login" || (job.status === "blocked" &&
+      /扫码|(?:授权|登录态|cookies?).*(?:过期|失效|不可用)/i.test(job.message || ""));
+  }
   function exportLinks(jobId, format, filters = new URLSearchParams()) {
     const base = `/comment-api/jobs/${encodeURIComponent(jobId)}/export`;
     const params = new URLSearchParams(filters);
     params.delete("offset");params.delete("limit");params.set("format", format);
     return {all:`${base}?${new URLSearchParams({format})}`,filtered:`${base}?${params}`};
   }
-  globalThis.CommentUtils = {timestamp, formatTime, flatten, select, engineLabel, exportLinks};
+  globalThis.CommentUtils = {timestamp, formatTime, flatten, select, engineLabel, needsCookieAuthorization, exportLinks};
 })();
