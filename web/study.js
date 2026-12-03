@@ -454,7 +454,7 @@
           const video = douyinVideoPage(current.task.result.media?.source_url)
             || douyinVideoPage(current.task.request?.url);
           if (video && /核验|人机验证/.test(source.message)) {
-            deck.append(externalLink("打开抖音完成核验", video));
+            deck.append(externalLink("打开抖音原视频", video));
           }
           deck.append(action("查看观众评论", openComments));
           deck.append(action("刷新评论状态", loadCommentSource, current.busy.has("comment-source")));

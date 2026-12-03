@@ -266,6 +266,10 @@ def test_verification_page_does_not_expire_login_and_local_user_can_complete_it(
     assert observed["pong"] is manual_completed
     if not manual_completed:
         assert "验证" in result["message"] and "过期" not in result["message"]
+    if outcome == "unavailable":
+        assert "服务器的采集窗口" in result["message"]
+    if outcome == "managed":
+        assert "在采集窗口完成验证" in result["message"]
 
 
 @pytest.mark.parametrize("stop", ["timeout", "cancel"])

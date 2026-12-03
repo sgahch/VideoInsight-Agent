@@ -318,9 +318,12 @@ async def run(job_id: str, *, interactive: bool = False):
             store.status(job_id, "partial" if current["total"] else "blocked", message, expected=WORKER_STATES)
     except PlatformVerificationRequired:
         current = store.job(job_id)
-        message = "抖音要求人机验证，评论采集已停止。授权已保留，请在抖音核验账号后重试。"
         if not config.HEADLESS:
             message = "抖音人机验证未完成，评论采集已停止。授权已保留，可重试并在抓取窗口完成验证。"
+        elif sys.platform == "win32":
+            message = "抖音要求人机验证，评论采集已停止。请在本机评论中心点击“继续抓取”，并在采集窗口完成验证。授权已保留。"
+        else:
+            message = "抖音要求人机验证，服务器的采集窗口无法交互。授权和已有评论已保留。可以在本机评论中心用可见窗口采集。"
         store.status(job_id, "partial" if current["total"] else "blocked",
                      message, expected=WORKER_STATES)
     except PlatformAuthorizationUnconfirmed:
