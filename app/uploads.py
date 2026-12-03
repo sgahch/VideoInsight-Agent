@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field
 
 from app.config import Settings
 from app.schemas import AnalysisMode, AnalyzeRequest, TaskRecord
+from app.subtitles import MAX_SUBTITLE_BYTES, is_subtitle_file
 from app.task_queue import TaskQueueFull
 from app.task_store import SQLiteTaskStore
 
@@ -50,7 +51,10 @@ class UploadOptions(BaseModel):
 
 def _safe_filename(value: str) -> str:
     name = value.replace("\\", "/").rsplit("/", 1)[-1]
-    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip(" .")[:180]
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip(" .")
+    suffix = Path(name).suffix if is_subtitle_file(name) else ""
+    if len(name) > 180:
+        name = name[:180 - len(suffix)] + suffix
     if not name:
         name = "uploaded-media"
     if re.fullmatch(r"(?i:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])", name.split(".")[0]):
@@ -126,6 +130,8 @@ class UploadStore:
         maximum = self.settings.max_upload_mb * 1024 * 1024
         if metadata.size > maximum:
             raise HTTPException(413, f"文件超过 {self.settings.max_upload_mb} MB 上限。")
+        if is_subtitle_file(_safe_filename(metadata.filename)) and metadata.size > MAX_SUBTITLE_BYTES:
+            raise HTTPException(413, "字幕超过 8 MiB，请拆分后导入。")
         self.root.mkdir(parents=True, exist_ok=True)
         self.cleanup_expired()
         # This short catalog transaction only serializes quota checks and new sessions.

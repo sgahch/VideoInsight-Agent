@@ -14,6 +14,7 @@ COPY app ./app
 COPY crawler_service/__init__.py crawler_service/credentials.py crawler_service/exports.py ./crawler_service/
 COPY local_helper ./local_helper
 COPY web ./web
+COPY THIRD_PARTY_NOTICES.md ./
 RUN mkdir -p data media && chown -R videoinsight:videoinsight /app
 USER videoinsight
 EXPOSE 8000

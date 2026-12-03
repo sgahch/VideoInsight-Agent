@@ -335,6 +335,9 @@ class OpenAICompatibleAnalyzer:
     ) -> Iterator[str]:
         yield from self._complete_stream(build_chat_prompt(question, transcript, metadata=metadata, history=history))
 
+    def complete_study(self, prompt: str) -> str:
+        return self._complete(prompt)
+
     def _complete_stream(self, prompt: str) -> Iterator[str]:
         api_key = self._api_key_override or self._api_key()
         candidates = self._candidates()

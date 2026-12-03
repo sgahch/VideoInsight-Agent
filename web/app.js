@@ -223,6 +223,8 @@
   let accountLoginEnabled = false;
   let serverModelConfig = null;
   let queueView = null;
+  let studyView = null;
+  let batchView = null;
   let platformCookies = null;
   let uploadClient = null;
   let identityResolved = false;
@@ -368,16 +370,20 @@
     } catch (error) { /* Keep the in-memory chat when storage is full or disabled. */ }
   }
 
-  function restoreChatMessages(taskId) {
+  function evidenceOptions(task) {
+    return {taskId: task.task_id, onSeek: task.result?.media?.audio_path ? (seconds) => {
+      if (state.currentTask?.task_id === task.task_id) seekTranscript(seconds);
+    } : null};
+  }
+
+  function restoreChatMessages(task) {
     els.chatMessages.innerHTML = WELCOME_HTML;
-    for (const message of loadChatMessages(taskId)) {
+    for (const message of loadChatMessages(task.task_id)) {
       const interrupted = message.role === "assistant" && !message.complete;
       const bubble = appendBubble(message.role === "assistant" ? "agent" : "user",
         interrupted ? `${message.content}\n\n生成已中断。` : message.content,
         { error: interrupted });
-      if (message.role === "assistant") window.VideoEvidence?.decorate(bubble,message.sources,{taskId,onSeek:(seconds)=>{
-        if(state.currentTask?.task_id===taskId) seekTranscript(seconds);
-      }});
+      if (message.role === "assistant") window.VideoEvidence?.decorate(bubble, message.sources, evidenceOptions(task));
     }
   }
 
@@ -583,7 +589,7 @@
     try {
       const host = new URL(url).hostname;
       if (/(^|\.)(douyin\.com|iesdouyin\.com)$/.test(host)) return "dy";
-      if (/(^|\.)(bilibili\.com|b23\.tv)$/.test(host)) return "bili";
+      if (/(^|\.)(bilibili\.com|b23\.tv|bili2233\.cn)$/.test(host)) return "bili";
       if (/(^|\.)(kuaishou\.com|gifshow\.com)$/.test(host)) return "ks";
       if (/(^|\.)(youtube\.com|youtu\.be)$/.test(host)) return "youtube";
     } catch (error) { /* Non-link tasks have no platform authorization. */ }
@@ -728,19 +734,22 @@
     blocks.forEach((block, index) => {
       const item = document.createElement("article");
       item.className = "transcript-segment";
+      item.dataset.paragraph = String(index);
       if (block.start !== null) {
-        const time = document.createElement("button");
-        time.type = "button";
+        const time = document.createElement(hasMedia ? "button" : "span");
         time.className = "transcript-time";
         time.textContent = formatTranscriptTime(block.start);
-        time.title = `${formatTranscriptTime(block.start)} 至 ${formatTranscriptTime(block.end)}，定位播放`;
-        time.dataset.seconds = String(block.start);
-        time.setAttribute('aria-label', `定位到 ${formatTranscriptTime(block.start)}`);
-        time.addEventListener("click", () => {
-          els.transcriptOutput.querySelectorAll('.is-current').forEach(node => node.classList.remove('is-current'));
-          item.classList.add('is-current');
-          seekTranscript(block.start);
-        });
+        time.title = `${formatTranscriptTime(block.start)} 至 ${formatTranscriptTime(block.end)}`;
+        if (hasMedia) {
+          time.type = "button";
+          time.dataset.seconds = String(block.start);
+          time.setAttribute('aria-label', `定位到 ${formatTranscriptTime(block.start)}`);
+          time.addEventListener("click", () => {
+            els.transcriptOutput.querySelectorAll('.is-current').forEach(node => node.classList.remove('is-current'));
+            item.classList.add('is-current');
+            seekTranscript(block.start);
+          });
+        }
 
         const body = document.createElement("p");
         body.className = "transcript-text";
@@ -787,10 +796,31 @@
 
   function seekTranscript(seconds) {
     const media = els.mediaVideo.hidden ? els.mediaAudio : els.mediaVideo;
-    if (!media.hidden && Number.isFinite(seconds) && media.duration) {
-      media.currentTime = Math.min(seconds, media.duration);
+    if (!media.hidden && Number.isFinite(seconds)) {
+      media.currentTime = Number.isFinite(media.duration) ? Math.min(seconds, media.duration) : seconds;
       media.play().catch(() => {});
     }
+  }
+
+  function jumpToStudySource({ paragraph, start, query, play }) {
+    document.getElementById("readerReadingTab")?.click();
+    document.querySelector('.tab-btn[data-target="transcriptOutput"]')?.click();
+    let item = Number.isInteger(paragraph)
+      ? els.transcriptOutput.querySelector('[data-paragraph="' + paragraph + '"]')
+      : null;
+    if (query) {
+      const needle = query.toLocaleLowerCase();
+      if (!item?.textContent.toLocaleLowerCase().includes(needle)) {
+        item = [...els.transcriptOutput.querySelectorAll(".transcript-segment")]
+          .find((row) => row.textContent.toLocaleLowerCase().includes(needle));
+      }
+    }
+    els.transcriptOutput.querySelectorAll(".is-current").forEach((row) => row.classList.remove("is-current"));
+    if (item) {
+      item.classList.add("is-current");
+      item.scrollIntoView({ block: "center" });
+    }
+    if (play && Number.isFinite(start)) seekTranscript(start);
   }
 
   /** 统一剪贴板写入：优先 async API，失败回退到隐藏 textarea。 */
@@ -972,7 +1002,7 @@
         node.textContent = "已停止生成。";
       });
       if (state.chatSessions.size > 20) state.chatSessions.delete(state.chatSessions.keys().next().value);
-      restoreChatMessages(task.task_id);
+      restoreChatMessages(task);
       els.chatInput.value = "";
       state.transcriptText = "";
       state.summaryText = "";
@@ -1000,8 +1030,10 @@
 
     const imageCount = task.result?.media?.image_paths?.length || 0;
     const imageKey = imageCount ? `:images:${imageCount}` : "";
-    const mediaKey = `${task.task_id}:${task.status === "succeeded"}:${task.result?.media?.audio_path || ""}${imageKey}`;
-    if (mediaKey !== state.mediaKey) {
+    const hasSubtitles = Boolean(task.result?.segments?.length && task.result.diagnostics?.asr_timestamps !== false);
+    const mediaKey = `${task.task_id}:${task.status === "succeeded"}:${task.result?.media?.audio_path || ""}:${hasSubtitles}${imageKey}`;
+    const mediaChanged = mediaKey !== state.mediaKey;
+    if (mediaChanged) {
       renderMedia(task);
       state.mediaKey = mediaKey;
     }
@@ -1054,7 +1086,7 @@
         els.summaryOutput.innerHTML = renderMarkdown(output);
       }
       const transcript = String(task.result.transcript || "");
-      if (switched || transcript !== state.transcriptText || JSON.stringify(previous?.result?.segments) !== JSON.stringify(task.result.segments)) {
+      if (mediaChanged || transcript !== state.transcriptText || JSON.stringify(previous?.result?.segments) !== JSON.stringify(task.result.segments)) {
         renderTranscript(transcript, task.result.segments);
       }
       const commentJobId = task.result.diagnostics?.comment_job_id;
@@ -1066,6 +1098,15 @@
     if (switched) {
       const defaultPanel = task.request?.mode === 'transcript' ? 'transcriptOutput' : 'summaryOutput';
       document.querySelector(`.tab-btn[data-target="${defaultPanel}"]`)?.click?.();
+    }
+    studyView?.showTask(task);
+    if (switched && task.result && window.location.pathname === "/view/" + task.task_id) {
+      const target = new URLSearchParams(window.location.search);
+      const query = target.get("transcript_query");
+      if (query) {
+        const paragraph = target.get("paragraph");
+        jumpToStudySource({ query, paragraph: paragraph !== null ? Number(paragraph) : null });
+      }
     }
     updateAgentContext();
     renderTiming(task);
@@ -1081,7 +1122,7 @@
     }
     els.timingStats.hidden = false;
     els.timingDuration.textContent = formatDuration(diag.media_duration_seconds);
-    els.timingTranscribe.textContent = formatDuration(diag.transcribe_seconds);
+    els.timingTranscribe.textContent = diag.skipped_stages?.includes("asr") ? "已跳过" : formatDuration(diag.transcribe_seconds);
     els.timingTotal.textContent = formatDuration(diag.total_seconds);
     els.timingSpeed.textContent = diag.asr_speed_x ? `${diag.asr_speed_x}× 实时` : "—";
   }
@@ -1089,6 +1130,9 @@
   /** 渲染媒体播放器与下载链接（仅在任务成功后展示）。 */
   function renderMedia(task) {
     const isImagePost = task.result?.media?.source_kind === 'image_post';
+    const isSubtitle = task.result?.media?.source_kind === 'subtitle';
+    const isBilibiliSubtitle = task.result?.media?.source_kind === 'bilibili_subtitle';
+    const hasSubtitles = Boolean(task.result?.segments?.length && task.result.diagnostics?.asr_timestamps !== false);
     if (els.imageSourcePanel) {
       const paths = isImagePost ? task.result.media.image_paths || [] : [];
       els.imageSourcePanel.hidden = !paths.length;
@@ -1110,26 +1154,33 @@
       });
     }
     if (els.contentSourceNotice) {
-      els.contentSourceNotice.hidden = !isImagePost;
+      els.contentSourceNotice.hidden = !isImagePost && !isSubtitle && !isBilibiliSubtitle;
       els.contentSourceNotice.textContent = isImagePost
         ? `图片文字按原图编号排列，共 ${task.result.media.image_count} 张。总结依据为图片文字与作品说明。`
-        : '';
+        : isSubtitle ? '正文和时间轴来自上传的字幕。'
+        : isBilibiliSubtitle ? '正文和时间轴来自 B 站字幕。' : '';
+    }
+    const biliLink = document.getElementById("bilibiliCaptionSource");
+    if (biliLink) {
+      const source = isBilibiliSubtitle ? task.result.media.source_url : "";
+      biliLink.hidden = !/^https:\/\/www\.bilibili\.com\/video\//.test(source);
+      biliLink.href = biliLink.hidden ? "#" : source;
     }
     for (const [id, format] of [["subtitleSrt", "srt"], ["subtitleVtt", "vtt"]]) {
       const link = document.getElementById(id);
       if (link) {
-        link.hidden = !task.result?.segments?.length || task.result?.diagnostics?.asr_timestamps === false;
+        link.hidden = !hasSubtitles;
         link.href = `/tasks/${encodeURIComponent(task.task_id)}/subtitles?format=${format}`;
       }
     }
-    els.mediaPanel.hidden = true;
+    els.mediaPanel.hidden = !hasSubtitles;
     els.mediaVideo.hidden = true;
     els.mediaAudio.hidden = true;
     els.mediaVideo.removeAttribute("src");
     els.mediaAudio.removeAttribute("src");
     els.mediaVideo.load();
     els.mediaAudio.load();
-    els.mediaDownloadMain.hidden = false;
+    els.mediaDownloadMain.hidden = true;
     els.mediaDownloadAudio.hidden = true;
     els.mediaHint.hidden = true;
     delete els.mediaDownloadMain.dataset.onDemand;
@@ -1142,6 +1193,7 @@
     if (!audioPath) {
       return;
     }
+    els.mediaDownloadMain.hidden = false;
 
     const taskId = task.task_id;
     const filename = String(audioPath).split(/[\\/]/).pop() || "media";
@@ -1377,6 +1429,7 @@
     rememberTask(null);
     state.currentTaskId = null;
     state.currentTask = null;
+    studyView?.showTask(null);
     state.renderedTaskId = null;
     state.mediaKey = null;
     state.pendingCookieRetry = null;
@@ -1565,8 +1618,8 @@
     if (!identityResolved) return;
     const file = els.mediaFile.files && els.mediaFile.files[0];
     if (!file) {
-      setTaskStatus("failed", "请先选择一个音频或视频文件。");
-      queueView?.notify("请先选择一个音频或视频文件。", true);
+      setTaskStatus("failed", "请先选择音频、视频或字幕文件。");
+      queueView?.notify("请先选择音频、视频或字幕文件。", true);
       return;
     }
 
@@ -1576,7 +1629,7 @@
     if (llmPayload === null) {
       return;
     }
-    const asrOptions = asrPayload(useMock);
+    const asrOptions = /\.(srt|vtt)$/i.test(file.name) ? {} : asrPayload(useMock);
     if (asrOptions === null) return;
 
     setUploadBusy(true);
@@ -1607,11 +1660,11 @@
       asrConsent: provider === "siliconflow_qwen" ? { asr_paid_authorized: task.request?.asr_paid_authorized === true, asr_fallback_authorized: task.request?.asr_fallback_authorized === true } : {} };
   }
 
-  function asrPayload(useMock, requireSelected = false) {
+  function asrPayload(useMock, requireSelected = false, tryPlatformSubtitles = false) {
     const select = document.getElementById("asrProvider");
     const provider = select?.value;
     const blocked = select?.selectedOptions?.[0]?.disabled;
-    if (!useMock && (blocked || (requireSelected && !provider))) {
+    if (!useMock && !tryPlatformSubtitles && (blocked || (requireSelected && !provider))) {
       const message = "请先在「转写服务」中选择可用服务。";
       select?.closest("details")?.setAttribute("open", "");
       setTaskStatus("failed", message);
@@ -1656,6 +1709,20 @@
     updateAsrSelection(select);
   }
 
+  function submitLinkTask(body, submissionKey) {
+    const headers = { "Content-Type": "application/json" };
+    if (submissionKey) headers["Idempotency-Key"] = submissionKey;
+    return fetchJson("/analyze", { method: "POST", headers, body: JSON.stringify(body) }, 20000);
+  }
+
+  function batchAnalysisOptions() {
+    const mode = els.linkMode.value;
+    const useMock = mode === "transcript" ? false : !els.linkReal.checked;
+    const llm = analysisModelPayload(mode, useMock);
+    const asr = asrPayload(useMock, false, true);
+    return llm && asr ? { mode, use_mock: useMock, ...asr, ...llm } : null;
+  }
+
   async function startLinkAnalysis({ url, mode, useMock, label, asrProvider = null, requireTimestamps = true, asrConsent = {}, useCurrentAsr = false }, automaticRetry = false) {
     if (!identityResolved) return;
     if (!url) {
@@ -1668,7 +1735,8 @@
     if (llmPayload === null) {
       return;
     }
-    const asrOptions = asrProvider ? { asr_provider: asrProvider, asr_require_timestamps: requireTimestamps, ...asrConsent } : asrPayload(useMock, useCurrentAsr);
+    const tryPlatformSubtitles = !useCurrentAsr && cookiePlatformForUrl(url) === "bili";
+    const asrOptions = asrProvider ? { asr_provider: asrProvider, asr_require_timestamps: requireTimestamps, ...asrConsent } : asrPayload(useMock, useCurrentAsr, tryPlatformSubtitles);
     if (asrOptions === null) return;
 
     els.linkSubmit.disabled = true;
@@ -1678,15 +1746,7 @@
       if (label) {
         body.label = label;
       }
-      const data = await fetchJson(
-        "/analyze",
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(body),
-        },
-        20000,
-      );
+      const data = await submitLinkTask(body);
       state.pendingCookieRetry = null;
       els.videoUrl.value = url;
       els.linkMode.value = mode;
@@ -2085,9 +2145,7 @@
       if (!thinking.isConnected || chatEpoch!==accountStateEpoch) return;
       thinking.classList.remove("is-thinking");
       thinking.innerHTML = renderMarkdown(answer);
-      window.VideoEvidence?.decorate(thinking,reply.sources,{taskId:task.task_id,onSeek:(seconds)=>{
-        if(state.currentTask?.task_id===task.task_id) seekTranscript(seconds);
-      }});
+      window.VideoEvidence?.decorate(thinking, reply.sources, evidenceOptions(task));
       if(reply.invalidCitations?.length) {
         const warning=document.createElement("p"); warning.className="evidence-warning";
         warning.textContent="部分引用编号未通过来源校验，请展开原文核对。"; thinking.append(warning);
@@ -2257,6 +2315,9 @@
   function clearStaleAccountState() {
     accountStateEpoch++;
     identityResolved = false;
+    studyView?.showTask(null);
+    studyView?.clearSearch();
+    batchView?.reset();
     els.taskCookieNotice.hidden = true;
     inlineComments?.dispose();
     inlineComments = null;
@@ -2893,7 +2954,7 @@
 
     els.mediaFile.addEventListener("change", () => {
       const file = els.mediaFile.files && els.mediaFile.files[0];
-      els.fileName.textContent = file ? file.name : "点击或拖入音视频文件";
+      els.fileName.textContent = file ? file.name : "点击或拖入音频、视频或字幕";
     });
   }
 
@@ -3004,6 +3065,7 @@
   async function boot() {
     setIdentityControls(false);
     bindEvents();
+    studyView = window.VideoStudy?.mount({ document, request: fetchJson, jump: jumpToStudySource });
     queueView = window.VideoQueue.create({
       fetchJson,
       openTask: openHistoryTask,
@@ -3027,6 +3089,14 @@
       }),
     });
     queueView.prepare();
+    batchView = window.BilibiliBatch?.mount({
+      document, request: fetchJson, submit: submitLinkTask, options: batchAnalysisOptions,
+      canSubmit: () => identityResolved,
+      onSubmitted(count) {
+        queueView.notify("已将 " + count + " 项加入处理队列。");
+        void queueView.refresh(true);
+      },
+    });
     updateAgentContext();
     await refreshServiceState();
     if (!identityResolved) return;

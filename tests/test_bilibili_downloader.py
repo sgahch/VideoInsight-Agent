@@ -54,9 +54,11 @@ def api(monkeypatch):
         status = state["view_status"] if key == "detail" and state["view_status"] != 200 else state["status"]
         return httpx.Response(status, json={"code": state["code"], "data": state[key]})
 
-    monkeypatch.setattr(bilibili.httpx, "Client", lambda **kw: real_client(
-        transport=httpx.MockTransport(handler), **kw,
-    ))
+    def test_client(**kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return real_client(**kwargs)
+
+    monkeypatch.setattr(bilibili.httpx, "Client", test_client)
     return state
 
 
@@ -92,6 +94,117 @@ def test_short_url_preserves_requested_page(api):
     assert info["id"].endswith("_456")
     assert info["webpage_url"].endswith("?p=2")
     assert api["requests"][-1].url.params["cid"] == "456"
+
+
+def test_subtitle_prefers_manual_track_for_the_requested_page(monkeypatch):
+    requests = []
+    real_client = httpx.Client
+
+    def handle(request):
+        requests.append(request)
+        if request.url.path == "/x/web-interface/view":
+            detail = _detail()
+            detail["pages"].append({"page": 2, "cid": 456, "part": "第二集", "duration": 99})
+            return httpx.Response(200, json={"code": 0, "data": detail})
+        if request.url.host == "api.bilibili.com":
+            return httpx.Response(200, json={"code": 0, "data": {"subtitle": {"subtitles": [
+                {"lan": "ai-zh", "subtitle_url": "//aisubtitle.hdslb.com/ai.json"},
+                {"lan": "zh-CN", "subtitle_url": "//aisubtitle.hdslb.com/zh.json"},
+            ]}}})
+        assert request.url == httpx.URL("https://aisubtitle.hdslb.com/zh.json")
+        assert "cookie" not in request.headers
+        return httpx.Response(200, json={"body": [{"from": 1.234, "to": 3.456, "content": "第二集的原文。"}]})
+
+    def client(**kwargs):
+        kwargs["transport"] = httpx.MockTransport(handle)
+        return real_client(**kwargs)
+
+    monkeypatch.setattr(bilibili.httpx, "Client", client)
+    assert hasattr(bilibili, "resolve_bilibili_subtitle")
+    subtitle = bilibili.resolve_bilibili_subtitle(URL + "?p=2", [])
+    assert subtitle.media.title == "第二集"
+    assert subtitle.media.source_url.endswith("?p=2")
+    assert subtitle.language == "zh-CN"
+    assert [cue.model_dump() for cue in subtitle.segments] == [
+        {"start": 1.234, "end": 3.456, "text": "第二集的原文。"},
+    ]
+    assert requests[1].url.params["cid"] == "456"
+    assert not any(req.url.path.endswith("/playurl") for req in requests)
+
+
+def test_subtitle_never_requests_unrelated_track_hosts(monkeypatch):
+    real_client = httpx.Client
+
+    def handle(request):
+        assert request.url.host == "api.bilibili.com"
+        if request.url.path.endswith("/view"):
+            return httpx.Response(200, json={"code": 0, "data": _detail()})
+        return httpx.Response(200, json={"code": 0, "data": {"subtitle": {"subtitles": [
+            {"lan": "zh-CN", "subtitle_url": "https://hdslb.com.example.net/sub.json"},
+        ]}}})
+
+    def client(**kwargs):
+        kwargs["transport"] = httpx.MockTransport(handle)
+        return real_client(**kwargs)
+
+    monkeypatch.setattr(bilibili.httpx, "Client", client)
+    assert hasattr(bilibili, "resolve_bilibili_subtitle")
+    assert bilibili.resolve_bilibili_subtitle(URL, []) is None
+
+
+def test_batch_previews_distinct_parts_and_can_switch_to_the_collection(api, monkeypatch):
+    from app.adapters.bilibili import preview_bilibili_batch
+
+    monkeypatch.setattr(bilibili, "canonical_media_url", lambda url, **_: url)
+    api["detail"]["pages"].append({"page": 2, "cid": 456, "part": "第二集", "duration": 99})
+    api["detail"]["ugc_season"] = {"title": "学习合集", "sections": [{"episodes": [
+        {"bvid": "BV1fZPQzuERu", "title": "同一个视频的第二集", "page": {"page": 2}},
+        {"bvid": "BV15E411p7Da", "arc": {"title": "另一个视频", "duration": 180}},
+        {"bvid": "BV15E411p7Da", "arc": {"title": "重复项"}},
+        {"bvid": "https://example.com/untrusted", "title": "忽略无效编号"},
+    ]}]}
+
+    parts = preview_bilibili_batch(URL + "?p=2", [])
+    assert parts["kind"] == "parts" and parts["has_collection"] is True
+    assert [(row["url"], row["duration"]) for row in parts["items"]] == [
+        (URL + "?p=1", 197), (URL + "?p=2", 99),
+    ]
+    collection = preview_bilibili_batch(URL, [], kind="collection")
+    assert collection["title"] == "学习合集" and collection["total"] == 2
+    assert [row["url"] for row in collection["items"]] == [URL + "?p=2", "https://www.bilibili.com/video/BV15E411p7Da"]
+
+
+@pytest.mark.parametrize("url", ["https://space.bilibili.com/123/lists/456?type=season",
+                                 "https://space.bilibili.com/123/channel/collectiondetail?sid=456"])
+def test_batch_reads_collection_page_from_official_api(monkeypatch, url):
+    from app.adapters.bilibili import preview_bilibili_batch
+
+    packets = []
+    def upstream(client, path, params):
+        packets.append((path, params, client.headers["referer"]))
+        return {"meta": {"name": "合集"}, "page": {"total": 63}, "archives": [
+            {"aid": 123456, "title": "第三页的视频", "duration": 420},
+        ]}
+    monkeypatch.setattr(bilibili, "_api_get", upstream)
+
+    preview = preview_bilibili_batch(url, [], page=3)
+    assert packets == [("/x/polymer/web-space/seasons_archives_list",
+                        {"mid": "123", "season_id": "456", "page_num": 3, "page_size": 30},
+                        "https://space.bilibili.com/123/")]
+    assert (preview["kind"], preview["page"], preview["total"], preview["has_more"]) == ("collection", 3, 63, False)
+    assert preview["items"][0]["url"] == "https://www.bilibili.com/video/av123456"
+
+
+def test_batch_rejects_an_offsite_redirect_and_unsupported_list_without_api_calls(monkeypatch):
+    from app.adapters.bilibili import preview_bilibili_batch
+
+    def forbidden(*_args):
+        pytest.fail("invalid batch URL reached the Bilibili API")
+    monkeypatch.setattr(bilibili, "_api_get", forbidden)
+    for url in ("https://space.bilibili.com/123/lists/456?type=series", "http://127.0.0.1/video/BV15E411p7Da",
+                "https://space.bilibili.com@example.net/123/lists/456", "https://space.bilibili.com:81/123/lists/456"):
+        with pytest.raises(WorkflowError):
+            preview_bilibili_batch(url, [])
 
 
 def test_av_link_uses_aid(api):

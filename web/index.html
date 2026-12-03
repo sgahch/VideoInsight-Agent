@@ -9,6 +9,7 @@
   <link rel="stylesheet" href="/static/styles.css?v=20261201-task-comments2" />
   <link rel="stylesheet" href="/static/queue.css?v=20261201-asr1" />
   <link rel="stylesheet" href="/static/workspace.css?v=20261202-platform-cookies" />
+  <link rel="stylesheet" href="/static/study.css?v=20261203-study2" />
 </head>
 
 <body class="workspace-v2">
@@ -106,7 +107,7 @@
 
           <form id="uploadForm">
             <label class="drop-zone" for="mediaFile" id="dropZone">
-              <input id="mediaFile" name="file" type="file" accept="audio/*,video/*" class="file-input-accessible" />
+              <input id="mediaFile" name="file" type="file" accept="audio/*,video/*,.srt,.vtt" class="file-input-accessible" />
               <div class="drop-icon">
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
                   stroke-linecap="round" stroke-linejoin="round">
@@ -115,8 +116,8 @@
                   <line x1="12" y1="3" x2="12" y2="15" />
                 </svg>
               </div>
-              <strong id="fileName" class="drop-title">点击或拖入音视频文件</strong>
-              <small class="drop-sub">支持 mp3 / mp4 / m4a / wav · 支持断点续传</small>
+              <strong id="fileName" class="drop-title">点击或拖入音频、视频或字幕</strong>
+              <small class="drop-sub">SRT / VTT 字幕可直接分析，单份上限 8 MiB</small>
             </label>
 
             <div class="form-group mt-14">
@@ -153,14 +154,13 @@
         <div class="card-panel">
           <div class="card-header">
             <div class="card-title"><svg class="ui-icon" aria-hidden="true"><use href="#icon-link"/></svg> 粘贴视频链接</div>
-            <span class="badge badge-accent">链接导入</span>
           </div>
 
           <form id="linkForm">
             <div class="form-group">
               <label class="form-label" for="videoUrl">视频链接或分享文案</label>
               <input id="videoUrl" type="text" class="form-input" placeholder="粘贴 https://… 或平台分享文案" />
-              <p class="form-hint">支持直接粘贴分享文案，自动提取视频链接与标题。</p>
+              <p class="form-hint">可粘贴分享文案。B 站分 P 或合集可先预览，再选择要处理的视频。</p>
               <div id="linkPreview" class="link-preview hidden">
                 <span id="linkPreviewBadge" class="platform-badge"></span>
                 <div class="link-preview-body">
@@ -188,7 +188,30 @@
               </label>
             </div>
 
-            <button id="linkSubmit" type="submit" class="btn full-width">加入处理队列</button>
+            <div class="link-import-actions">
+              <button id="linkSubmit" type="submit" class="btn">加入处理队列</button>
+              <button id="biliBatchPreview" type="button" class="btn btn-secondary">B 站批量预览</button>
+            </div>
+            <section id="biliBatchPanel" class="bili-batch" aria-labelledby="biliBatchTitle" hidden>
+              <h3 id="biliBatchTitle">B 站批量导入</h3>
+              <p id="biliBatchStatus" class="study-note" role="status"></p>
+              <div id="biliBatchKinds" class="study-controls" role="group" aria-label="视频分组" hidden>
+                <button class="mini-btn" type="button" data-bili-kind="parts" aria-pressed="true">视频分 P</button>
+                <button class="mini-btn" type="button" data-bili-kind="collection" aria-pressed="false">所属合集</button>
+              </div>
+              <div id="biliBatchChoices" hidden>
+                <label class="bili-batch-select"><input id="biliBatchAll" type="checkbox" /> 选择本页</label>
+                <ul id="biliBatchItems" class="bili-batch-items"></ul>
+                <div class="bili-batch-footer">
+                  <div class="bili-batch-pages" aria-label="预览页码">
+                    <button id="biliBatchPrevious" class="mini-btn" type="button">上一页</button>
+                    <span id="biliBatchPage"></span>
+                    <button id="biliBatchNext" class="mini-btn" type="button">下一页</button>
+                  </div>
+                  <button id="biliBatchSubmit" class="btn" type="button" disabled>加入所选视频</button>
+                </div>
+              </div>
+            </section>
           </form>
         </div>
 
@@ -200,7 +223,7 @@
           <details id="asrSettings" class="asr-settings">
             <summary>配置转写服务 / API Key</summary>
             <form id="asrSettingsForm" autocomplete="off">
-              <p class="input-hint">配置仅供当前账号使用。链接和文件任务共用上方选中的转写服务。</p>
+              <p class="input-hint">配置仅供当前账号使用。链接和音视频文件共用上方选中的转写服务，字幕直接读取原文。</p>
               <div class="form-group">
                 <label for="asrSettingsProvider">要配置的服务</label>
                 <select id="asrSettingsProvider" class="form-input">
@@ -310,6 +333,16 @@
             <input id="queueSearch" name="task-filter-query" class="form-input queue-search" type="search" aria-label="搜索任务" placeholder="搜索标题或链接" autocomplete="off" data-lpignore="true" data-1p-ignore />
           </form>
         </div>
+        <details id="libraryTranscriptSearch" class="library-transcript-search">
+          <summary>在我的资料里搜原文</summary>
+          <form id="libraryTranscriptForm" class="study-controls" role="search" autocomplete="off">
+            <input id="libraryTranscriptQuery" class="form-input" type="search" aria-label="搜索逐字稿原文" placeholder="输入逐字稿里的一句话" maxlength="160" required />
+            <button class="mini-btn" type="submit">搜索原文</button>
+          </form>
+          <p id="libraryTranscriptStatus" class="study-note" role="status"></p>
+          <ul id="libraryTranscriptResults" class="study-list"></ul>
+          <div id="libraryTranscriptPages" class="study-controls"></div>
+        </details>
         <p id="queueNotice" class="queue-notice" role="status" aria-live="polite" hidden></p>
         <div id="queueTaskList" class="queue-task-list" role="tabpanel" aria-label="任务列表"><div class="queue-empty">正在加载任务…</div></div>
         <div class="queue-pagination">
@@ -386,11 +419,30 @@
           <div class="media-actions">
             <a id="mediaDownloadMain" class="download-link" href="#">下载</a>
             <a id="mediaDownloadAudio" class="download-link" href="#" hidden>下载音频（转写用）</a>
+            <a id="bilibiliCaptionSource" class="download-link" href="#" target="_blank" rel="noopener noreferrer" hidden>在 B 站播放</a>
             <a id="subtitleSrt" class="download-link" href="#" hidden>下载 SRT 字幕</a>
             <a id="subtitleVtt" class="download-link" href="#" hidden>下载 VTT 字幕</a>
             <span id="mediaHint" class="media-hint" hidden></span>
           </div>
         </div>
+
+        <details id="taskStudy" class="task-study" hidden>
+          <summary><span>学习资料</span></summary>
+          <div class="study-workspace">
+            <nav class="study-nav" aria-label="学习资料类型">
+              <button type="button" data-study-view="chapters" aria-pressed="true">章节</button>
+              <button type="button" data-study-view="translation" aria-pressed="false">双语字幕</button>
+              <button type="button" data-study-view="map" aria-pressed="false">思维导图</button>
+              <button type="button" data-study-view="frames" aria-pressed="false">截图笔记</button>
+              <button type="button" data-study-view="comments" aria-pressed="false">评论观点</button>
+            </nav>
+            <div class="study-workspace-main">
+              <div class="study-workspace-actions"><a id="studyObsidian" class="download-link" href="#">导出 Obsidian</a></div>
+              <p id="studyStatus" class="study-note" role="status"></p>
+              <div id="studySection"></div>
+            </div>
+          </div>
+        </details>
 
         <!-- 结果切换 Segmented Tabs + 视图操作 -->
         <div class="result-bar">
@@ -690,9 +742,11 @@
   <script src="/static/client-identity.js?v=20261127"></script>
   <script src="/static/resumable-upload.js?v=20261126-upload1"></script>
   <script src="/static/asr-settings.js?v=20261201-shared-asr"></script>
-  <script src="/static/evidence.js?v=20261128"></script>
+  <script src="/static/evidence.js?v=20261203-subtitles"></script>
   <script src="/static/transcript.js?v=20261201-image-post1"></script>
-  <script src="/static/app.js?v=20261202-cookie-https"></script>
+  <script src="/static/study.js?v=20261203-study2"></script>
+  <script src="/static/bilibili-batch.js?v=20261203-batch"></script>
+  <script src="/static/app.js?v=20261203-study2"></script>
   <script src="/static/workspace.js?v=20261202-platform-cookies"></script>
 </body>
 

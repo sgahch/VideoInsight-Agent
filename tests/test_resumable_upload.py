@@ -5,6 +5,7 @@ import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -65,6 +66,131 @@ def send_all(client, session, data=b"abcdefghij"):
 
 def finish(client, session, **options):
     return client.post(f"/uploads/{session['upload_id']}/complete", json={"use_mock": True, **options})
+
+
+def test_link_submission_key_prevents_double_enqueuing_and_is_scoped(upload_env, monkeypatch):
+    client, _, _, queue = upload_env
+    submitted = []
+    monkeypatch.setattr(queue, "submit", lambda task_id, *_: submitted.append(task_id))
+    key = str(uuid4())
+    params = {"url": "https://www.bilibili.com/video/BV15E411p7Da?p=2", "use_mock": True}
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        responses = list(executor.map(lambda _: client.post(
+            "/analyze", json=params, headers={"Idempotency-Key": key},
+        ), range(2)))
+    assert all(r.status_code == 202 for r in responses)
+    ids = [r.json()["task_id"] for r in responses]
+    assert ids == [submitted[0], submitted[0]]
+    assert len(submitted) == 1
+
+    conflict = client.post("/analyze", json={**params, "mode": "interview"}, headers={"Idempotency-Key": key})
+    assert conflict.status_code == 409
+    other = client.post("/analyze", json=params, headers={"Idempotency-Key": key, "X-Client-Id": "bob"})
+    assert other.status_code == 202 and other.json()["task_id"] != ids[0]
+    assert len(submitted) == 2
+
+
+def test_link_submission_key_can_retry_after_the_queue_was_full(upload_env, monkeypatch):
+    client, _, store, queue = upload_env
+    calls = []
+    def submit(task_id, *_):
+        calls.append(task_id)
+        if len(calls) == 1:
+            raise TaskQueueFull("队列暂满")
+    monkeypatch.setattr(queue, "submit", submit)
+    headers = {"Idempotency-Key": str(uuid4())}
+    params = {"url": "https://www.bilibili.com/video/BV15E411p7Da?p=2"}
+
+    assert client.post("/analyze", json=params, headers=headers).status_code == 429
+    assert store.get(calls[0]) is None
+    assert client.post("/analyze", json=params, headers=headers).json()["task_id"] == calls[0]
+    assert calls == [calls[0], calls[0]]
+
+
+@pytest.mark.parametrize("entry, mode", [
+    ("direct", "transcript"), ("resumable", "summary"), ("direct", "interview"),
+])
+def test_subtitle_upload_skips_asr_and_reuses_timestamped_evidence(upload_env, monkeypatch, entry, mode):
+    client, _, _, _ = upload_env
+    def unexpected_asr(*args, **kwargs):
+        raise AssertionError("字幕任务进入了 ASR")
+    monkeypatch.setattr(workflow, "select_transcriber", unexpected_asr)
+    data = "1\n00:00:01,234 --> 00:00:03,456\n文件指纹用于校验分片。\n".encode()
+    options = {"mode": mode, "use_mock": mode != "transcript"}
+    if entry == "direct":
+        response = client.post("/analyze-file", files={"file": ("课程.SRT", data)}, data=options)
+    else:
+        session = new_upload(client, data, filename="课程.SRT")
+        send_all(client, session, data)
+        response = finish(client, session, **options)
+    assert response.status_code == 202, response.text
+    task_id = response.json()["task_id"]
+    task = wait_for_task(client, task_id)
+    assert task["status"] == "succeeded", task["error"]
+    result = task["result"]
+    assert result["media"]["source_kind"] == "subtitle"
+    assert result["media"]["audio_path"] is None
+    assert result["output"] and result["diagnostics"]["transcript_complete"]
+    assert result["diagnostics"]["skipped_stages"] == ["download", "transcode", "asr"]
+    assert result["segments"] == [{"start": 1.234, "end": 3.456, "text": "文件指纹用于校验分片。"}]
+    assert client.get(f"/tasks/{task_id}/media").status_code == 404
+    assert "00:01.234 --> 00:00:03.456" in client.get(f"/tasks/{task_id}/subtitles?format=vtt").text
+    assert client.get(f"/tasks/{task_id}/subtitles", headers={"X-Client-Id": "bob"}).status_code == 404
+    if mode == "transcript":
+        assert result["output"] == "文件指纹用于校验分片。"
+    else:
+        chat = client.post(f"/tasks/{task_id}/chat", json={"question": "文件指纹有什么用？", "retrieval": True})
+        assert chat.status_code == 200, chat.text
+        source = chat.json()["sources"][0]
+        assert (source["text"], source["start"], source["end"]) == ("文件指纹用于校验分片。", 1.234, 3.456)
+
+
+def test_long_subtitle_filename_keeps_its_format_on_resumable_upload(upload_env):
+    client, _, _, _ = upload_env
+    data = b"1\n00:00:01,000 --> 00:00:02,000\nOriginal text."
+    session = new_upload(client, data, filename="lecture" * 30 + ".srt")
+    assert session["filename"].endswith(".srt")
+    send_all(client, session, data)
+    response = finish(client, session, mode="transcript")
+    task = wait_for_task(client, response.json()["task_id"])
+    assert task["result"]["output"] == "Original text."
+
+
+def test_model_failure_keeps_subtitles_for_regeneration(upload_env, monkeypatch):
+    from app.errors import WorkflowError
+    client, _, _, _ = upload_env
+    data = b"WEBVTT\n\n00:01.234 --> 00:02.345\nOriginal caption."
+    def unavailable(*args, **kwargs):
+        raise WorkflowError("模型暂时不可用")
+    with monkeypatch.context() as patch:
+        patch.setattr(workflow, "_select_llm", unavailable)
+        response = client.post("/analyze-file", data={"mode": "summary", "use_mock": True},
+                               files={"file": ("lecture.vtt", data)})
+        task = wait_for_task(client, response.json()["task_id"])
+    assert task["status"] == "failed"
+    assert task["result"]["diagnostics"]["transcript_complete"]
+    retry = client.post(f"/tasks/{task['task_id']}/regenerate",
+                        json={"mode": "interview", "idempotency_key": "subtitle-retry"})
+    assert retry.status_code == 202, retry.text
+    recovered = wait_for_task(client, retry.json()["task_id"])
+    assert recovered["status"] == "succeeded"
+    assert recovered["result"]["segments"] == task["result"]["segments"]
+    assert recovered["result"]["media"]["source_kind"] == "subtitle"
+
+
+def test_oversized_subtitle_is_rejected_by_both_entrypoints_before_analysis(upload_env, monkeypatch):
+    from dataclasses import replace
+    client, cfg, store, _ = upload_env
+    monkeypatch.setattr(main, "settings", replace(cfg, max_upload_mb=16))
+    size = 8 * 1024 * 1024 + 1
+    resumable = client.post("/uploads", json={"filename": "lesson.vtt", "size": size, "sha256": "a" * 64})
+    direct = client.post("/analyze-file", files={"file": ("lesson.srt", b"x" * size)})
+    for response in (resumable, direct):
+        assert response.status_code == 413
+        assert "8 MiB" in response.json()["detail"]
+    assert not store.all_task_ids()
+    assert not list(cfg.media_dir.iterdir())
 
 
 def test_out_of_order_chunks_merge_to_original_and_start_analysis(upload_env):

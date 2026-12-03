@@ -100,6 +100,10 @@ CAPABILITIES = {p.id: p for p in [Capability("siliconflow", False, True),
 
 def pin_provider(request, settings):
     """Persist the destination before queuing, independently of later defaults."""
+    from app.subtitles import is_subtitle_file
+    if request.url.startswith("upload://") and is_subtitle_file(request.url.removeprefix("upload://")):
+        return request.model_copy(update={"asr_provider": None, "asr_paid_authorized": None,
+                                          "asr_fallback_authorized": None})
     from app.asr_settings import effective_settings
     settings = effective_settings(settings, request.client_id)
     if request.asr_provider is None and settings.asr_provider in CAPABILITIES:

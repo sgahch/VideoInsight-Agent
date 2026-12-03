@@ -38,3 +38,9 @@ test('media seeking is bounded and absent media remains usable as text',()=>{
   assert.equal(api().seek(media,{start:null}),false);
   assert.equal(api().seek(null,{start:0}),false);
 });
+
+test('sources without playable media keep time labels without a playback action', () => {
+  const html = api().panelHTML(sources, 'one', 'subtitle', false);
+  assert.ok(html.includes('0:00'));
+  assert.ok(!html.includes('data-evidence-seek'));
+});

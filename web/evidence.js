@@ -18,9 +18,9 @@
     const n=Math.floor(seconds), h=Math.floor(n/3600), m=Math.floor(n%3600/60), s=String(n%60).padStart(2,'0');
     return h?`${h}:${String(m).padStart(2,'0')}:${s}`:`${m}:${s}`;
   }
-  function panelHTML(sources,taskId,prefix) {
+  function panelHTML(sources,taskId,prefix,canSeek=true) {
     prefix=String(prefix).replace(/[^a-zA-Z0-9_-]/g,'');
-    return normalize(sources,taskId).map((s)=>`<details id="${prefix}-${s.id}" class="evidence-source"><summary>[${s.id}] ${s.start===null?'无时间戳':timestamp(s.start)+'–'+timestamp(s.end)}</summary><p>${escape(s.text)}</p>${s.start===null?'':`<button type="button" class="mini-btn" data-evidence-seek="${s.id}">定位到 ${timestamp(s.start)}</button>`}</details>`).join('');
+    return normalize(sources,taskId).map((s)=>`<details id="${prefix}-${s.id}" class="evidence-source"><summary>[${s.id}] ${s.start===null?'无时间戳':timestamp(s.start)+'–'+timestamp(s.end)}</summary><p>${escape(s.text)}</p>${s.start===null||!canSeek?'':`<button type="button" class="mini-btn" data-evidence-seek="${s.id}">定位到 ${timestamp(s.start)}</button>`}</details>`).join('');
   }
   function seek(media,source) {
     if (!media || media.hidden || !source || typeof source.start!=='number' || !Number.isFinite(source.start) || source.start<0) return false;
@@ -50,7 +50,7 @@
     panel.className='evidence-panel'; panel.setAttribute('aria-label','本轮回答的视频原文来源');
     const heading=doc.createElement('p'); heading.className='evidence-heading'; heading.textContent='视频原文来源 · 点击展开核对';
     panel.append(heading);
-    const list=doc.createElement('div'); list.innerHTML=panelHTML(clean,taskId,prefix); panel.append(list);
+    const list=doc.createElement('div'); list.innerHTML=panelHTML(clean,taskId,prefix,typeof onSeek==='function'); panel.append(list);
     panel.addEventListener('click',(event)=>{const button=event.target.closest('[data-evidence-seek]');if(!button)return;const source=clean.find(s=>s.id===button.dataset.evidenceSeek);if(source&&onSeek)onSeek(source.start);});
     container.append(panel);
   }

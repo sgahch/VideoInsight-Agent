@@ -11,14 +11,16 @@ from time import perf_counter
 from app.adapters.asr import format_transcript, select_transcriber
 from app.adapters.comment_fetcher import fetch_comments_for_url
 from app.comments_api import start_for_analysis
-from app.adapters.downloader import select_downloader
+from app.adapters.downloader import YtDlpDownloader, select_downloader
+from app.adapters.bilibili import is_bilibili_video_url
 from app.adapters.llm import MockLlmAnalyzer, OpenAICompatibleAnalyzer
 from app.config import Settings, settings
 from app.errors import VideoInsightError
 from app.media_urls import media_platform
 from app.prompts import render_comments_block
-from app.schemas import AnalysisMode, AnalysisResult, AnalyzeRequest, CommentItem, MediaInfo
+from app.schemas import AnalysisMode, AnalysisResult, AnalyzeRequest, CommentItem, MediaInfo, TranscriptSegment
 from app.progress import ProgressReporter, drop_tracker, invalidate_calibration
+from app.subtitles import is_subtitle_file, read_subtitles
 from app.task_store import SQLiteTaskStore
 
 LOGGER = logging.getLogger(__name__)
@@ -68,6 +70,9 @@ def _build_metadata(
             '总结只依据可辨图片文字及作品说明。能定位的要点用「图 N」注明来源。'
             '跳过台标、相机参数和无意义的识别碎片。保留不确定的归属，使用图号而非时间戳。'
         )
+    elif source_kind in {'subtitle', 'bilibili_subtitle'}:
+        metadata['source_kind'] = source_kind
+        metadata['content_scope'] = '只依据该作品的字幕正文回答。'
     return metadata
 
 
@@ -347,6 +352,30 @@ def analyze(
         comments, comments_source = fetch_comments_for_url(str(request.url), runtime_settings)
     comments_text = render_comments_block(comments) if comments else None
 
+    if isinstance(downloader, YtDlpDownloader) and is_bilibili_video_url(request.url):
+        captions = downloader.get_bilibili_subtitle(request.url, task_id)
+        if captions:
+            if reporter:
+                reporter.mark_download_done(captions.media.duration)
+                reporter.mark_transcribe_done(0, captions.media.duration)
+                reporter.mark_analyzing()
+            result = _subtitle_result(request.mode, captions.segments, captions.media, use_mock=use_mock)
+            result.comments = comments or None
+            result.diagnostics.update(
+                transcript_source="bilibili_subtitle", subtitle_language=captions.language,
+                comments_source=comments_source, comment_job_id=comment_job_id, comment_count=len(comments),
+                media_duration_seconds=captions.media.duration,
+            )
+            metadata = _build_metadata(title=captions.media.title, author=captions.media.author,
+                                       duration=captions.media.duration, url=captions.media.source_url,
+                                       source_kind=captions.media.source_kind)
+            _generate_live_output(result, llm, "\n".join(s.text for s in result.segments),
+                                  metadata, on_update, comments_text)
+            _save_completed_result(runtime_settings.results_dir, task_id, result, t0)
+            if reporter:
+                reporter.mark_done()
+            return result
+
     download_started = perf_counter()
     media = downloader.download_audio(str(request.url), task_id)
     image_paths = []
@@ -425,16 +454,49 @@ def analyze(
         },
     )
     _generate_live_output(result, llm, transcript_plain, metadata, on_update, None if image_paths else comments_text)
-    result.diagnostics["total_seconds"] = round(perf_counter() - t0, 2)
-    result.title = generate_result_title(result.output, request.mode, fallback=media_info.title)
-    result_path = _write_result(runtime_settings.results_dir, task_id, result)
-    result.artifacts["result_json"] = str(result_path)
-    _write_result(runtime_settings.results_dir, task_id, result)
-    invalidate_calibration(runtime_settings.results_dir)
+    _save_completed_result(runtime_settings.results_dir, task_id, result, t0)
 
     if reporter is not None:
         reporter.mark_done()
     _log_timing(task_id, media_duration, transcribe_seconds, perf_counter() - t0)
+    return result
+
+
+def _subtitle_result(
+    mode: AnalysisMode, segments: list[TranscriptSegment], media: MediaInfo, *, use_mock: bool,
+) -> AnalysisResult:
+    return AnalysisResult(
+        mode=mode,
+        transcript="\n".join(f"[{s.start:.3f}-{s.end:.3f}] {s.text}" for s in segments),
+        segments=segments, output="",
+        media=media,
+        diagnostics={
+            "transcript_complete": True, "asr_timestamps": True,
+            "skipped_stages": ["download", "transcode", "asr"], "mock_mode": use_mock,
+        },
+    )
+
+
+def _analyze_subtitle_file(
+    request: AnalyzeRequest, task_id: str, path: Path, runtime_settings: Settings,
+    on_update: Callable[[AnalysisResult], None] | None,
+) -> AnalysisResult:
+    started = perf_counter()
+    segments = read_subtitles(path)
+    use_mock = runtime_settings.mock_mode if request.use_mock is None else request.use_mock
+    media = MediaInfo(title=path.name, source_url=request.url, source_kind="subtitle")
+    result = _subtitle_result(request.mode, segments, media, use_mock=use_mock)
+    result.diagnostics["source"] = "upload"
+    try:
+        llm = _select_llm(request, use_mock, runtime_settings)
+    except Exception:
+        if on_update:
+            on_update(result)  # Preserve the transcript for regeneration even if model setup fails.
+        raise
+    metadata = _build_metadata(title=path.name, author=None, duration=None,
+                               url=request.url, source_kind="subtitle")
+    _generate_live_output(result, llm, "\n".join(s.text for s in segments), metadata, on_update)
+    _save_completed_result(runtime_settings.results_dir, task_id, result, started)
     return result
 
 
@@ -446,6 +508,9 @@ def analyze_media_file(
     *,
     on_update: Callable[[AnalysisResult], None] | None = None,
 ) -> AnalysisResult:
+    if is_subtitle_file(media_path):
+        return _analyze_subtitle_file(request, task_id, media_path, runtime_settings, on_update)
+
     from app.asr_settings import task_settings
     runtime_settings = task_settings(runtime_settings, request)
     runtime_settings.ensure_dirs()
@@ -520,12 +585,7 @@ def analyze_media_file(
         },
     )
     _generate_live_output(result, llm, transcript_plain, metadata, on_update)
-    result.diagnostics["total_seconds"] = round(perf_counter() - t0, 2)
-    result.title = generate_result_title(result.output, request.mode, fallback=media_info.title)
-    result_path = _write_result(runtime_settings.results_dir, task_id, result)
-    result.artifacts["result_json"] = str(result_path)
-    _write_result(runtime_settings.results_dir, task_id, result)
-    invalidate_calibration(runtime_settings.results_dir)
+    _save_completed_result(runtime_settings.results_dir, task_id, result, t0)
 
     if reporter is not None:
         reporter.mark_done()
@@ -533,14 +593,17 @@ def analyze_media_file(
     return result
 
 
-def _write_result(results_dir: Path, task_id: str, result: AnalysisResult) -> Path:
+def _save_completed_result(results_dir: Path, task_id: str, result: AnalysisResult, started: float) -> None:
+    result.diagnostics["total_seconds"] = round(perf_counter() - started, 2)
+    result.title = generate_result_title(result.output, result.mode, fallback=result.media.title)
     results_dir.mkdir(parents=True, exist_ok=True)
     result_path = results_dir / f"{task_id}.json"
+    result.artifacts["result_json"] = str(result_path)
     result_path.write_text(
         json.dumps(result.model_dump(mode="json"), ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
-    return result_path
+    invalidate_calibration(results_dir)
 
 
 def _log_timing(

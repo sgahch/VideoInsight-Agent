@@ -3,23 +3,30 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 from collections.abc import AsyncIterator
+from hashlib import sha256
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Lock
 from time import perf_counter
 from typing import Annotated, Literal
 
+import httpx
 from fastapi import Cookie, FastAPI, File, Form, Header, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field, UUID4
 
 from app.cleanup import remove_task_artifacts, run_cleanup
 from app.config import settings
 from app.account_auth import ACCOUNT_OWNER_PREFIX, _check_origin, account_owner, login_required, router as account_router
 from app.comments_api import private_service_params, router as comments_router, service_request
 from app.adapters.asr import format_transcript
+from app.adapters.bilibili import preview_bilibili_batch
 from app.adapters.downloader import (
     YtDlpDownloader,
+    _task_cookie_file,
     browser_cookie_fallback_allowed,
     cookie_storage_path,
     is_douyin_url,
@@ -62,7 +69,9 @@ from app.task_queue import PendingTask, TaskQueue, TaskQueueFull, TaskRunning, r
 from app.workflow import _build_metadata, detect_platform, format_duration, run_analysis_task, run_file_analysis_task
 from app.progress import get_snapshot
 from app.streaming import STREAM_HEADERS, encode_event
+from app.study_api import create_study_router
 from app.uploads import UploadInit, UploadOptions, UploadStore
+from app.subtitles import MAX_SUBTITLE_BYTES, is_subtitle_file
 from app.regeneration import PREFIX as REGENERATION_PREFIX, RegenerateRequest, RegenerationStore, run_regeneration_task
 from app.retrieval import prepare_evidence, delete_index, citation_diagnostics
 from app.llm_settings import LlmSettingsStore, ModelProfile, analyzer_for, credentials_for, model_catalog
@@ -72,6 +81,7 @@ LOGGER = logging.getLogger(__name__)
 
 # 上传落盘的读写块大小。
 UPLOAD_CHUNK_BYTES = 1 << 20
+LINK_SUBMISSION_LOCKS = tuple(Lock() for _ in range(32))
 
 # 长任务走专用有界线程池，不再用 BackgroundTasks 挤占请求处理线程池。
 task_queue = TaskQueue(
@@ -441,10 +451,34 @@ def parse_link(request: ParseLinkRequest) -> dict[str, object]:
     return parse_share_text(request.text).to_dict()
 
 
+class BilibiliBatchPreview(BaseModel):
+    text: str = Field(min_length=1, max_length=8192)
+    page: int = Field(default=1, ge=1)
+    kind: Literal["parts", "collection"] = "parts"
+
+
+@app.post("/bilibili/batch/preview")
+def preview_bilibili_links(payload: BilibiliBatchPreview, request: Request, response: Response) -> dict:
+    _check_origin(request)
+    response.headers["Cache-Control"] = "private, no-store"
+    url = parse_share_text(payload.text).url or payload.text.strip()
+    try:
+        with TemporaryDirectory(prefix="videoinsight-bili-preview-") as temp:
+            # A space collection uses the same account's Bilibili platform grant.
+            with _task_cookie_file("https://www.bilibili.com/", Path(temp)) as cookies:
+                args = ["--cookies", str(cookies)] if cookies else []
+                return preview_bilibili_batch(url, args, page=payload.page, kind=payload.kind)
+    except (VideoInsightError, UnsafeURL) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except (httpx.HTTPError, ValueError, AttributeError, TypeError) as exc:
+        raise HTTPException(502, "暂时无法读取 B 站列表，请检查平台授权和网络后重试。") from exc
+
+
 @app.post("/analyze", response_model=AnalyzeResponse, status_code=202)
 def submit_analysis(
     request: AnalyzeRequest,
     x_client_id: str | None = Header(default=None, description="客户端身份标识（浏览器持久化 UUID）"),
+    idempotency_key: Annotated[UUID4 | None, Header()] = None,
 ) -> AnalyzeResponse:
     if request.client_id and request.client_id.startswith(ACCOUNT_OWNER_PREFIX) and not account_owner():
         raise HTTPException(403, "任务账号身份不能通过客户端指定。")
@@ -466,12 +500,25 @@ def submit_analysis(
             raise HTTPException(400, str(exc)) from exc
     from app.adapters.multi_asr import pin_provider
     request = pin_provider(request, settings)
-    task = task_store.create(request)
-    try:
-        task_queue.submit(task.task_id, task_store, run_analysis_task, task.task_id, request, task_store)
-    except TaskQueueFull as exc:
-        task_store.delete(task.task_id)
-        raise HTTPException(status_code=429, detail=str(exc), headers={"Retry-After": "3"}) from exc
+    task_id = None
+    lock = nullcontext()
+    if idempotency_key is not None:
+        # Namespace retries by owner without exposing the raw submission key.
+        digest = sha256(f"{idempotency_key.hex}:{request.client_id or ''}".encode()).hexdigest()
+        task_id = digest[:32]
+        lock = LINK_SUBMISSION_LOCKS[int(digest[-2:], 16) % len(LINK_SUBMISSION_LOCKS)]
+    with lock:
+        task = _owned_task(task_id, request.client_id) if task_id else None
+        if task:
+            if task.request.url != request.url or task.request.mode != request.mode:
+                raise HTTPException(409, "这次提交已用于另一项任务，请重新选择视频。")
+        else:
+            task = task_store.create(request, task_id=task_id)
+            try:
+                task_queue.submit(task.task_id, task_store, run_analysis_task, task.task_id, request, task_store)
+            except TaskQueueFull as exc:
+                task_store.delete(task.task_id)
+                raise HTTPException(status_code=429, detail=str(exc), headers={"Retry-After": "3"}) from exc
     return AnalyzeResponse(
         task_id=task.task_id,
         status=task.status,
@@ -1185,6 +1232,9 @@ def _save_upload(file: UploadFile, task_id: str) -> Path:
     """
     original_name = Path(file.filename or "uploaded-media").name
     max_bytes = settings.max_upload_mb * 1024 * 1024
+    subtitle_limit = is_subtitle_file(original_name) and MAX_SUBTITLE_BYTES < max_bytes
+    if subtitle_limit:
+        max_bytes = MAX_SUBTITLE_BYTES
     target_dir = settings.media_dir / task_id
     target_dir.mkdir(parents=True, exist_ok=True)
     target = target_dir / original_name
@@ -1196,7 +1246,8 @@ def _save_upload(file: UploadFile, task_id: str) -> Path:
                 if written > max_bytes:
                     raise HTTPException(
                         status_code=413,
-                        detail=f"文件超过 {settings.max_upload_mb} MB 上限，请裁剪后再上传。",
+                        detail="字幕超过 8 MiB，请拆分后导入。" if subtitle_limit else
+                               f"文件超过 {settings.max_upload_mb} MB 上限，请裁剪后再上传。",
                     )
                 output.write(chunk)
     except BaseException:
@@ -1207,3 +1258,11 @@ def _save_upload(file: UploadFile, task_id: str) -> Path:
             pass
         raise
     return target
+
+
+app.include_router(create_study_router(
+    get_store=lambda: task_store, get_settings=lambda: settings, owned_task=_owned_task,
+    client_id=_client_id_from_header, media_client_id=_client_id_from_media_request,
+    resolve_media_path=_resolve_media_path, is_video_extension=_is_video_extension,
+    client_cookie_name=CLIENT_COOKIE_NAME,
+))

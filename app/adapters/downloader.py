@@ -22,7 +22,7 @@ from uuid import uuid4
 import httpx
 
 from app.adapters.audio import resolve_ffmpeg
-from app.adapters.bilibili import is_bilibili_video_url, resolve_bilibili_info
+from app.adapters.bilibili import BilibiliSubtitle, is_bilibili_video_url, resolve_bilibili_info, resolve_bilibili_subtitle
 from app.config import Settings, settings
 from app.account_auth import account_owner
 from app.cookies import (
@@ -107,6 +107,12 @@ class MockDownloader:
 class YtDlpDownloader:
     def __init__(self, tmp_dir: Path) -> None:
         self.tmp_dir = tmp_dir
+
+    def get_bilibili_subtitle(self, url: str, task_id: str) -> BilibiliSubtitle | None:
+        task_dir = self.tmp_dir / task_id
+        task_dir.mkdir(parents=True, exist_ok=True)
+        with _task_cookie_file(url, task_dir) as cookies_file:
+            return resolve_bilibili_subtitle(url, ["--cookies", str(cookies_file)] if cookies_file else [])
 
     def download_audio(self, url: str, task_id: str) -> DownloadedMedia:
         url = normalize_url(url)

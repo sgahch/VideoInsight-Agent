@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import closing
 import json
 import sqlite3
 from datetime import datetime
@@ -24,6 +25,17 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at);
+CREATE TABLE IF NOT EXISTS task_study (
+    task_id TEXT NOT NULL,
+    feature TEXT NOT NULL,
+    version TEXT NOT NULL,
+    content BLOB NOT NULL,
+    PRIMARY KEY (task_id, feature)
+);
+CREATE TRIGGER IF NOT EXISTS remove_task_study AFTER DELETE ON tasks
+BEGIN
+    DELETE FROM task_study WHERE task_id = OLD.task_id;
+END;
 """
 
 # 老库可能没有 client_id 列：启动时执行一次轻量迁移
@@ -180,6 +192,33 @@ class SQLiteTaskStore:
 
     def set_partial_result(self, task_id: str, result: AnalysisResult) -> None:
         self._update(task_id, result=result)
+
+    def read_study(self, task_id: str, version: str, feature: str) -> bytes | None:
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT content FROM task_study WHERE task_id = ? AND version = ? AND feature = ?",
+                (task_id, version, feature),
+            ).fetchone()
+            return row["content"] if row else None
+
+    def list_study_features(self, task_id: str, version: str, prefix: str) -> list[str]:
+        with closing(self._connect()) as conn:
+            return [row["feature"] for row in conn.execute(
+                "SELECT feature FROM task_study WHERE task_id = ? AND version = ? AND feature GLOB ?",
+                (task_id, version, prefix + "*"),
+            )]
+
+    def save_study(self, task: TaskRecord, version: str, feature: str, content: bytes) -> bool:
+        with closing(self._connect()) as conn, conn:
+            cursor = conn.execute(
+                """INSERT INTO task_study (task_id, version, feature, content)
+                   SELECT task_id, ?, ?, ? FROM tasks
+                   WHERE task_id = ? AND client_id IS ? AND status = 'succeeded'
+                   ON CONFLICT (task_id, feature) DO UPDATE
+                   SET version = excluded.version, content = excluded.content""",
+                (version, feature, content, task.task_id, task.request.client_id),
+            )
+            return bool(cursor.rowcount)
 
     def status_counts(self, client_id: str | None) -> dict[str, int]:
         counts = {status.value: 0 for status in TaskStatus}
