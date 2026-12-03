@@ -11,7 +11,6 @@ from zipfile import ZIP_DEFLATED, ZipFile
 from app.adapters.audio import resolve_ffmpeg
 from app.errors import WorkflowError
 from app.schemas import TaskRecord
-from app.study import StudyBlock
 
 
 def capture_frame(video_path: Path, start: float) -> bytes:
@@ -59,7 +58,7 @@ def _anchor(url: str, seconds: float) -> str:
     return f"[{label}]({destination})" if destination else label
 
 
-def obsidian_archive(task: TaskRecord, chapters: list[dict], frames: list[tuple[StudyBlock, bytes]]) -> bytes:
+def obsidian_archive(task: TaskRecord, chapters: list[dict], frames: list[tuple[dict, bytes]]) -> bytes:
     """Export one note and its relative image attachments."""
     assert task.result is not None
     result = task.result
@@ -77,7 +76,7 @@ def obsidian_archive(task: TaskRecord, chapters: list[dict], frames: list[tuple[
     if chapters:
         note.extend(["## 章节", ""])
         for row in chapters:
-            location = _anchor(url, row["start"])
+            location = _anchor(url, row["start"]) if row["start"] is not None else f"原文片段 {row['id']}"
             title_line = " ".join(row["title"].splitlines())
             note.append(f"- {location} {title_line}")
         note.append("")
@@ -85,15 +84,14 @@ def obsidian_archive(task: TaskRecord, chapters: list[dict], frames: list[tuple[
         note.extend(["## 分析", "", result.output.strip(), ""])
     if frames:
         note.extend(["## 视频截图", ""])
-        for block, _ in frames:
-            assert block.start is not None
-            note.extend([f"### {_anchor(url, block.start)}", "",
-                         f"![视频截图](assets/frame-{block.id}.jpg)", "", block.text, ""])
+        for frame, _ in frames:
+            note.extend([f"### {_anchor(url, frame['start'])}", "",
+                         f"![视频截图](assets/frame-{frame['id']}.jpg)", "", frame["text"], ""])
     if result.transcript.strip():
         note.extend(["## 原文", "", result.transcript.rstrip(), ""])
     archive = io.BytesIO()
     with ZipFile(archive, "w", ZIP_DEFLATED) as bundle:
         bundle.writestr("note.md", "\n".join(note))
-        for block, image in frames:
-            bundle.writestr(f"assets/frame-{block.id}.jpg", image)
+        for frame, image in frames:
+            bundle.writestr(f"assets/frame-{frame['id']}.jpg", image)
     return archive.getvalue()

@@ -35,15 +35,13 @@
     return nodes;
   }
 
-  function findFrameAnchor(anchors, timestamp) {
+  function frameSeconds(timestamp) {
     const parts = timestamp.trim().split(":");
     if (parts.length > 3 || !parts.every((part, index) => (
       (index === parts.length - 1 ? /^\d+(?:\.\d{1,3})?$/ : /^\d+$/).test(part)
     ))) return null;
     if (parts.slice(1).some((part) => Number(part) >= 60)) return null;
-    const seconds = parts.reduce((total, part) => total * 60 + Number(part), 0);
-    const exact = anchors.filter((anchor) => anchor.start <= seconds && seconds < anchor.end);
-    return exact.reduce((best, anchor) => !best || best.start < anchor.start ? anchor : best, null);
+    return parts.reduce((total, part) => total * 60 + Number(part), 0);
   }
 
   function bilibiliSource(value) {
@@ -72,7 +70,52 @@
     return url.href;
   }
 
-  function mount({ document, request, jump }) {
+  function douyinVideoPage(value) {
+    try {
+      const url = new URL(value);
+      if (url.protocol === "https:" && !url.username && !url.password && !url.port
+          && ["douyin.com", "www.douyin.com", "v.douyin.com"].includes(url.hostname)) return url.href;
+    } catch (error) {
+      return null;
+    }
+    return null;
+  }
+
+  let markmapLoad;
+  function loadMarkmap(document) {
+    const registry = document.defaultView.customElements;
+    if (registry.get("markmap-view")) return Promise.resolve();
+    if (!markmapLoad) {
+      markmapLoad = new Promise((resolve, reject) => {
+        const script = document.createElement("script");
+        script.src = "/static/vendor/markmap-1.1.2.js";
+        script.onload = () => registry.get("markmap-view") ? resolve() : reject(new Error("思维导图加载失败。"));
+        script.onerror = () => reject(new Error("思维导图加载失败。"));
+        document.head.append(script);
+      }).catch((error) => {
+        markmapLoad = null;
+        throw error;
+      });
+    }
+    return markmapLoad;
+  }
+
+  function mapMarkdown(title, nodes) {
+    const entities = { "&": "&amp;", "<": "&lt;", ">": "&gt;" };
+    const escaped = (text) => text.replace(/[\\&<>"'`*_{}\[\]()#+.!|~\-]/g,
+      (character) => entities[character] || "\\" + character);
+    const lines = ["# " + escaped(title)];
+    const addNodes = (items, indent) => {
+      for (const node of items) {
+        lines.push(indent + "- " + escaped(node.text));
+        addNodes(node.children, indent + "  ");
+      }
+    };
+    addNodes(nodes, "");
+    return lines.join("\n");
+  }
+
+  function mount({ document, request, jump, openComments }) {
     const panel = document.getElementById("taskStudy");
     const deck = document.getElementById("studySection");
     const status = document.getElementById("studyStatus");
@@ -115,6 +158,9 @@
     }
 
     function timelineLink(row) {
+      if (!Number.isFinite(row.start)) {
+        return action("片段 " + row.id, () => jump({ ...row, play: false }));
+      }
       const media = scope.task.result.media;
       const url = media?.source_kind === "bilibili_subtitle" && bilibiliTimeLink(media.source_url, row.start);
       if (url) {
@@ -147,7 +193,7 @@
         const value = await load(current);
         if (scope === current) {
           apply(current, value);
-          status.textContent = "";
+          status.textContent = value?.warning || "";
         }
       } catch (error) {
         if (scope === current) status.textContent = error.message;
@@ -160,7 +206,10 @@
     function loadSummary() {
       if (scope && !scope.data) {
         return run("load", "正在读取学习资料…", (current) => api(current, ""),
-          (current, data) => { current.data = data; });
+          (current, data) => {
+            current.data = data;
+            current.language = data.target_language || current.language;
+          });
       }
     }
 
@@ -171,11 +220,15 @@
 
     function renderChapters(current) {
       if (!current.data.can_chapter) {
-        deck.append(element("p", "这份原文没有可定位的时间戳。"));
+        deck.append(element("p", "这份任务没有可用的原文。"));
         return;
       }
+      if (!current.data.has_timeline) {
+        deck.append(element("p", "这份任务的章节可以定位到原文片段。", "study-note"));
+      }
       if (!current.data.chapters.length) {
-        deck.append(action("生成时间章节", () => generate("chapters", "正在整理章节…", "/chapters", {}),
+        const label = current.data.has_timeline ? "生成时间章节" : "生成原文章节";
+        deck.append(action(label, () => generate("chapters", "正在整理章节…", "/chapters", {}),
           current.busy.has("chapters")));
         return;
       }
@@ -193,14 +246,39 @@
       deck.append(list);
     }
 
+    function openFrameVideo(current, start) {
+      if (!current.frameVideo) {
+        const video = element("video", null, "study-frame-video");
+        video.src = current.data.video_url;
+        video.controls = true;
+        video.preload = "metadata";
+        video.addEventListener("error", () => {
+          if (scope === current && active === "frames") status.textContent = "视频预览加载失败。也可以直接输入时间截帧。";
+        });
+        current.frameVideo = video;
+        render();
+      }
+      if (Number.isFinite(start)) {
+        const video = current.frameVideo;
+        if (video.readyState >= 1) video.currentTime = start;
+        else video.addEventListener("loadedmetadata", () => { video.currentTime = start; }, { once: true });
+        video.scrollIntoView({ block: "nearest" });
+      }
+    }
+
     function renderFrames(current) {
-      const { anchors, can_capture: canCapture, frames } = current.data;
-      if (canCapture && anchors.length) {
+      const { can_capture: canCapture, frames } = current.data;
+      if (canCapture) {
+        if (Number.isFinite(current.data.duration) && current.data.duration > 0) {
+          deck.append(element("p", "视频时长 " + stamp(current.data.duration), "study-note"));
+        }
+        if (current.frameVideo) deck.append(current.frameVideo);
+        else deck.append(action("预览视频", () => openFrameVideo(current)));
         const form = element("form", null, "study-controls");
-        const label = element("label", "片段时间");
+        const label = element("label", "截图时间");
         const input = element("input", null, "form-input");
         input.type = "text";
-        input.placeholder = stamp(anchors[0].start);
+        input.placeholder = "例如 01:23.5";
         input.value = current.captureTime;
         input.required = true;
         input.addEventListener("input", () => { current.captureTime = input.value; });
@@ -209,18 +287,29 @@
         submit.type = "submit";
         submit.disabled = current.busy.has("frame");
         form.append(label, submit);
+        if (current.frameVideo) {
+          form.append(action("截取当前画面", () => {
+            const video = current.frameVideo;
+            if (video.readyState < 1) {
+              status.textContent = "视频还在加载。";
+              return;
+            }
+            current.captureTime = stamp(video.currentTime);
+            void generate("frame", "正在截取视频画面…", "/frames", { seconds: video.currentTime });
+          }, current.busy.has("frame")));
+        }
         form.addEventListener("submit", (event) => {
           event.preventDefault();
-          const anchor = findFrameAnchor(anchors, input.value);
-          if (!anchor) {
-            status.textContent = "请选择落在原文片段内的时间。";
+          const seconds = frameSeconds(input.value);
+          if (seconds === null) {
+            status.textContent = "请输入有效的时间，格式如 01:23.5。";
             return;
           }
-          void generate("frame", "正在截取片段起始画面…", "/frames", { block_id: anchor.id });
+          void generate("frame", "正在截取视频画面…", "/frames", { seconds });
         });
         deck.append(form);
       } else {
-        deck.append(element("p", "截图需要已保存的视频画面和带时间的原文。"));
+        deck.append(element("p", "这份任务没有可截帧的视频来源。"));
       }
       const gallery = element("div", null, "study-frames");
       for (const row of frames) {
@@ -230,7 +319,7 @@
         image.alt = stamp(row.start) + " 的视频截图";
         image.loading = "lazy";
         const caption = element("figcaption", row.text);
-        caption.prepend(timelineLink(row));
+        caption.prepend(action(stamp(row.start), () => openFrameVideo(current, row.start), !canCapture));
         figure.append(image, caption);
         gallery.append(figure);
       }
@@ -243,32 +332,40 @@
         deck.append(element("p", "生成含标题或列表的总结后即可展开导图。"));
         return;
       }
-      function branches(items, depth = 0) {
-        const list = element("ul", null, depth ? "study-map-nodes" : "study-map-branches");
-        for (const node of items) {
-          const item = element("li");
-          if (node.children.length) {
-            const branch = element("details");
-            branch.open = depth === 0;
-            branch.append(element("summary", node.text), branches(node.children, depth + 1));
-            item.append(branch);
-          } else {
-            item.append(element("span", node.text));
-          }
-          list.append(item);
-        }
-        return list;
-      }
       const title = current.task.result.title || current.task.result.media?.title || "视频内容";
-      deck.append(element("strong", title, "study-map-root"), branches(nodes));
+      const map = element("markmap-view", null, "study-markmap");
+      map.setAttribute("toolbar", "");
+      map.setAttribute("theme", "cards");
+      const source = element("script", mapMarkdown(title.replace(/\s+/g, " "), nodes));
+      source.type = "text/markdown";
+      map.append(source);
+      const loading = element("p", "正在加载思维导图…", "study-note");
+      deck.append(loading, map);
+      loadMarkmap(document).then(() => loading.remove(), () => {
+        if (!map.isConnected) return;
+        map.remove();
+        loading.replaceWith(action("思维导图加载失败，点击重试", render));
+      });
     }
 
     function loadTranslation(page = 1, submit = false) {
       if (!scope?.data?.has_text) return;
       const language = scope.language;
-      return run("translation", submit ? "正在翻译该批字幕…" : "正在读取字幕…", (current) => submit
-        ? api(current, "/translation", { language, page })
-        : api(current, "/translation?" + new URLSearchParams({ language, page })),
+      return run("translation", submit ? "正在翻译该页…" : "正在读取字幕…", async (current) => {
+        if (!submit) return api(current, "/translation?" + new URLSearchParams({ language, page }));
+        current.stopTranslation = false;
+        let previous = current.translation?.remaining ?? Infinity;
+        while (true) {
+          const batch = await api(current, "/translation", { language, page });
+          if (scope !== current || current.stopTranslation || !batch.remaining || batch.warning || batch.remaining >= previous) {
+            return batch;
+          }
+          current.translation = batch;
+          previous = batch.remaining;
+          status.textContent = "已译 " + (batch.rows.length - batch.remaining) + " / " + batch.rows.length + " 段…";
+          render();
+        }
+      },
       (current, data) => { current.translation = data; });
     }
 
@@ -300,8 +397,16 @@
         deck.append(controls);
         return;
       }
-      if (batch.rows.some((row) => !row.translation)) {
-        controls.append(action("翻译本批", () => loadTranslation(batch.page, true), busy));
+      if (batch.remaining) {
+        const label = batch.remaining === batch.rows.length ? "翻译本页" : "继续翻译（" + batch.remaining + " 段）";
+        controls.append(action(label, () => loadTranslation(batch.page, true), busy));
+      }
+      if (busy && batch.remaining) {
+        controls.append(action(current.stopTranslation ? "正在停止" : "停止翻译", () => {
+          current.stopTranslation = true;
+          status.textContent = "当前小批结束后停止。";
+          render();
+        }, current.stopTranslation));
       }
       controls.append(action("上一批", () => loadTranslation(batch.page - 1), busy || batch.page === 1),
         element("span", batch.page + " / " + batch.pages),
@@ -324,15 +429,39 @@
       deck.append(controls, list);
     }
 
+    function loadCommentSource() {
+      if (!scope?.data) return;
+      return run("comment-source", "正在核对评论采集状态…", (current) => api(current, "/comment-source"),
+        (current, data) => { current.commentSource = data; });
+    }
+
     function renderComments(current) {
       const report = current.data.comment_report;
       if (!report) {
+        const source = current.commentSource;
+        if (!source) {
+          if (!current.busy.has("comment-source")) deck.append(action("刷新评论状态", loadCommentSource));
+          return;
+        }
+        if (!source.total) {
+          deck.append(element("p", source.message || "这条任务还没有采集到可分析的评论。", "study-note"));
+          const video = douyinVideoPage(current.task.result.media?.source_url)
+            || douyinVideoPage(current.task.request?.url);
+          if (video && /核验|人机验证/.test(source.message)) {
+            deck.append(externalLink("打开抖音完成核验", video));
+          }
+          deck.append(action("查看观众评论", openComments));
+          deck.append(action("刷新评论状态", loadCommentSource, current.busy.has("comment-source")));
+          return;
+        }
+        deck.append(element("p", "已取得 " + source.total + " 条评论。", "study-note"));
         deck.append(action("生成评论观点对照", () => generate("comments", "正在整理评论样本…", "/comment-report", {}),
-          current.busy.has("comments")));
+          current.busy.has("comments") || current.busy.has("comment-source")));
         return;
       }
       deck.append(element("p", "样本 " + report.sample_size + " 条。 " + report.scope));
       const list = element("ol", null, "study-list study-comment-findings");
+      deck.append(action("查看观众评论", openComments));
       const sources = new Map(report.sources.map((source) => [source.id, source]));
       for (const finding of report.findings) {
         const row = element("li");
@@ -373,12 +502,14 @@
         status.textContent = "";
         render();
         if (active === "translation" && !scope?.translation) void loadTranslation();
+        if (active === "comments") void loadCommentSource();
       });
     }
     panel.addEventListener("toggle", async () => {
       if (!panel.open) return;
       await loadSummary();
       if (active === "translation" && !scope?.translation) void loadTranslation();
+      if (active === "comments") void loadCommentSource();
     });
 
     function showTask(task) {
@@ -452,7 +583,7 @@
     return { showTask, clearSearch };
   }
 
-  const api = { mindMapTree, findFrameAnchor, bilibiliTimeLink, bilibiliCommentLink, mount };
+  const api = { mindMapTree, frameSeconds, mapMarkdown, bilibiliTimeLink, bilibiliCommentLink, mount };
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.VideoStudy = api;
 })(typeof window !== "undefined" ? window : globalThis);

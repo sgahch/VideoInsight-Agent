@@ -13,19 +13,19 @@
     return {start: valid ? start : null, end: valid ? end : null, text};
   }
 
-  function transcriptBlocks(transcript, segments, sourceKind) {
+  function transcriptBlocks(transcript, segments, sourceKind, hasTimestamps = true) {
     if (sourceKind === 'image_post') {
       return String(transcript || '').split(/\r?\n\r?\n(?=\[图片 \d+\]\r?\n)/)
         .filter(page => page.trim()).map(page => block(page.trim()));
     }
     if (Array.isArray(segments)) {
       const blocks = segments.filter(s => s && typeof s.text === 'string' && s.text.trim())
-        .map(s => block(s.text.trim(), s.start, s.end));
+        .map(s => block(s.text.trim(), hasTimestamps ? s.start : null, hasTimestamps ? s.end : null));
       if (blocks.length) return blocks;
     }
     return String(transcript || '').split(/\r?\n/).filter(line => line.trim()).map(line => {
       const match = line.match(/^\[([0-9:.]+)\s*[-–]\s*([0-9:.]+)\]\s*(.*)$/);
-      return match ? block(match[3], seconds(match[1]), seconds(match[2])) : block(line.trim());
+      return match && hasTimestamps ? block(match[3], seconds(match[1]), seconds(match[2])) : block(line.trim());
     });
   }
 

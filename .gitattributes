@@ -1,0 +1,2 @@
+# Preserve the generated Markmap browser bundle, including whitespace inside template literals.
+web/vendor/markmap-1.1.2.js -text -diff -whitespace

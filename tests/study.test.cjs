@@ -15,15 +15,24 @@ test("mind map keeps summary hierarchy and treats code samples as text", () => {
   ]);
 });
 
-test("selects a real subtitle start for screenshots without inventing positions", () => {
+test("parses the selected video time for screenshots, including fractions and gaps in the subtitles", () => {
   const script = path.join(__dirname, "..", "web", "study.js");
   assert.ok(fs.existsSync(script));
-  const { findFrameAnchor } = require(script);
-  const anchors = [{ id: 2, start: 59.5, end: 61.25 }, { id: 3, start: 62.5, end: 63.5 }];
-  assert.equal(findFrameAnchor(anchors, "1:00").id, 2);
-  assert.equal(findFrameAnchor(anchors, "1:02.5").id, 3);
-  assert.equal(findFrameAnchor(anchors, "1:01.8"), null);
-  assert.equal(findFrameAnchor(anchors, "0:64"), null);
+  const { frameSeconds } = require(script);
+  assert.equal(frameSeconds("1:00"), 60);
+  assert.equal(frameSeconds("1:02.5"), 62.5);
+  assert.equal(frameSeconds("1:01.8"), 61.8);
+  assert.equal(frameSeconds("0"), 0);
+  assert.equal(frameSeconds("0:64"), null);
+  assert.equal(frameSeconds("-1"), null);
+});
+
+test("feeds the Markmap component an outline with literal labels and no source HTML", () => {
+  const { mapMarkdown } = require("../web/study.js");
+  const result = mapMarkdown("一段内容", [{ text: "<img src=x>", children: [{ text: "后续主题", children: [] }] }]);
+  assert.match(result, /^# 一段内容\n- /);
+  assert.ok(!result.includes("<img"));
+  assert.match(result, /\n  - 后续主题$/);
 });
 
 test("builds Bilibili chapter and comment permalinks from the source and exact ID", () => {

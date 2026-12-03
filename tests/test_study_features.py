@@ -77,6 +77,22 @@ def test_chapters_persist_honest_anchors_and_are_task_owned(study_env):
     assert client.post(url + "/chapters", headers={"X-Client-Id": "bob"}).status_code == 404
 
 
+def test_untimed_transcript_can_generate_chapters_with_exact_text_offsets(study_env):
+    client, store, _ = study_env
+    transcript = " ".join(f"Section number {index} explains file fingerprints and cached metadata." for index in range(28))
+    task_id = seed_task(store, texts=(transcript,), plain=True)
+    url = f"/tasks/{task_id}/study"
+    assert client.get(url).json()["can_chapter"] is True
+    response = client.post(url + "/chapters")
+    assert response.status_code == 200, response.text
+    chapters = response.json()["chapters"]
+    assert len(chapters) >= 3
+    assert all(chapter["start"] is None and chapter["paragraph"] == 0 for chapter in chapters)
+    assert chapters[-1]["offset"] > chapters[0]["offset"]
+    assert transcript[chapters[-1]["offset"]:].startswith(chapters[-1]["anchor_text"])
+    assert client.get(url + "/obsidian").status_code == 200
+
+
 def test_subtitle_translation_aligns_and_caches_each_language(study_env):
     client, store, _ = study_env
     task_id = seed_task(store)
@@ -120,6 +136,29 @@ def test_screenshot_uses_owned_video_and_exports_with_relative_path(study_env):
     assert client.get(frame["url"]).status_code == 404
 
 
+def test_media_without_transcript_timestamps_can_capture_the_requested_frame(study_env):
+    client, store, cfg = study_env
+    task_id = seed_task(store, plain=True)
+    media = cfg.tmp_dir / task_id / "untimed.mp4"
+    media.parent.mkdir(parents=True)
+    subprocess.run([resolve_ffmpeg(), "-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=160x90:d=3",
+                    "-c:v", "mpeg4", "-y", str(media)], capture_output=True, check=True, timeout=12)
+    result = store.get(task_id).result
+    result.media.audio_path = str(media)
+    store.set_succeeded(task_id, result)
+    url = f"/tasks/{task_id}/study"
+    assert client.get(url).json()["can_capture"] is True
+    response = client.post(url + "/frames", json={"seconds": 1.25})
+    assert response.status_code == 200, response.text
+    frame = response.json()["frames"][0]
+    assert frame["start"] == 1.25
+    assert client.get(frame["url"]).content.startswith(b"\xff\xd8")
+    assert client.get(frame["url"], headers={"X-Client-Id": "bob"}).status_code == 404
+    assert client.post(url + "/frames", json={"seconds": 1.25}).json()["frames"] == [frame]
+    with zipfile.ZipFile(io.BytesIO(client.get(url + "/obsidian").content)) as archive:
+        assert len([name for name in archive.namelist() if name.startswith("assets/")]) == 1
+
+
 def test_search_matches_own_historical_content_with_timestamps_and_paginates(study_env):
     client, store, _ = study_env
     plain = seed_task(store, texts=("另一期聊指纹。",), plain=True)
@@ -150,6 +189,16 @@ def test_comment_report_returns_only_sampled_originals(study_env):
     assert client.get(url, headers={"X-Client-Id": "bob"}).status_code == 404
 
 
+def test_comment_status_counts_all_saved_text_comments(study_env):
+    client, store, _ = study_env
+    comments = [CommentItem(comment_id=str(index), content=f"评论 {index}") for index in range(20)]
+    comments[0].sub_comments = [CommentItem(comment_id="reply", content="一条回复"), comments[1]]
+    comments.append(CommentItem(comment_id="empty"))
+    task_id = seed_task(store, comments=comments)
+    source = client.get(f"/tasks/{task_id}/study/comment-source").json()
+    assert source == {"status": "available", "total": 21, "message": ""}
+
+
 def test_model_cannot_create_a_chapter_at_an_unsupplied_time(study_env, monkeypatch):
     from app import study_api
 
@@ -164,13 +213,61 @@ def test_model_cannot_create_a_chapter_at_an_unsupplied_time(study_env, monkeypa
     ]
 
 
-def test_translation_rejects_a_model_batch_with_the_wrong_ids(study_env, monkeypatch):
+def test_translation_rejects_a_model_batch_without_matching_ids(study_env, monkeypatch):
     from app import study_api
 
     client, store, _ = study_env
     task_id = seed_task(store)
-    reply = '{"translations":[{"id":1,"text":"First"},{"id":99,"text":"Unrelated"}]}'
+    reply = '{"translations":[{"id":99,"text":"Unrelated"}]}'
     monkeypatch.setattr(study_api, "_completion", lambda *args: lambda prompt: reply)
     url = f"/tasks/{task_id}/study/translation"
     assert client.post(url, json={"language": "en"}).status_code == 422
     assert all(row["translation"] is None for row in client.get(url).json()["rows"])
+
+
+def test_translation_keeps_valid_rows_and_retries_only_missing_rows(study_env, monkeypatch):
+    from app import study_api
+
+    client, store, _ = study_env
+    task_id = seed_task(store)
+    url = f"/tasks/{task_id}/study/translation"
+    sent = []
+
+    def completion(prompt):
+        batch = json.loads(prompt.split("字幕片段：\n", 1)[1])
+        sent.append([int(row["id"]) for row in batch])
+        if len(sent) == 1:
+            return 'Draft follows {"translations":[{"id":"1","text":"First"},{"id":99,"text":"Wrong"}]}'
+        return '{"translations":[{"id":"2","text":"Second"}]}'
+
+    monkeypatch.setattr(study_api, "_completion", lambda *args: completion)
+    partial = client.post(url, json={"language": "en"})
+    assert partial.status_code == 200, partial.text
+    assert partial.json()["remaining"] == 1
+    assert [row["translation"] for row in client.get(url).json()["rows"]] == ["First", None]
+    complete = client.post(url, json={"language": "en"}).json()
+    assert complete["remaining"] == 0
+    assert [row["translation"] for row in complete["rows"]] == ["First", "Second"]
+    assert sent == [[1, 2], [2]]
+
+
+def test_comment_status_reports_platform_verification_before_generation(study_env, monkeypatch):
+    from app import study_api
+
+    client, store, cfg = study_env
+    monkeypatch.setattr(main, "settings", replace(cfg, comment_crawler_url="http://comments.internal"))
+    task_id = seed_task(store, plain=True)
+    job_id = "a" * 32
+    result = store.get(task_id).result
+    result.diagnostics["comment_job_id"] = job_id
+    store.set_succeeded(task_id, result)
+
+    def upstream(method, path, *, config, params):
+        assert method == "GET" and path == f"/jobs/{job_id}"
+        assert params["owner"] == "alice"
+        return {"status": "blocked", "total": 0, "message": "抖音要求人机验证，请在抖音核验账号后重试。"}
+
+    monkeypatch.setattr(study_api.comments_api, "service_request", upstream)
+    data = client.get(f"/tasks/{task_id}/study/comment-source").json()
+    assert data["status"] == "blocked" and data["total"] == 0
+    assert "核验" in data["message"]

@@ -724,7 +724,8 @@
     const fragment = document.createDocumentFragment();
     const sourceKind = state.currentTask?.result?.media?.source_kind;
     const isImagePost = sourceKind === 'image_post';
-    const blocks = window.VideoTranscript.transcriptBlocks(text, segments, sourceKind);
+    const hasTimestamps = state.currentTask?.result?.diagnostics?.asr_timestamps !== false;
+    const blocks = window.VideoTranscript.transcriptBlocks(text, segments, sourceKind, hasTimestamps);
     const timed = blocks.some(block => block.start !== null);
     const hint = document.querySelector('.transcript-toolbar-hint');
     const hasMedia = !els.mediaVideo.hidden || !els.mediaAudio.hidden;
@@ -802,7 +803,7 @@
     }
   }
 
-  function jumpToStudySource({ paragraph, start, query, play }) {
+  function jumpToStudySource({ paragraph, offset, anchor_text: anchorText, start, query, play }) {
     document.getElementById("readerReadingTab")?.click();
     document.querySelector('.tab-btn[data-target="transcriptOutput"]')?.click();
     let item = Number.isInteger(paragraph)
@@ -815,10 +816,31 @@
           .find((row) => row.textContent.toLocaleLowerCase().includes(needle));
       }
     }
+    els.transcriptOutput.querySelectorAll(".study-current-phrase").forEach((mark) => {
+      const body = mark.parentNode;
+      mark.replaceWith(mark.textContent);
+      body.normalize();
+    });
     els.transcriptOutput.querySelectorAll(".is-current").forEach((row) => row.classList.remove("is-current"));
     if (item) {
       item.classList.add("is-current");
-      item.scrollIntoView({ block: "center" });
+      const body = item.querySelector(".transcript-text");
+      let target = item;
+      if (Number.isInteger(offset) && anchorText && body?.firstChild?.nodeType === 3) {
+        const text = body.textContent;
+        const at = Array.from(text).slice(0, offset).join("").length;
+        const found = text.startsWith(anchorText, at) ? at : text.indexOf(anchorText);
+        if (found >= 0) {
+          const range = document.createRange();
+          range.setStart(body.firstChild, found);
+          range.setEnd(body.firstChild, found + anchorText.length);
+          const mark = document.createElement("mark");
+          mark.className = "study-current-phrase";
+          range.surroundContents(mark);
+          target = mark;
+        }
+      }
+      target.scrollIntoView({ block: "center" });
     }
     if (play && Number.isFinite(start)) seekTranscript(start);
   }
@@ -3065,7 +3087,14 @@
   async function boot() {
     setIdentityControls(false);
     bindEvents();
-    studyView = window.VideoStudy?.mount({ document, request: fetchJson, jump: jumpToStudySource });
+    studyView = window.VideoStudy?.mount({
+      document, request: fetchJson, jump: jumpToStudySource,
+      openComments() {
+        document.getElementById("readerReadingTab")?.click();
+        document.querySelector('.tab-btn[data-target="commentsOutput"]')?.click();
+        els.commentsOutput.scrollIntoView({ block: "start" });
+      },
+    });
     queueView = window.VideoQueue.create({
       fetchJson,
       openTask: openHistoryTask,

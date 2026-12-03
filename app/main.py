@@ -42,7 +42,7 @@ from app.qr_login import QRLoginError, check_qr_login, start_qr_login
 from app.remote_qr import RemoteQRLoginError, remote_qr_manager
 from app.link_parser import parse_share_text
 from app.local_login import cancel_for_account, capabilities as helper_capabilities, router as helper_router
-from app.media_urls import canonical_media_url, media_hostname
+from app.media_urls import canonical_media_url, media_hostname, media_platform
 from app.url_safety import UnsafeURL
 from app.schemas import (
     AnalysisMode,
@@ -1168,15 +1168,16 @@ def get_task_video(
     task = _owned_task(task_id, client_id)
     if task and task.result and task.result.media.source_kind == 'image_post':
         raise HTTPException(status_code=422, detail='这是图文作品，请在结果页查看原图或下载配乐。')
-    stored = _resolve_media_path(task)
-    if stored is None:
+    if task is None or task.result is None:
         raise HTTPException(status_code=404, detail="Media not found")
-
+    stored = _resolve_media_path(task)
     url = str(task.request.url)
     # Douyin transcription files are MP4 containers at reduced quality. Route
     # source requests through download_video, which handles full-quality reuse.
-    if url.startswith("upload://") or (_is_video_extension(stored) and not is_douyin_url(url)):
+    if stored and (url.startswith("upload://") or (_is_video_extension(stored) and not is_douyin_url(url))):
         return _media_response(stored, download)
+    if stored is None and (task.status is not TaskStatus.succeeded or not media_platform(url)):
+        raise HTTPException(status_code=404, detail="Media not found")
 
     try:
         video_path = _ensure_source_video(task, stored)
@@ -1206,13 +1207,13 @@ def _media_response(path: Path, download: bool) -> FileResponse:
     )
 
 
-def _ensure_source_video(task: TaskRecord, stored: Path) -> Path:
-    task_dir = stored.parent
+def _ensure_source_video(task: TaskRecord, stored: Path | None) -> Path:
+    task_dir = stored.parent if stored else settings.tmp_dir / task.task_id
     cached = sorted(task_dir.glob("*.video.mp4"))
     url = str(task.request.url)
     if cached and not is_douyin_url(url):
         return cached[0]
-    if media_hostname(url) == "v.douyin.com" and task_dir.name == task.task_id:
+    if stored and media_hostname(url) == "v.douyin.com" and task_dir.name == task.task_id:
         # 抖音转写缓存的文件名含已验证的作品 ID，可供旧任务直接复用。
         match = re.fullmatch(r"douyin-([0-9]{1,30})\.(?:mp4|mp3)", stored.name)
         if match:
@@ -1263,6 +1264,8 @@ def _save_upload(file: UploadFile, task_id: str) -> Path:
 app.include_router(create_study_router(
     get_store=lambda: task_store, get_settings=lambda: settings, owned_task=_owned_task,
     client_id=_client_id_from_header, media_client_id=_client_id_from_media_request,
-    resolve_media_path=_resolve_media_path, is_video_extension=_is_video_extension,
+    resolve_media_path=_resolve_media_path,
+    fetch_source_video=lambda task: _ensure_source_video(task, _resolve_media_path(task)),
+    is_video_extension=_is_video_extension,
     client_cookie_name=CLIENT_COOKIE_NAME,
 ))

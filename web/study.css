@@ -229,40 +229,29 @@ a.study-stamp::after {
   border-inline-start: 2px solid var(--border);
 }
 
-.study-map-root {
+.study-markmap {
   display: block;
-  text-align: center;
-  padding: 10px;
+  width: 100%;
+  height: clamp(22rem, 55vh, 42rem);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.study-current-phrase {
   background: var(--accent-soft);
+  color: inherit;
+  text-decoration: underline;
+  text-decoration-color: var(--accent);
+}
+
+.study-frame-video {
+  display: block;
+  width: min(100%, 720px);
+  max-height: 60vh;
+  margin: 8px 0 12px;
   border-radius: 8px;
-  overflow-wrap: anywhere;
-}
-
-.study-map-branches {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 165px), 1fr));
-  padding: 0;
-  margin: 10px 0 0;
-  gap: 10px;
-  list-style: none;
-}
-
-.study-map-branches > li {
-  background: var(--surface-muted);
-  padding: 10px;
-  border-radius: 8px;
-  overflow-wrap: anywhere;
-}
-
-.study-map-nodes {
-  list-style: none;
-  padding-inline-start: 10px;
-  margin: 6px 0 0 4px;
-  border-inline-start: 1px solid var(--border);
-}
-
-.study-map-nodes li + li {
-  margin-top: 6px;
+  background: #0d100e;
 }
 
 .study-frames {
