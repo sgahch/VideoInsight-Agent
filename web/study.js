@@ -70,6 +70,12 @@
     return url.href;
   }
 
+  function commentCenterLink(jobId, commentId) {
+    if (!/^[a-f0-9]{32}$/.test(jobId) || typeof commentId !== "string"
+        || !commentId.trim() || commentId.length > 200) return null;
+    return "/comments?" + new URLSearchParams({ job: jobId, comment: commentId });
+  }
+
   function douyinVideoPage(value) {
     try {
       const url = new URL(value);
@@ -475,6 +481,8 @@
             element("blockquote", source.content + (source.truncated ? "…" : "")));
           const url = bilibiliCommentLink(current.task.result.media?.source_url || current.task.request?.url, source.comment_id);
           if (url) quote.append(externalLink("在 B 站打开原评", url));
+          const record = commentCenterLink(current.task.result.diagnostics?.comment_job_id, source.comment_id);
+          if (record) quote.append(externalLink("定位采集原评", record));
           row.append(quote);
         }
         list.append(row);
@@ -583,7 +591,7 @@
     return { showTask, clearSearch };
   }
 
-  const api = { mindMapTree, frameSeconds, mapMarkdown, bilibiliTimeLink, bilibiliCommentLink, mount };
+  const api = { mindMapTree, frameSeconds, mapMarkdown, bilibiliTimeLink, bilibiliCommentLink, commentCenterLink, mount };
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.VideoStudy = api;
 })(typeof window !== "undefined" ? window : globalThis);

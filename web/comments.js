@@ -4,7 +4,9 @@
   const names = {dy:"抖音",ks:"快手",bili:"B站",xhs:"小红书"};
   const labels = {queued:"排队中",running:"抓取中",completed:"已遍历完成",needs_login:"等待登录",blocked:"需要处理",partial:"部分完成",failed:"抓取失败",cancelled:"已停止",interrupted:"待继续"};
   const active = (job) => job && ["queued","running"].includes(job.status);
-  let selected = new URLSearchParams(location.search).get("job"), offset = 0, current = null, busy = false, poll = null;
+  const navigation = new URLSearchParams(location.search);
+  let selected = navigation.get("job"), offset = 0, current = null, busy = false, poll = null;
+  let citedComment = selected && navigation.get("comment");
   let detailVersion = 0, renderedPage = "";
   const {formatTime,engineLabel,needsCookieAuthorization} = CommentUtils;
   function filters() {
@@ -80,6 +82,30 @@
   }
   function notice(message, error = false) {$("notice").textContent = message;$("notice").classList.toggle("error",error);$("notice").hidden = false;}
   function el(tag, text, cls) {const node=document.createElement(tag);if(text!==undefined)node.textContent=text;if(cls)node.className=cls;return node;}
+  async function showCitation() {
+    const jobId = selected, commentId = citedComment;
+    if (!commentId || current?.id !== jobId) return;
+    const lookup = async (id) => {
+      const params = new URLSearchParams({comment_id: id, limit: "1"});
+      const page = await api(`/jobs/${encodeURIComponent(jobId)}/comments?${params}`);
+      return page.items.find(item => item.comment_id === id);
+    };
+    const comment = await lookup(commentId);
+    const parent = comment?.root_comment_id ? await lookup(comment.root_comment_id) : null;
+    if (selected !== jobId || citedComment !== commentId) return;
+    $("commentReference").hidden = false;
+    const contents = $("referenceContents");
+    if (!comment) {
+      contents.replaceChildren(el("p", "该条原评已不在这份采集记录中。", "muted"));
+      return;
+    }
+    const target = commentNode(comment, false);
+    target.id = "referencedComment";
+    target.tabIndex = -1;
+    contents.replaceChildren(...(parent ? [el("p", "所属一级评论", "muted"), commentNode(parent)] : []), target);
+    target.focus({preventScroll: true});
+    target.scrollIntoView({block: "center"});
+  }
   async function platforms() {
     const values = await api("/platforms");
     const labels = {active: "已授权", pending_sync: "待同步", expired: "已过期", revoked: "已清除", unverified: "待验证"};
@@ -98,7 +124,12 @@
     if(!selected&&list.length){selected=list[0].id;offset=0;}
     if(selected)await detail();
   }
-  async function choose(id) {selected=id;offset=0;renderedPage="";history.replaceState(null,"",`/comments?job=${encodeURIComponent(id)}`);await detail();await refresh();}
+  async function choose(id) {
+    citedComment=null;$("commentReference").hidden=true;
+    selected=id;offset=0;renderedPage="";
+    history.replaceState(null,"",`/comments?job=${encodeURIComponent(id)}`);
+    await detail();await refresh();
+  }
   async function detail() {
     const id = selected, version=++detailVersion, params=filters(), pageOffset=offset, size=Number($("pageSize").value);
     const job=await api(`/jobs/${id}`);
@@ -152,9 +183,10 @@
   };
   $("exportFormat").onchange=updateExportLinks;
   $("refresh").onclick=async()=>{await refresh();try{await platforms();}catch(error){notice(error.message,true);}};
-  const initialUrl=new URLSearchParams(location.search).get("url");
+  const initialUrl=navigation.get("url");
   if(initialUrl)$("videoUrl").value=initialUrl;
-  Promise.all([platforms(),refresh()]).catch(error=>notice(error.message,true));
+  platforms().catch(error=>notice(error.message,true));
+  refresh().then(showCitation).catch(error=>notice(error.message,true));
   poll=setInterval(()=>{if(!document.hidden)refresh();},4000);
   window.addEventListener("pagehide",()=>clearInterval(poll));
 })();

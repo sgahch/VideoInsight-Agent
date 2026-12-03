@@ -46,3 +46,13 @@ test("builds Bilibili chapter and comment permalinks from the source and exact I
   assert.equal(bilibiliTimeLink("https://www.bilibili.com.evil.invalid/video/BV15E411p7Da?p=1", 3), null);
   assert.equal(bilibiliCommentLink("https://www.bilibili.com:1234/video/BV15E411p7Da", "1"), null);
 });
+
+test("links a cited reply to its exact recorded ID in the comment center", () => {
+  const { commentCenterLink } = require("../web/study.js");
+  const job = "a".repeat(32);
+  assert.equal(commentCenterLink(job, "7706554069795474697"),
+    `/comments?job=${job}&comment=7706554069795474697`);
+  assert.equal(commentCenterLink(job, "sequence=2&reply=1"),
+    `/comments?job=${job}&comment=sequence%3D2%26reply%3D1`);
+  assert.equal(commentCenterLink("not-a-job", "42"), null);
+});

@@ -4,10 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>评论中心 · VideoInsight</title>
-  <link rel="stylesheet" href="/static/comments.css?v=20261201-export">
+  <link rel="stylesheet" href="/static/comments.css?v=20261203-reference">
   <script defer src="/static/comment-utils.js?v=20261202-platform-cookies"></script>
   <script defer src="/static/client-identity.js?v=20261127"></script>
-  <script defer src="/static/comments.js?v=20261202-platform-cookies"></script>
+  <script defer src="/static/comments.js?v=20261203-reference"></script>
 </head>
 <body>
   <header class="topbar"><a class="brand" href="/">V<span>VideoInsight</span></a><a href="/">← 返回视频分析</a></header>
@@ -42,6 +42,10 @@
         <div id="detail" hidden>
           <div class="section-head"><h2 id="detailTitle">评论与进度</h2><span id="jobStatus" class="badge"></span></div>
           <a id="sourceUrl" target="_blank" rel="noopener noreferrer" class="source-url"></a>
+          <section id="commentReference" class="comment-reference" aria-labelledby="referenceTitle" hidden>
+            <h3 id="referenceTitle">观点引用的评论</h3>
+            <div id="referenceContents"></div>
+          </section>
           <div id="stats" class="stats"></div><p id="jobMessage" class="scope"></p>
           <div class="row actions"><a id="jobAuthorization" class="button secondary" href="/#cookies" hidden>更新平台授权</a><button id="retry" type="button">继续抓取</button><button id="cancel" class="secondary" type="button">停止抓取</button><label class="export-format" for="exportFormat">导出格式<select id="exportFormat"><option value="xlsx">Excel（.xlsx）</option><option value="csv">CSV 表格（.csv）</option><option value="txt">纯文本（.txt）</option><option value="json">JSON（.json）</option><option value="jsonl">JSONL（.jsonl）</option></select></label><a id="export" class="button secondary">导出全部 XLSX</a><a id="exportFiltered" class="button secondary">导出当前筛选</a></div>
           <div class="comment-filters">

@@ -223,7 +223,7 @@ class Store:
         return [{"stream": row["stream"], "cursor": json.loads(row["cursor"]), "done": bool(row["done"])} for row in rows]
 
     @staticmethod
-    def comment_filter(job_id: str, scope: CommentScope, root_id: str | None):
+    def comment_filter(job_id: str, scope: CommentScope, root_id: str | None, comment_id: str | None = None):
         if scope not in {"all", "roots", "replies"}:
             raise ValueError("无效的评论范围。")
         where, params = "c.job_id=?", [job_id]
@@ -232,23 +232,27 @@ class Store:
         if root_id is not None:
             where += " AND c.root=?"
             params.append(root_id)
+        if comment_id is not None:
+            where += " AND c.id=?"
+            params.append(comment_id)
         return where, params
 
-    def comment_count(self, job_id: str, *, scope: CommentScope = "all", root_id: str | None = None) -> int:
-        where, params = self.comment_filter(job_id, scope, root_id)
+    def comment_count(self, job_id: str, *, scope: CommentScope = "all", root_id: str | None = None,
+                      comment_id: str | None = None) -> int:
+        where, params = self.comment_filter(job_id, scope, root_id, comment_id)
         with self.connect() as db:
             return db.execute(f"SELECT COUNT(*) FROM comments c WHERE {where}", params).fetchone()[0]
 
     def comments(self, job_id: str, offset: int = 0, limit: int = 100, *,
                  sort: CommentSort = "collected", scope: CommentScope = "all",
-                 root_id: str | None = None, top: int | None = None) -> list[dict]:
+                 root_id: str | None = None, top: int | None = None, comment_id: str | None = None) -> list[dict]:
         orders = {"collected": "c.rowid", "likes": "c.likes DESC,c.created_ts DESC,c.id",
                   "newest": "c.created_ts DESC,c.id"}
         if sort not in orders:
             raise ValueError("无效的评论排序。")
         offset = max(0, offset)
         limit = max(0, min(limit, top - offset)) if top is not None else max(0, limit)
-        where, params = self.comment_filter(job_id, scope, root_id)
+        where, params = self.comment_filter(job_id, scope, root_id, comment_id)
         with self.connect() as db:
             rows = db.execute(f"""SELECT c.*,
                 CASE WHEN c.root IS NULL THEN

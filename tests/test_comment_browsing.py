@@ -70,6 +70,22 @@ def test_thread_pagination_export_and_owner_isolation(service):
     assert len(client.get(url+"/export",params={"owner":"a"}).text.splitlines())==128
 
 
+def test_comment_id_finds_an_exact_reply_outside_the_first_page(service):
+    client, module, _ = service
+    job = module.store.create("a", "https://v.douyin.com/test/")
+    populate(module.store, job["id"])
+    url = f"/jobs/{job['id']}/comments"
+    params = {"owner": "a", "comment_id": "reply-b", "limit": 1}
+    page = client.get(url, params=params).json()
+    assert (page["total"], page["job_total"]) == (1, 128)
+    comment = page["items"][0]
+    assert (comment["comment_id"], comment["root_comment_id"], comment["parent_comment_id"]) == (
+        "reply-b", "124", "reply-a",
+    )
+    assert client.get(url, params={**params, "comment_id": "missing"}).json()["items"] == []
+    assert client.get(url, params={**params, "owner": "different-owner"}).status_code == 404
+
+
 @pytest.mark.parametrize("params",[
     {"sort":"bad"},{"scope":"bad"},{"top":0},{"top":1001},{"root_id":""},
 ])

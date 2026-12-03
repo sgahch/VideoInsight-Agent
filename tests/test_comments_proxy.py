@@ -62,6 +62,16 @@ def test_proxy_checks_platform_ids_actions_and_paginates(client):
     assert calls[-1][2]["params"]=={"owner":"cookie-owner","offset":0,"limit":100,"sort":"collected","scope":"all"}
 
 
+def test_proxy_passes_the_original_comment_id_without_number_conversion(client):
+    browser, calls = client
+    comment_id = "7706554069795474697"
+    url = "/comment-api/jobs/" + "a" * 32 + "/comments"
+    response = browser.get(url, params={"comment_id": comment_id}, headers={"X-Client-Id": "browser-a"})
+    assert response.status_code == 200
+    assert calls[-1][2]["params"]["comment_id"] == comment_id
+    assert browser.get(url, params={"comment_id": ""}).status_code == 422
+
+
 def test_proxy_forwards_ranking_scope_thread_and_top_limit(client):
     browser,calls=client
     response=browser.get("/comment-api/jobs/"+"a"*32+"/comments",params={

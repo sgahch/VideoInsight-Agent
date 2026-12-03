@@ -360,11 +360,12 @@ def cancel(job_id: str, owner: str):
 def comments(job_id: str, owner: str, offset: int = 0, limit: int = 100,
              sort: CommentSort = "collected", scope: CommentScope = "all",
              root_id: str | None = Query(default=None, min_length=1, max_length=200),
-             top: int | None = Query(default=None, ge=1, le=1000)):
+             top: int | None = Query(default=None, ge=1, le=1000),
+             comment_id: str | None = Query(default=None, min_length=1, max_length=200)):
     job = owned(job_id, owner)
-    matched = store.comment_count(job_id, scope=scope, root_id=root_id)
+    matched = store.comment_count(job_id, scope=scope, root_id=root_id, comment_id=comment_id)
     return {"items": store.comments(job_id, max(0, offset), max(1, min(limit, 200)), sort=sort,
-                                    scope=scope, root_id=root_id, top=top),
+                                    scope=scope, root_id=root_id, top=top, comment_id=comment_id),
             "total": min(matched, top) if top is not None else matched,
             "matched_total": matched, "job_total": job["total"]}
 

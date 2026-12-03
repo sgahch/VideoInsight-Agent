@@ -237,13 +237,16 @@ def action(job_id: str, action: str, request: Request):
 def comments(job_id: str, request: Request, offset: int = 0, limit: int = 100,
              sort: CommentSort = "collected", scope: CommentScope = "all",
              root_id: str | None = Query(default=None, min_length=1, max_length=200),
-             top: int | None = Query(default=None, ge=1, le=1000)):
+             top: int | None = Query(default=None, ge=1, le=1000),
+             comment_id: str | None = Query(default=None, min_length=1, max_length=200)):
     params = {"owner": owner(request), "offset": max(0, offset), "limit": max(1, min(limit, 200)),
               "sort": sort, "scope": scope}
     if root_id is not None:
         params["root_id"] = root_id
     if top is not None:
         params["top"] = top
+    if comment_id is not None:
+        params["comment_id"] = comment_id
     return service_request("GET", f"/jobs/{checked_id(job_id)}/comments", params=params)
 
 
