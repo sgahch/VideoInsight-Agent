@@ -193,6 +193,109 @@ def test_saved_qwen_key_is_distinct_from_unavailable_offline_model(api, monkeypa
     assert qwen['configuration_issue'] in check['message']
 
 
+@pytest.mark.parametrize('fallback_state', ['authorized', 'denied', 'revoked'])
+def test_missing_whisper_routes_authorized_qwen_task_to_free_sensevoice(api, monkeypatch, tmp_path, fallback_state):
+    import shutil
+    import wave
+
+    import httpx
+
+    from app.adapters.multi_asr import SF_MODEL, ProviderError, UnifiedTranscriber, pin_provider
+    from app.asr_settings import SettingsUpdate, save_settings
+    from app.schemas import AnalysisMode, AnalyzeRequest
+    from app.workflow import analyze_media_file
+
+    _, cfg = api
+    cfg = replace(cfg, faster_whisper_model_path='', asr_shared_siliconflow_enabled=False,
+                  tmp_dir=tmp_path/'tmp', results_dir=tmp_path/'results', media_dir=tmp_path/'media')
+    save_settings(cfg, 'alice', 'siliconflow_qwen', SettingsUpdate(
+        api_key='private-qwen-key', paid_authorized=True, fallback_authorized=True,
+    ))
+    request = pin_provider(AnalyzeRequest(
+        url='upload://speech.wav', client_id='alice', mode=AnalysisMode.transcript, use_mock=False,
+        asr_provider='siliconflow_qwen', asr_fallback_authorized=False if fallback_state == 'denied' else None,
+    ), cfg)
+    if fallback_state == 'revoked':
+        save_settings(cfg, 'alice', 'siliconflow_qwen', SettingsUpdate(fallback_authorized=False))
+    source = tmp_path/'speech.wav'
+    with wave.open(str(source), 'wb') as wav:
+        wav.setparams((1, 2, 16000, 0, 'NONE', ''))
+        wav.writeframes(b'\x01\x00' * 16000)
+
+    requests = []
+
+    def transport(request):
+        requests.append(request.method)
+        if request.method == 'GET':
+            assert request.url.host == 'www.siliconflow.cn' and request.url.path == '/pricing'
+            return httpx.Response(200, text=f'{SF_MODEL} 免费')
+        assert request.url.host == 'api.siliconflow.cn' and request.url.path == '/v1/audio/transcriptions'
+        assert request.headers['Authorization'] == 'Bearer private-qwen-key'
+        assert SF_MODEL.encode() in request.content and b'Qwen/Qwen3-ASR-1.7B' not in request.content
+        return httpx.Response(200, json={'text': '免费转写结果'})
+
+    monkeypatch.setattr(UnifiedTranscriber, '_client', lambda self: httpx.Client(transport=httpx.MockTransport(transport)))
+    monkeypatch.setattr('app.adapters.audio.FfmpegAudioPreprocessor.convert_to_wav16k',
+                        lambda self, path, target: shutil.copyfile(path, target))
+    if fallback_state != 'authorized':
+        with pytest.raises(ProviderError, match='Qwen 时间戳依赖离线 Whisper'):
+            analyze_media_file(request, 'qwen-task', source, cfg)
+        assert requests == []
+        return
+
+    result = analyze_media_file(request, 'qwen-task', source, cfg)
+    assert requests == ['GET', 'POST']
+    assert result.transcript == '免费转写结果'
+    assert result.segments == []
+    assert result.diagnostics['asr_timestamps'] is False
+    assert result.diagnostics['asr_provider'] == result.diagnostics['asr_fallback_provider'] == 'siliconflow'
+    assert result.diagnostics['asr_requested_provider'] == 'siliconflow_qwen'
+    assert result.diagnostics['asr_fallback_reason'] == 'offline_whisper_unavailable'
+
+
+def test_qwen_with_authorized_free_fallback_can_be_selected_without_whisper(api, monkeypatch):
+    client, cfg = api
+    monkeypatch.setattr(main, 'settings', replace(cfg, faster_whisper_model_path=''))
+    response = client.put('/asr/settings/siliconflow_qwen', headers={'X-Client-Id': 'alice'}, json={
+        'api_key': 'private-qwen-key', 'paid_authorized': True, 'fallback_authorized': True, 'make_default': True,
+    })
+    response.raise_for_status()
+    config = response.json()
+    qwen = next(p for p in config['providers'] if p['id'] == 'siliconflow_qwen')
+    assert config['default'] == 'siliconflow_qwen'
+    assert not qwen['configured'] and qwen['fallback_available']
+    assert 'Whisper' in qwen['configuration_issue']
+
+
+def test_qwen_connection_check_verifies_free_fallback_without_audio(api, monkeypatch):
+    import httpx
+
+    from app.adapters.multi_asr import SF_MODEL, UnifiedTranscriber
+
+    client, cfg = api
+    monkeypatch.setattr(main, 'settings', replace(cfg, faster_whisper_model_path=''))
+    url = '/asr/settings/siliconflow_qwen'
+    headers = {'X-Client-Id': 'alice'}
+    client.put(url, headers=headers, json={
+        'api_key': 'private-qwen-key', 'paid_authorized': True, 'fallback_authorized': True,
+    }).raise_for_status()
+    checks = []
+
+    def transport(request):
+        assert request.method == 'GET'
+        checks.append(request.url.path)
+        if request.url.path == '/pricing':
+            return httpx.Response(200, text=f'{SF_MODEL} 免费')
+        assert request.headers['Authorization'] == 'Bearer private-qwen-key'
+        return httpx.Response(200, json={'data': [{'id': SF_MODEL}]})
+
+    monkeypatch.setattr(UnifiedTranscriber, '_client', lambda self: httpx.Client(transport=httpx.MockTransport(transport)))
+    result = client.post(url + '/check', headers=headers).json()
+    assert result['ok'] and not result['audio_uploaded']
+    assert checks == ['/pricing', '/v1/models']
+    assert 'SenseVoiceSmall' in result['message']
+
+
 def test_paid_provider_requires_own_key_and_account_scoped_consent(api,monkeypatch,tmp_path):
     client,cfg=api;alice={'X-Client-Id':'alice'};bob={'X-Client-Id':'bob'}
     model=tmp_path/'base';model.mkdir();(model/'model.bin').touch()

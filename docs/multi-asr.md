@@ -1,9 +1,9 @@
 # ASR providers and free-only operation
 
-Every task names one provider. Ordinary providers do not automatically fail over
-or repeat uploads. The separately authorized paid Qwen provider may retain local
-Whisper results after failure, as described below. Explicit selection authorizes that destination;
-retrying a task retains its stored selection. Existing task JSON remains readable.
+Every task names one provider. The site can configure shared SiliconFlow failover
+for ordinary providers. The paid Qwen provider offers a separately authorized free
+fallback. Explicit selection authorizes that destination, and retries retain the
+stored selection. Existing task JSON remains readable.
 
 | Provider | Timestamps | Free policy | Readiness |
 | --- | --- | --- | --- |
@@ -11,7 +11,7 @@ retrying a task retains its stored selection. Existing task JSON remains readabl
 | siliconflow | Text only | Exact SenseVoiceSmall allowlist plus official pricing preflight | SILICONFLOW_API_KEY |
 | cloudflare | Actual segment times | Subscription API must positively identify Workers Free; unknown/paid plans rejected | Account ID and token with Workers AI and subscription-read access |
 | groq | Actual segment times | In strict mode, operator must confirm a free account | Existing key; proxy optional |
-| siliconflow_qwen | Offline Whisper speech intervals | Explicit per-account paid and fallback consent | Personal Qwen key plus installed offline model |
+| siliconflow_qwen | Offline Whisper speech intervals | Explicit per-account paid and fallback consent | Personal Qwen key, plus offline Whisper for timestamped output |
 
 Production uses `ASR_FREE_ONLY=true`. Paid Paraformer and unconfirmed Groq
 accounts are blocked. There is no endpoint that upgrades a plan. Qwen3-ASR-1.7B
@@ -41,6 +41,12 @@ paid server key. Both direct and resumable uploads preserve explicit denials.
 Diagnostics identify the actual model, paid/fallback segment counts, category
 of the first failure and the offline timestamp source. Free providers retain
 their existing policy.
+
+When the offline Whisper model or runtime dependency is missing, authorized
+Qwen tasks use SenseVoiceSmall before any paid request. The existing SiliconFlow
+key is preferred, with the Qwen key also accepted for SenseVoiceSmall. The price
+check still runs before upload. Results contain plain text and cannot be exported
+as SRT or VTT. The configuration check verifies the free route without uploading audio.
 
 Release `7d942f1` was pushed before the production cutover on 2026-11-27.
 Linux regression passed 868 tests with 8 skipped; 42 browser unit tests passed.

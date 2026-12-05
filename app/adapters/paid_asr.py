@@ -12,6 +12,11 @@ from app.schemas import TranscriptSegment
 QWEN_MODEL = 'Qwen/Qwen3-ASR-1.7B'
 
 
+class OfflineWhisperUnavailable(ProviderError):
+    def __init__(self, issue: str):
+        super().__init__('configuration', f'Qwen 时间戳依赖离线 Whisper。{issue}')
+
+
 class PaidQwenTranscriber(UnifiedTranscriber):
     def __init__(self, settings, preprocessor=None):
         super().__init__(settings, preprocessor)
@@ -25,7 +30,7 @@ class PaidQwenTranscriber(UnifiedTranscriber):
             raise ProviderError('configuration', '未配置本账号的 Qwen ASR Key')
         issue = offline_configuration_issue(self.settings)
         if issue:
-            raise ProviderError('configuration', f'Qwen 时间戳依赖离线 Whisper。{issue}')
+            raise OfflineWhisperUnavailable(issue)
 
     def _authorization(self):
         if self.settings.asr_authorization_check:

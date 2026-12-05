@@ -152,7 +152,7 @@ def save_settings(settings: Settings, owner: str | None, provider: str, payload:
         elif payload.make_default:
             from app.adapters.multi_asr import provider_catalog
             details = next(p for p in provider_catalog(_apply(settings, profile, owner)) if p['id'] == provider)
-            if not details['configured']:
+            if not (details['configured'] or details['fallback_available']):
                 raise ValueError(details['configuration_issue'])
             profile['default'] = provider
         _write(settings, owner, profile)
@@ -170,7 +170,7 @@ def clear_settings(settings: Settings, owner: str | None, provider: str) -> dict
 
 
 def check_settings(settings: Settings, owner: str | None, provider: str) -> dict:
-    from app.adapters.multi_asr import ProviderError, UnifiedTranscriber
+    from app.adapters.multi_asr import ProviderError, UnifiedTranscriber, qwen_sensevoice_key, sensevoice_fallback_settings
     if provider not in PROVIDERS: raise ValueError('不支持的转写服务。')
     cfg = replace(effective_settings(settings, owner), asr_provider=provider,
                   asr_require_timestamps=provider!='siliconflow', asr_timeout_seconds=15)
@@ -185,20 +185,30 @@ def check_settings(settings: Settings, owner: str | None, provider: str) -> dict
                 except httpx.RequestError: raise ProviderError('network','Groq 网络连接失败') from None
                 if response.status_code!=200: raise ProviderError('access',f'Groq HTTP {response.status_code}')
         elif provider=='siliconflow_qwen':
-            from app.adapters.paid_asr import PaidQwenTranscriber,QWEN_MODEL
-            adapter=PaidQwenTranscriber(cfg);adapter.check_config()
-            with adapter._client() as client:
-                response=adapter._request(client,'GET','https://api.siliconflow.cn/v1/models',headers={'Authorization':'Bearer '+cfg.qwen_asr_api_key})
-                try:available=any(item.get('id')==QWEN_MODEL for item in response.json()['data'])
-                except (ValueError,TypeError,KeyError):available=False
-                if not available:raise ProviderError('configuration','本账号未列出 Qwen ASR 模型')
-        else:
+            from app.adapters.paid_asr import OfflineWhisperUnavailable, PaidQwenTranscriber, QWEN_MODEL
+            adapter = PaidQwenTranscriber(cfg)
+            try:
+                adapter.check_config()
+            except OfflineWhisperUnavailable:
+                key = qwen_sensevoice_key(cfg)
+                if not key:
+                    raise
+                cfg = sensevoice_fallback_settings(cfg, key)
+            else:
+                with adapter._client() as client:
+                    response=adapter._request(client,'GET','https://api.siliconflow.cn/v1/models',headers={'Authorization':'Bearer '+cfg.qwen_asr_api_key})
+                    try:available=any(item.get('id')==QWEN_MODEL for item in response.json()['data'])
+                    except (ValueError,TypeError,KeyError):available=False
+                    if not available:raise ProviderError('configuration','本账号未列出 Qwen ASR 模型')
+        if cfg.asr_provider not in ('groq', 'siliconflow_qwen'):
             transcriber = UnifiedTranscriber(cfg)
             with transcriber._client() as client:
                 transcriber._preflight(client)
-                if provider=='siliconflow':
+                if cfg.asr_provider == 'siliconflow':
                     transcriber._request(client,'GET','https://api.siliconflow.cn/v1/models',
                                          headers={'Authorization':'Bearer '+cfg.siliconflow_api_key})
+        if cfg.asr_provider != provider:
+            return {'ok': True, 'audio_uploaded': False, 'message': 'SenseVoiceSmall 免费兜底配置检查通过，未上传音频。'}
         return {'ok':True,'audio_uploaded':False,'message':'凭据/配置检查通过，未上传音频；真实识别请通过新建任务验证。'}
     except ProviderError as error:
         return {'ok':False,'audio_uploaded':False,'category':error.category,'message':str(error)}

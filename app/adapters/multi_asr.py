@@ -1,7 +1,7 @@
 """Explicit providers; paid Qwen and its fallback require separate authorization."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import base64
 import html
 import importlib.util
@@ -127,8 +127,20 @@ def offline_configuration_issue(settings: Settings) -> str | None:
     return None
 
 
+def qwen_sensevoice_key(settings: Settings) -> str | None:
+    if not (settings.qwen_asr_authorized and settings.qwen_fallback_authorized and settings.qwen_asr_api_key):
+        return None
+    return settings.siliconflow_api_key or settings.asr_shared_fallback_api_key or settings.qwen_asr_api_key
+
+
+def sensevoice_fallback_settings(settings: Settings, key: str) -> Settings:
+    return replace(settings, asr_provider="siliconflow", asr_require_timestamps=False,
+                   asr_free_only=True, siliconflow_api_key=key, siliconflow_asr_model=SF_MODEL)
+
+
 def provider_catalog(settings: Settings) -> list[dict]:
     offline_issue = offline_configuration_issue(settings)
+    qwen_fallback_available = bool(offline_issue and qwen_sensevoice_key(settings))
     issues = {
         "siliconflow": ("请保存硅基流动 API Key" if not settings.siliconflow_api_key else
                         "免费转写仅支持 SenseVoiceSmall" if settings.siliconflow_asr_model != SF_MODEL else None),
@@ -143,6 +155,7 @@ def provider_catalog(settings: Settings) -> list[dict]:
     return [{"id": p.id, "timestamps": p.timestamps, "cloud": p.cloud, "configured": issues[p.id] is None,
              "configuration_issue": issues[p.id],
              "offline_unavailable": bool(offline_issue and p.id in ("faster_whisper", "siliconflow_qwen")),
+             "fallback_available": p.id == "siliconflow_qwen" and qwen_fallback_available,
              "free_policy": "explicit_paid" if p.id == 'siliconflow_qwen' else "offline" if not p.cloud else "verified_free_plan" if p.id == "cloudflare" else "free_model" if p.id == "siliconflow" else "operator_free_account",
              "model": 'Qwen/Qwen3-ASR-1.7B' if p.id == 'siliconflow_qwen' else SF_MODEL if p.id == "siliconflow" else CF_MODEL if p.id == "cloudflare" else settings.offline_asr_model if p.id == "faster_whisper" else settings.groq_asr_model}
             for p in CAPABILITIES.values()]

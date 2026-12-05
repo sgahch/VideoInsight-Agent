@@ -7,7 +7,6 @@ import threading
 import wave
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http import HTTPStatus
-from dataclasses import replace
 from pathlib import Path
 from time import sleep
 from typing import TYPE_CHECKING
@@ -111,8 +110,9 @@ def select_transcriber(
 ):
     if use_mock:
         return MockTranscriber()
-    if settings.asr_shared_fallback_api_key:
-        return SharedSiliconFlowFallback(settings)
+    qwen_can_fall_back = settings.asr_provider.strip().lower() == "siliconflow_qwen" and settings.qwen_fallback_authorized
+    if settings.asr_shared_fallback_api_key or qwen_can_fall_back:
+        return SiliconFlowFallback(settings)
     return _configured_transcriber(settings)
 
 
@@ -135,7 +135,7 @@ def _configured_transcriber(settings: Settings):
     raise ExternalDependencyError("ASR_PROVIDER 配置无效，仅支持 paraformer 或 groq。")
 
 
-class SharedSiliconFlowFallback:
+class SiliconFlowFallback:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.last_duration: float | None = None
@@ -151,23 +151,27 @@ class SharedSiliconFlowFallback:
                 raise
             if self.settings.asr_authorization_check and not self.settings.asr_authorization_check()[1]:
                 raise
-            from app.adapters.multi_asr import SF_MODEL
+            from app.adapters.multi_asr import SF_MODEL, qwen_sensevoice_key, sensevoice_fallback_settings
+            from app.adapters.paid_asr import OfflineWhisperUnavailable
 
-            fallback_settings = replace(
-                self.settings, asr_provider="siliconflow", asr_require_timestamps=False,
-                asr_free_only=True, siliconflow_api_key=self.settings.asr_shared_fallback_api_key,
-                siliconflow_asr_model=SF_MODEL,
-            )
-            adapter = _configured_transcriber(fallback_settings)
+            fallback_key = self.settings.asr_shared_fallback_api_key
+            reason = getattr(error, "category", type(error).__name__)
+            if isinstance(error, OfflineWhisperUnavailable):
+                fallback_key = qwen_sensevoice_key(self.settings)
+                reason = "offline_whisper_unavailable"
+            if not fallback_key:
+                raise
+
+            adapter = _configured_transcriber(sensevoice_fallback_settings(self.settings, fallback_key))
             try:
                 segments = adapter.transcribe(audio_path, task_id, reporter=reporter)
             except VideoInsightError as fallback_error:
                 category = getattr(fallback_error, "category", type(fallback_error).__name__)
-                raise WorkflowError(f"所选转写服务和站点硅基流动均失败（兜底错误：{category}）。") from None
+                raise WorkflowError(f"所选转写服务和硅基流动免费转写均失败（兜底错误：{category}）。") from None
             self.diagnostics.update(
                 asr_requested_provider=self.settings.asr_provider, asr_provider="siliconflow",
                 asr_model=SF_MODEL, asr_fallback_provider="siliconflow",
-                asr_fallback_reason=getattr(error, "category", type(error).__name__),
+                asr_fallback_reason=reason,
             )
         self.last_duration = adapter.last_duration
         self.timestamps = getattr(adapter, "timestamps", True)

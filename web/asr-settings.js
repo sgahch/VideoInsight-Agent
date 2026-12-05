@@ -2,7 +2,7 @@
   "use strict";
   const HELP = {
     siliconflow: "固定使用免费模型 FunAudioLLM/SenseVoiceSmall，只输出纯文本。需要付费 Qwen 时，请选择独立的 Qwen3-ASR 服务并授权。",
-    siliconflow_qwen: "Qwen3-ASR 按音频片段转写，离线 Whisper 提供真实片段边界。授权兜底后，首个失败会停止付费请求，已成功文本保留，其余使用离线结果。不会转发到其他云服务。Key 仅用于本账号；费用及代金券适用范围以服务商账单和券详情为准。",
+    siliconflow_qwen: "Qwen3-ASR 使用离线 Whisper 生成时间戳。授权免费兜底后，首个 Qwen 请求失败时停止后续付费请求，其余片段使用离线结果。离线 Whisper 未部署时，使用硅基流动 SenseVoiceSmall 免费转写，只输出纯文本。",
     cloudflare: "使用 whisper-large-v3-turbo，提供时间戳。需要 Account ID 和具有 Workers AI 调用及账号订阅读取权限的 API Token；每次转写前验证免费计划，付费或无法确认时拒绝上传。",
     groq: "使用 Whisper 时间戳模型。个人 Key 直接连接 Groq，不依赖服务器代理。Groq API 无法自动核验账号计费状态，请先在控制台确认免费计划。",
     faster_whisper: "使用服务器已部署的离线 Whisper，无需 API Key，音频留在服务器。模型路径由服务器管理员维护。",
@@ -20,7 +20,8 @@
     function lock(value) {
       busy = value;
       for (const id of ["asrSettingsProvider", "asrAccountId", "asrApiKey", "asrFreeConfirmed", "asrPaidAuthorized", "asrFallbackAuthorized", "asrTimeout", "asrMakeDefault", "asrSave", "asrCheck", "asrClear"]) el[id].disabled = value || !config;
-      if (providerInfo()?.offline_unavailable) el.asrMakeDefault.disabled = true;
+      const item = providerInfo();
+      if (item?.offline_unavailable && !item.fallback_available) el.asrMakeDefault.disabled = true;
     }
     function render() {
       const p = provider(), fields = config?.fields?.[p] || {};
@@ -39,12 +40,10 @@
       el.asrTimeout.value = String(config?.timeout_seconds || 180);
       const item = providerInfo();
       const source = fields.credential_saved ? "本账号已保存密钥。" : item?.configured ? "当前使用服务器配置。" : "";
-      const shared = config?.shared_fallback
-        ? p === "siliconflow_qwen"
-          ? "允许免费兜底时，离线转写不可用可改用站点的硅基流动纯文本转写。"
-          : "所选服务失败时，站点的硅基流动可重新转写音频并返回纯文本。"
-        : "";
-      el.asrSettingsSource.textContent = [source, item?.configuration_issue, shared].filter(Boolean).join(" ");
+      const fallback = item?.fallback_available ? "当前会自动使用 SenseVoiceSmall 免费转写，只输出纯文本。" : "";
+      const shared = config?.shared_fallback && p !== "siliconflow_qwen"
+        ? "所选服务失败时，站点的硅基流动可重新转写音频并返回纯文本。" : "";
+      el.asrSettingsSource.textContent = [source, item?.configuration_issue, fallback, shared].filter(Boolean).join(" ");
     }
     function load(value, selected) {
       epoch++;
@@ -89,10 +88,10 @@
           config = result;
           render();
           const item = providerInfo();
-          const selected = kind === "save" && item?.configured ? p : null;
+          const selected = kind === "save" && (item?.configured || item?.fallback_available) ? p : null;
           onChange(result, selected);
           if (kind === "clear") message("已清除本账号的此服务配置。", true);
-          else if (!item?.configured) message(`配置已保存。${item?.configuration_issue || "此服务暂不可用。"}`, true);
+          else if (!selected) message(`配置已保存。${item?.configuration_issue || "此服务暂不可用。"}`, true);
           else message(result.default === p ? "已保存并设为默认转写服务。" : "已保存，并选为本页的转写服务。", true);
         }
       } catch (error) {

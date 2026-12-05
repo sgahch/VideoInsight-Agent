@@ -212,6 +212,20 @@ test('an unavailable default blocks new tasks and switching retry uses the chose
   assert.equal(body.asr_provider, 'siliconflow');
   assert.equal(body.asr_require_timestamps, false);
 });
+
+test('Qwen default remains selectable when the server can use the free text fallback', async () => {
+  const browser = page({ handler: path => path === '/config' ? json({ asr: {
+    default: 'siliconflow_qwen', providers: [{
+      id: 'siliconflow_qwen', configured: false, fallback_available: true,
+      configuration_issue: '服务器尚未部署离线 Whisper 模型',
+    }],
+  } }) : null });
+  await browser.ready;
+  assert.equal(browser.node('asrProvider').value, 'siliconflow_qwen');
+  assert.match(browser.node('asrProviderIssue').textContent, /SenseVoiceSmall.*纯文本/);
+  await browser.context.testApi.startLinkAnalysis({ ...link, mode: 'transcript' });
+  assert.equal(analyzeBody(browser).asr_provider, 'siliconflow_qwen');
+});
 const analyzeBody = (browser) => JSON.parse(browser.requests.find(({ path }) => path === "/analyze").body);
 const chatBody = (browser) => JSON.parse(browser.requests.find(({ path }) => path.endsWith("/chat/stream")).body);
 const chooseTask = (browser) => {

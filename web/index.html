@@ -248,7 +248,7 @@
               <label id="asrFreeGroup" class="asr-check" hidden><input id="asrFreeConfirmed" type="checkbox" /> 我已确认此 Groq 账号使用免费计划，未启用付费计费</label>
               <div id="asrPaidGroup" hidden>
                 <label class="asr-check"><input id="asrPaidAuthorized" type="checkbox" /> 授权调用付费 Qwen3-ASR（当前 ¥0.00022/秒，按片段计费；不能保证代金券适用）</label>
-                <label class="asr-check"><input id="asrFallbackAuthorized" type="checkbox" /> 失败后自动保留离线 Whisper 结果，停止本任务后续付费请求</label>
+                <label class="asr-check"><input id="asrFallbackAuthorized" type="checkbox" /> 允许免费兜底。离线 Whisper 未部署时改用 SenseVoiceSmall（纯文本）</label>
               </div>
               <div class="form-group">
                 <label for="asrTimeout">单次转写超时（秒）</label>
@@ -741,12 +741,12 @@
   <script src="/static/platform-cookies.js?v=20261202-cookie-https"></script>
   <script src="/static/client-identity.js?v=20261127"></script>
   <script src="/static/resumable-upload.js?v=20261126-upload1"></script>
-  <script src="/static/asr-settings.js?v=20261201-shared-asr"></script>
+  <script src="/static/asr-settings.js?v=20261205-sensevoice"></script>
   <script src="/static/evidence.js?v=20261203-subtitles"></script>
   <script src="/static/transcript.js?v=20261203-study3"></script>
   <script src="/static/study.js?v=20261203-verification"></script>
   <script src="/static/bilibili-batch.js?v=20261203-batch"></script>
-  <script src="/static/app.js?v=20261203-study3"></script>
+  <script src="/static/app.js?v=20261205-sensevoice"></script>
   <script src="/static/workspace.js?v=20261202-platform-cookies"></script>
 </body>
 

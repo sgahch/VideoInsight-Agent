@@ -1711,6 +1711,7 @@
     if (!select || !config) return;
     const preferred = chosen || select.value;
     const names = { faster_whisper: "离线 Whisper · 时间戳 · 无 API 费用", siliconflow: "硅基流动 SenseVoice · 仅纯文本", siliconflow_qwen: "Qwen3-ASR · 付费 · 离线时间戳 / 可选免费兜底", cloudflare: "Cloudflare Whisper · 时间戳 · 需验证免费计划", groq: "Groq Whisper · 时间戳" };
+    const available = item => item?.configured || item?.fallback_available;
     const defaultService = config.providers.find(item => item.id === config.default);
     select.replaceChildren();
     const placeholder = document.createElement("option");
@@ -1722,11 +1723,13 @@
     for (const item of config.providers) {
       const option = document.createElement("option");
       option.value = item.id;
-      option.textContent = (names[item.id] || item.id) + (item.configured ? "" : "（暂不可用）");
-      option.disabled = !item.configured;
+      option.disabled = !available(item);
+      option.textContent = item.fallback_available ? "Qwen3-ASR · SenseVoiceSmall 免费兜底（纯文本）"
+        : (names[item.id] || item.id) + (option.disabled ? "（暂不可用）" : "");
+      if (item.fallback_available) option.dataset.issue = `${item.configuration_issue}。音频将由 SenseVoiceSmall 免费转写，只输出纯文本。`;
       select.appendChild(option);
     }
-    select.value = config.providers.some(item => item.id === preferred && item.configured) ? preferred : defaultService?.configured ? config.default : "";
+    select.value = config.providers.some(item => item.id === preferred && available(item)) ? preferred : available(defaultService) ? config.default : "";
     select.onchange = () => updateAsrSelection(select);
     updateAsrSelection(select);
   }
