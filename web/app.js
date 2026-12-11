@@ -748,7 +748,8 @@
 
     function cueElement(label, start, isTime = false) {
       const interactive = playable && Number.isFinite(start);
-      const tag = interactive && source ? 'a' : interactive && isTime ? 'button' : 'span';
+      const external = source && !(isTime && hasAudio);
+      const tag = interactive && external ? 'a' : interactive && isTime ? 'button' : 'span';
       const cue = document.createElement(tag);
       cue.textContent = label;
       if (isTime) cue.className = 'transcript-time';
@@ -756,11 +757,11 @@
       cue.classList.add('transcript-cue');
       cue.dataset.seconds = String(start);
       const time = formatTranscriptTime(start, true);
-      const actionLabel = (source ? '在原平台定位到 ' : isTime ? '从 ' : '定位到 ') + time
-        + (isTime && !source ? ' 播放' : '');
+      const actionLabel = (external ? '在原平台定位到 ' : isTime ? '从 ' : '定位到 ') + time
+        + (isTime && !external ? ' 播放' : '');
       cue.title = actionLabel;
       cue.setAttribute('aria-label', isTime ? actionLabel : label + '，' + actionLabel);
-      if (source) {
+      if (external) {
         const url = new URL(source);
         url.searchParams.set('t', Math.floor(start));
         cue.href = url.href;
