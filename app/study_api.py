@@ -16,15 +16,17 @@ from app.llm_settings import analyzer_for
 from app.media_urls import media_platform
 from app.schemas import CommentItem, TaskRecord, TaskStatus
 from app.study import (
-    make_chapters, make_comment_report, sample_comments, study_document, translate_page, translation_pages,
-    unique_text_comments,
+    bilingual_cues, chapter_guide, make_chapters, make_comment_report, sample_comments, study_document,
+    translate_page, translation_pages, translation_progress, unique_text_comments,
 )
 from app.study_digest import has_chinese_density, plan_segment_batches
-from app.study_media import capture_frame, obsidian_archive
+from app.study_media import bilingual_markdown, capture_frame, obsidian_archive
+from app.subtitles import render_subtitles
 from app.transcript_search import search_transcripts
 
 _LOCKS = [Lock() for _ in range(64)]
 _MAX_FRAMES = 24
+_FRAME_REF = re.compile(r"(?:t-)?[0-9]{1,10}")
 Language = Literal["zh", "en"]
 
 
@@ -36,6 +38,15 @@ class TranslationInput(BaseModel):
 class FrameInput(BaseModel):
     block_id: int | None = Field(default=None, ge=1)
     seconds: float | None = Field(default=None, ge=0, le=1_000_000, allow_inf_nan=False)
+    note: str | None = Field(default=None, max_length=1200)
+
+
+class FrameNoteInput(BaseModel):
+    note: str = Field(max_length=1200)
+
+
+class RefreshInput(BaseModel):
+    refresh: bool = False
 
 
 def _lock(task_id: str, feature: str):
@@ -56,10 +67,10 @@ def _write(store, task: TaskRecord, version: str, feature: str, data: bytes) -> 
         raise HTTPException(404, "任务已不可用。")
 
 
-def _generate(store, task, version, feature, build):
+def _generate(store, task, version, feature, build, *, refresh=False):
     with _lock(task.task_id, feature):
         cached = _read_json(store.read_study(task.task_id, version, feature), None)
-        if cached is not None:
+        if cached is not None and not refresh:
             return cached
         try:
             data = build()
@@ -69,28 +80,51 @@ def _generate(store, task, version, feature, build):
         return data
 
 
+def _mock(task, config):
+    return config.mock_mode if task.request.use_mock is None else task.request.use_mock
+
+
 def _completion(task, config):
-    use_mock = config.mock_mode if task.request.use_mock is None else task.request.use_mock
-    return None if use_mock else analyzer_for(config, task.request.client_id).complete_study
+    return None if _mock(task, config) else analyzer_for(config, task.request.client_id).complete_study
+
+
+def _saved_translations(store, task, document, language):
+    translated = {}
+    for raw in store.read_study_features(task.task_id, document.version, f"translate:{language}:").values():
+        rows = _read_json(raw, {})
+        if isinstance(rows, dict):
+            translated.update({int(key): value for key, value in rows.items()
+                               if key.isascii() and key.isdecimal() and isinstance(value, str) and value.strip()})
+    return translated
 
 
 def _comment_sample(task, config) -> tuple[list[dict], str]:
     assert task.result is not None
+    saved = task.result.comments or []
     job_id = task.result.diagnostics.get("comment_job_id")
     if isinstance(job_id, str) and config.comment_crawler_url:
-        data = comments_api.service_request(
-            "GET", f"/jobs/{comments_api.checked_id(job_id)}/comments", config=config,
-            params={"owner": task.request.client_id or "", "sort": "likes", "scope": "all", "limit": 18},
-        )
+        path = f"/jobs/{comments_api.checked_id(job_id)}/comments"
         rows = []
-        for raw in data.get("items", []):
+        for sort in ("likes", "newest"):
             try:
-                rows.append(CommentItem.model_validate(raw))
-            except ValidationError:
-                continue
+                data = comments_api.service_request(
+                    "GET", path, config=config,
+                    params={"owner": task.request.client_id or "", "sort": sort, "scope": "all", "limit": 32},
+                )
+            except HTTPException:
+                if rows or saved:
+                    break
+                raise
+            for raw in data.get("items", []):
+                try:
+                    rows.append(CommentItem.model_validate(raw))
+                except ValidationError:
+                    continue
+            if type(data.get("total")) is int and data["total"] <= len(rows):
+                break
         if rows:
-            return sample_comments(rows), "当前评论任务中按点赞取样，包含已采集的一级评论和回复。"
-    return sample_comments(task.result.comments or []), "分析任务已保存的评论样本，按点赞取样。"
+            return sample_comments(rows), "来自当前采集任务，按热度和发布时间取样，兼顾已取得的回复。"
+    return sample_comments(saved), "来自分析时保存的评论，取样兼顾热度、时间和回复。"
 
 
 def _comment_source(task, config) -> dict:
@@ -120,6 +154,13 @@ def _private_response(response: Response) -> None:
     response.headers["Cache-Control"] = "private, no-store"
 
 
+def _attachment(data, media_type, filename):
+    return Response(data, media_type=media_type, headers={
+        "Content-Disposition": f'attachment; filename="{filename}"',
+        "Cache-Control": "private, no-store",
+    })
+
+
 def create_study_router(*, get_store, get_settings, owned_task, client_id, media_client_id,
                         resolve_media_path, fetch_source_video, is_video_extension, client_cookie_name: str) -> APIRouter:
     router = APIRouter(dependencies=[Depends(_private_response)])
@@ -134,6 +175,7 @@ def create_study_router(*, get_store, get_settings, owned_task, client_id, media
 
     def frames_for(store, task, document):
         available = {block.id: block for block in document.blocks if block.start is not None}
+        notes = store.read_study_features(task.task_id, document.version, "frame-note:")
         rows = []
         for key in store.list_study_features(task.task_id, document.version, "frame:"):
             ref = key.removeprefix("frame:")
@@ -141,15 +183,18 @@ def create_study_router(*, get_store, get_settings, owned_task, client_id, media
                 frame = asdict(block)
             elif re.fullmatch(r"t-[0-9]{1,10}", ref):
                 start = int(ref[2:]) / 1000
-                frame = {"id": ref, "paragraph": None, "start": start, "end": None, "text": ""}
+                nearby = max((cue for cue in available.values() if cue.start <= start < cue.end),
+                             key=lambda cue: (cue.start, -cue.id), default=None)
+                frame = {**(asdict(nearby) if nearby else {"paragraph": None, "end": None, "text": ""}),
+                         "id": ref, "start": start}
             else:
                 continue
-            rows.append({**frame, "url": f"/tasks/{task.task_id}/study/frames/{ref}"})
+            rows.append({**frame, "note": notes.get(f"frame-note:{ref}", b"").decode(),
+                         "url": f"/tasks/{task.task_id}/study/frames/{ref}"})
         return sorted(rows, key=lambda row: (row["start"], str(row["id"])))
 
     def should_fetch_video(task):
-        use_mock = task.request.use_mock
-        return (not (get_settings().mock_mode if use_mock is None else use_mock)
+        return (not _mock(task, get_settings())
                 and task.result.media.source_kind not in {"image_post", "subtitle"}
                 and media_platform(str(task.request.url)) is not None)
 
@@ -166,6 +211,10 @@ def create_study_router(*, get_store, get_settings, owned_task, client_id, media
                 return resolved
         return None
 
+    def chapters_for(task, document, chapters):
+        kind = ("sample" if _mock(task, get_settings()) else "ai") if chapters else "source"
+        return {"chapters": chapters, "chapter_guide": chapter_guide(document, chapters), "chapter_kind": kind}
+
     def describe(store, task, document):
         video = video_for(task)
         video_url = None
@@ -176,6 +225,7 @@ def create_study_router(*, get_store, get_settings, owned_task, client_id, media
         source_language = str(task.result.diagnostics.get("subtitle_language") or "").lower().removeprefix("ai-")
         chinese_source = (source_language.startswith("zh") if source_language else
                           has_chinese_density(" ".join(block.text for block in document.blocks[:6])))
+        chapters = _read_json(store.read_study(task.task_id, document.version, "chapters"), [])
         return {
             "can_capture": video_url is not None,
             "video_url": video_url,
@@ -189,9 +239,10 @@ def create_study_router(*, get_store, get_settings, owned_task, client_id, media
                 for block in document.blocks
                 if block.start is not None and (block.id == 1 or document.blocks[block.id - 2].paragraph != block.paragraph)
             ],
-            "mock": (get_settings().mock_mode if task.request.use_mock is None else task.request.use_mock),
-            "chapters": _read_json(store.read_study(task.task_id, document.version, "chapters"), []),
+            "mock": _mock(task, get_settings()),
+            **chapters_for(task, document, chapters),
             "frames": frames_for(store, task, document),
+            "frame_limit": _MAX_FRAMES,
             "comment_report": _read_json(store.read_study(task.task_id, document.version, "comment-report"), None),
         }
 
@@ -205,7 +256,7 @@ def create_study_router(*, get_store, get_settings, owned_task, client_id, media
         task, document = load(task_id, client_id(x_client_id))
         chapters = _generate(get_store(), task, document.version, "chapters",
                              lambda: make_chapters(document, _completion(task, get_settings())))
-        return {"chapters": chapters}
+        return chapters_for(task, document, chapters)
 
     def translation(task_id: str, owner: str | None, language: Language, page: int, *, generate: bool):
         task, document = load(task_id, owner)
@@ -236,11 +287,13 @@ def create_study_router(*, get_store, get_settings, owned_task, client_id, media
                         _write(store, task, document.version, key, json.dumps(translated, ensure_ascii=False).encode())
                         if len(valid) < len(group):
                             warning = "部分片段未对齐。已保存译文，可继续翻译剩余片段。"
-        else:
-            translated = _read_json(store.read_study(task_id, document.version, key), {})
-        return {"language": language, "page": page, "pages": len(pages),
-                "warning": warning, "remaining": sum(not translated.get(str(row.id)) for row in batch),
-                "rows": [{**asdict(block), "translation": translated.get(str(block.id))} for block in batch]}
+        saved = _saved_translations(store, task, document, language)
+        progress = translation_progress(pages, saved)
+        download_ready = next(bilingual_cues(document, saved), None) is not None if progress["timed"] else bool(saved)
+        return {"language": language, "page": page, "pages": len(pages), "progress": progress,
+                "download_ready": download_ready,
+                "warning": warning, "remaining": sum(row.id not in saved for row in batch),
+                "rows": [{**asdict(block), "translation": saved.get(block.id)} for block in batch]}
 
     @router.get("/tasks/{task_id}/study/translation")
     def get_translation(task_id: str, language: Language = "en", page: int = Query(1, ge=1),
@@ -250,6 +303,22 @@ def create_study_router(*, get_store, get_settings, owned_task, client_id, media
     @router.post("/tasks/{task_id}/study/translation")
     def generate_translation(task_id: str, body: TranslationInput, x_client_id: str | None = Header(default=None)):
         return translation(task_id, client_id(x_client_id), body.language, body.page, generate=True)
+
+    @router.get("/tasks/{task_id}/study/translation/download")
+    def download_translation(task_id: str, language: Language = "en",
+                             x_client_id: str | None = Header(default=None),
+                             client_cookie: str | None = Cookie(default=None, alias=client_cookie_name)):
+        task, document = load(task_id, media_client_id(x_client_id, client_cookie))
+        translated = _saved_translations(get_store(), task, document, language)
+        if any(block.start is not None for block in document.blocks):
+            cues = list(bilingual_cues(document, translated))
+            if not cues:
+                raise HTTPException(409, "还没有完整的双语字幕，可以继续翻译后下载。")
+            return _attachment(render_subtitles(cues, "srt"), "application/x-subrip", f"{task_id}-{language}.srt")
+        if not translated:
+            raise HTTPException(409, "还没有已保存的译文。")
+        return _attachment(bilingual_markdown(document, translated, language), "text/markdown",
+                           f"{task_id}-{language}.md")
 
     @router.post("/tasks/{task_id}/study/frames")
     def save_frame(task_id: str, body: FrameInput, x_client_id: str | None = Header(default=None)):
@@ -269,6 +338,7 @@ def create_study_router(*, get_store, get_settings, owned_task, client_id, media
         if duration and seconds >= duration:
             raise HTTPException(422, "截图时间超出了视频时长。")
         key = f"frame:{ref}"
+        notes = {f"frame-note:{ref}": body.note.strip().encode()} if body.note is not None else {}
         with _lock(task_id, "frames"):
             if store.read_study(task_id, document.version, key) is None:
                 if len(store.list_study_features(task_id, document.version, "frame:")) >= _MAX_FRAMES:
@@ -284,14 +354,35 @@ def create_study_router(*, get_store, get_settings, owned_task, client_id, media
                     image = capture_frame(path, seconds)
                 except VideoInsightError as exc:
                     raise HTTPException(422, str(exc)) from None
-                _write(store, task, document.version, key, image)
+                if not store.update_study(task, document.version, save={key: image, **notes}):
+                    raise HTTPException(404, "任务已不可用。")
+        return {"frames": frames_for(store, task, document)}
+
+    @router.patch("/tasks/{task_id}/study/frames/{ref}")
+    def edit_frame_note(task_id: str, ref: str, body: FrameNoteInput, x_client_id: str | None = Header(default=None)):
+        task, document = load(task_id, client_id(x_client_id))
+        store = get_store()
+        if not _FRAME_REF.fullmatch(ref) or not store.update_study(
+            task, document.version, save={f"frame-note:{ref}": body.note.strip().encode()}, require=f"frame:{ref}",
+        ):
+            raise HTTPException(404, "截图不存在。")
+        return {"frames": frames_for(store, task, document)}
+
+    @router.delete("/tasks/{task_id}/study/frames/{ref}")
+    def delete_frame(task_id: str, ref: str, x_client_id: str | None = Header(default=None)):
+        task, document = load(task_id, client_id(x_client_id))
+        store = get_store()
+        if not _FRAME_REF.fullmatch(ref) or not store.update_study(
+            task, document.version, remove=(f"frame:{ref}", f"frame-note:{ref}"), require=f"frame:{ref}",
+        ):
+            raise HTTPException(404, "截图不存在。")
         return {"frames": frames_for(store, task, document)}
 
     @router.get("/tasks/{task_id}/study/frames/{ref}")
     def frame_image(task_id: str, ref: str, x_client_id: str | None = Header(default=None),
                     client_cookie: str | None = Cookie(default=None, alias=client_cookie_name)):
         _, document = load(task_id, media_client_id(x_client_id, client_cookie))
-        if not re.fullmatch(r"(?:t-)?[0-9]{1,10}", ref):
+        if not _FRAME_REF.fullmatch(ref):
             raise HTTPException(404, "截图不存在。")
         data = get_store().read_study(task_id, document.version, f"frame:{ref}")
         if not data:
@@ -309,10 +400,10 @@ def create_study_router(*, get_store, get_settings, owned_task, client_id, media
             image = store.read_study(task_id, document.version, f"frame:{row['id']}")
             if image:
                 frames.append((row, image))
-        return Response(obsidian_archive(task, chapters, frames), media_type="application/zip", headers={
-            "Content-Disposition": f'attachment; filename="videoinsight-{task_id}.zip"',
-            "Cache-Control": "private, no-store",
-        })
+        translations = {lang: _saved_translations(store, task, document, lang) for lang in ("en", "zh")}
+        report = _read_json(store.read_study(task.task_id, document.version, "comment-report"), None)
+        content = obsidian_archive(task, document, chapter_guide(document, chapters), frames, translations, report)
+        return _attachment(content, "application/zip", f"videoinsight-{task_id}.zip")
 
     @router.get("/tasks/{task_id}/study/comment-source")
     def comment_source(task_id: str, x_client_id: str | None = Header(default=None)):
@@ -320,7 +411,8 @@ def create_study_router(*, get_store, get_settings, owned_task, client_id, media
         return _comment_source(task, get_settings())
 
     @router.post("/tasks/{task_id}/study/comment-report")
-    def generate_comment_report(task_id: str, x_client_id: str | None = Header(default=None)):
+    def generate_comment_report(task_id: str, body: RefreshInput | None = None,
+                                x_client_id: str | None = Header(default=None)):
         task, document = load(task_id, client_id(x_client_id))
         config = get_settings()
 
@@ -331,7 +423,8 @@ def create_study_router(*, get_store, get_settings, owned_task, client_id, media
                 raise WorkflowError(state["message"] or "请先在观众评论中取得评论，再生成观点对照。")
             return make_comment_report(sources, scope, document, _completion(task, config))
 
-        report = _generate(get_store(), task, document.version, "comment-report", build)
+        report = _generate(get_store(), task, document.version, "comment-report", build,
+                           refresh=bool(body and body.refresh))
         return {"comment_report": report}
 
     @router.get("/library/transcript-search")

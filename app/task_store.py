@@ -221,17 +221,40 @@ class SQLiteTaskStore:
                 (task_id, version, prefix + "*"),
             )]
 
-    def save_study(self, task: TaskRecord, version: str, feature: str, content: bytes) -> bool:
+    def read_study_features(self, task_id: str, version: str, prefix: str) -> dict[str, bytes]:
+        with closing(self._connect()) as conn:
+            return {row["feature"]: row["content"] for row in conn.execute(
+                "SELECT feature, content FROM task_study WHERE task_id = ? AND version = ? AND feature GLOB ?",
+                (task_id, version, prefix + "*"),
+            )}
+
+    def update_study(self, task: TaskRecord, version: str, *, save: dict[str, bytes] | None = None,
+                     remove: tuple[str, ...] = (), require: str | None = None) -> bool:
+        """Update related artifacts together, checking ownership inside the write transaction."""
         with closing(self._connect()) as conn, conn:
-            cursor = conn.execute(
-                """INSERT INTO task_study (task_id, version, feature, content)
-                   SELECT task_id, ?, ?, ? FROM tasks
-                   WHERE task_id = ? AND client_id IS ? AND status = 'succeeded'
-                   ON CONFLICT (task_id, feature) DO UPDATE
-                   SET version = excluded.version, content = excluded.content""",
-                (version, feature, content, task.task_id, task.owner_id),
+            conn.execute("BEGIN IMMEDIATE")
+            owner = conn.execute(
+                "SELECT 1 FROM tasks WHERE task_id = ? AND client_id IS ? AND status = 'succeeded'",
+                (task.task_id, task.owner_id),
+            ).fetchone()
+            if owner is None:
+                return False
+            if require and not conn.execute(
+                "SELECT 1 FROM task_study WHERE task_id = ? AND version = ? AND feature = ?",
+                (task.task_id, version, require),
+            ).fetchone():
+                return False
+            conn.executemany(
+                """INSERT INTO task_study (task_id, version, feature, content) VALUES (?, ?, ?, ?)
+                   ON CONFLICT (task_id, feature) DO UPDATE SET version = excluded.version, content = excluded.content""",
+                ((task.task_id, version, key, content) for key, content in (save or {}).items()),
             )
-            return bool(cursor.rowcount)
+            conn.executemany("DELETE FROM task_study WHERE task_id = ? AND version = ? AND feature = ?",
+                             ((task.task_id, version, key) for key in remove))
+            return True
+
+    def save_study(self, task: TaskRecord, version: str, feature: str, content: bytes) -> bool:
+        return self.update_study(task, version, save={feature: content})
 
     def status_counts(self, client_id: str | None) -> dict[str, int]:
         counts = {status.value: 0 for status in TaskStatus}

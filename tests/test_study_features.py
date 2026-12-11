@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from app import main
 from app.adapters.audio import resolve_ffmpeg
 from app.schemas import AnalysisResult, AnalyzeRequest, CommentItem, MediaInfo, TranscriptSegment
-from app.study import StudyBlock, StudyDocument, make_chapters
+from app.study import StudyBlock, StudyDocument, make_chapters, sample_comments
 from app.task_store import SQLiteTaskStore
 
 
@@ -271,3 +271,190 @@ def test_comment_status_reports_platform_verification_before_generation(study_en
     data = client.get(f"/tasks/{task_id}/study/comment-source").json()
     assert data["status"] == "blocked" and data["total"] == 0
     assert "核验" in data["message"]
+
+
+def test_study_opens_with_a_complete_source_outline_without_calling_the_model(study_env, monkeypatch):
+    from app import study_api
+
+    client, store, _ = study_env
+    texts = [f"原文主题{i}。这一段解释文件指纹和缓存如何配合。" for i in range(14)]
+    task_id = seed_task(store, texts=texts, plain=True)
+
+    def unavailable(*args):
+        pytest.fail("浏览原文目录时不应调用模型")
+
+    monkeypatch.setattr(study_api, "_completion", unavailable)
+    data = client.get(f"/tasks/{task_id}/study").json()
+    guide = data["chapter_guide"]
+    assert data["chapters"] == [] and data["chapter_kind"] == "source"
+    assert len(guide) >= 2 and guide[0]["paragraph"] == 0
+    assert guide[-1]["last_paragraph"] == len(texts) - 1
+    assert all(row["anchor_text"] in texts[row["paragraph"]] for row in guide)
+    assert all(row["start"] is None and row["range_end"] is None for row in guide)
+    assert all(left["last_paragraph"] + 1 == right["paragraph"] for left, right in zip(guide, guide[1:]))
+
+
+def test_saved_chapter_guide_exposes_real_range_and_an_excerpt(study_env):
+    client, store, _ = study_env
+    task_id = seed_task(store, texts=("开场介绍", "讨论文件指纹", "比较缓存策略", "小结", "行动建议"))
+    url = f"/tasks/{task_id}/study"
+    response = client.post(url + "/chapters").json()
+    assert response["chapter_kind"] == "sample"
+    guide = response["chapter_guide"]
+    assert guide[0]["start"] == 0.24
+    assert guide[-1]["range_end"] == 4.89
+    assert "行动建议" in guide[-1]["excerpt"]
+    assert client.get(url).json()["chapter_guide"] == guide
+
+
+def test_default_chapters_follow_nearby_topic_changes_instead_of_splitting_them(study_env):
+    client, store, _ = study_env
+    topics = ("拆分上传任务", "核对文件指纹", "恢复中断进度")
+    texts = [f"{topic}。原文步骤 {n}。" for topic, count in zip(topics, (7, 7, 5)) for n in range(count)]
+    task_id = seed_task(store, texts=texts, plain=True)
+    guide = client.get(f"/tasks/{task_id}/study").json()["chapter_guide"]
+    assert [(row["title"], row["paragraph"]) for row in guide] == list(zip(topics, (0, 7, 14)))
+
+
+def test_translation_progress_resumes_incomplete_pages_and_downloads_saved_cues(study_env):
+    client, store, _ = study_env
+    texts = tuple(f"文件指纹原文片段 {i}" for i in range(20))
+    task_id = seed_task(store, texts=texts)
+    url = f"/tasks/{task_id}/study/translation"
+    assert client.get(url + "/download").status_code == 409
+    partial = client.post(url, json={"language": "en", "page": 2}).json()
+    assert partial["progress"] == {"translated": 2, "total": 20, "next_page": 1, "timed": True}
+    assert client.get(url).json()["progress"] == partial["progress"]
+    for _ in range(5):
+        page = client.post(url, json={"language": "en", "page": 1}).json()
+    assert page["progress"] == {"translated": 20, "total": 20, "next_page": None, "timed": True}
+    assert client.get(url, params={"language": "zh"}).json()["progress"]["translated"] == 0
+    downloaded = client.get(url + "/download?language=en")
+    assert downloaded.status_code == 200 and "attachment" in downloaded.headers["content-disposition"]
+    assert "00:00:00,240 --> 00:00:00,890" in downloaded.text
+    assert downloaded.text.count(" --> ") == len(texts)
+    assert "示例译文（en） 文件指纹原文片段 19" in downloaded.text
+    assert client.get(url + "/download", headers={"X-Client-Id": "bob"}).status_code == 404
+
+
+def test_subtitle_download_only_includes_complete_cues_and_plain_export_is_readable(study_env):
+    client, store, _ = study_env
+    task_id = seed_task(store, texts=("甲" * 2100, "完整句子"))
+    url = f"/tasks/{task_id}/study/translation"
+    client.post(url, json={"language": "en", "page": 1})
+    assert client.get(url + "/download").status_code == 409
+    for _ in range(3):
+        client.post(url, json={"language": "en", "page": 1})
+    srt = client.get(url + "/download").text
+    assert srt.count(" --> ") == 2 and "完整句子" in srt
+
+    task_id = seed_task(store, texts=("一行没有时间的原文",), plain=True)
+    url = f"/tasks/{task_id}/study/translation"
+    client.post(url, json={"language": "en", "page": 1})
+    result = client.get(url + "/download")
+    assert result.headers["content-disposition"].endswith('.md"')
+    assert "一行没有时间的原文" in result.text and " --> " not in result.text
+
+
+def test_subtitle_download_skips_cues_that_collapse_at_millisecond_precision(study_env):
+    client, store, _ = study_env
+    task_id = seed_task(store)
+    result = store.get(task_id).result
+    result.segments[0].start = 1.0001
+    result.segments[0].end = 1.0004
+    store.set_succeeded(task_id, result)
+    url = f"/tasks/{task_id}/study/translation"
+    client.post(url, json={"language": "en"})
+    export = client.get(url + "/download")
+    assert export.status_code == 200 and export.text.count(" --> ") == 1
+    assert "随后讲到缓存。" in export.text
+
+
+def test_comment_sample_sorts_actual_dates_across_timestamp_formats():
+    rows = [
+        CommentItem(comment_id="high", content="热门", like_count=9),
+        CommentItem(comment_id="second", content="热门补充", like_count=8),
+        CommentItem(comment_id="milliseconds", content="旧评论", create_time="999000000000"),
+        CommentItem(comment_id="seconds", content="更近的评论", create_time="1765000000"),
+        CommentItem(comment_id="iso", content="最新的评论", create_time="2026-12-10T00:00:00Z"),
+    ]
+    assert sample_comments(rows, maximum=4)[2]["comment_id"] == "iso"
+
+
+def test_frame_notes_can_be_edited_and_exported_and_delete_removes_the_image(study_env):
+    client, store, cfg = study_env
+    task_id = seed_task(store)
+    video = cfg.media_dir / task_id / "sample.mp4"
+    video.parent.mkdir(parents=True)
+    subprocess.run([resolve_ffmpeg(), "-v", "error", "-f", "lavfi", "-i", "color=c=green:s=128x72:d=2",
+                    "-c:v", "mpeg4", "-y", str(video)], capture_output=True, check=True, timeout=12)
+    result = store.get(task_id).result
+    result.media.audio_path = str(video)
+    store.set_succeeded(task_id, result)
+    url = f"/tasks/{task_id}/study"
+    saved = client.post(url + "/frames", json={"seconds": 0.55, "note": "草稿"}).json()["frames"][0]
+    assert saved["note"] == "草稿"
+    assert saved["paragraph"] == 0 and saved["text"] == "课程用了文件指纹。"
+    frame_url = saved["url"]
+    assert client.patch(frame_url, json={"note": "别人的修改"}, headers={"X-Client-Id": "bob"}).status_code == 404
+    updated = client.patch(frame_url, json={"note": "图中有两个关键步骤。\n第二步是复核。"})
+    assert updated.status_code == 200, updated.text
+    assert client.get(url).json()["frames"] == updated.json()["frames"]
+    retry = client.post(url + "/frames", json={"seconds": 0.55, "note": "草稿"})
+    assert retry.json()["frames"] == updated.json()["frames"]
+    with zipfile.ZipFile(io.BytesIO(client.get(url + "/obsidian").content)) as archive:
+        note = archive.read("note.md").decode()
+        assert "图中有两个关键步骤。" in note and "第二步是复核。" in note
+        assert archive.read("assets/frame-t-550.jpg").startswith(b"\xff\xd8")
+    assert client.delete(frame_url, headers={"X-Client-Id": "bob"}).status_code == 404
+    assert client.delete(frame_url).json()["frames"] == []
+    assert client.get(frame_url).status_code == 404
+    assert client.patch(frame_url, json={"note": "已删除"}).status_code == 404
+
+
+def test_comment_findings_link_exact_source_and_a_failed_refresh_keeps_report(study_env, monkeypatch):
+    from app import study_api
+
+    client, store, _ = study_env
+    task_id = seed_task(store, comments=[CommentItem(comment_id="question-1", content="缓存什么时候失效？")])
+    url = f"/tasks/{task_id}/study"
+
+    def complete(prompt):
+        return json.dumps({"findings": [{
+            "topic": "失效场景", "summary": "观众希望了解缓存何时失效。",
+            "kind": "question", "source_ids": ["C1", "C99"], "transcript_ids": [2, 999],
+        }]})
+
+    monkeypatch.setattr(study_api, "_completion", lambda *args: complete)
+    made = client.post(url + "/comment-report")
+    assert made.status_code == 200, made.text
+    report = made.json()["comment_report"]
+    assert report["findings"][0]["kind"] == "question"
+    assert report["findings"][0]["source_ids"] == ["C1"]
+    assert report["findings"][0]["transcript_ids"] == [2]
+    assert report["transcript_sources"][0]["text"] == "随后讲到缓存。"
+    assert report["transcript_sources"][0]["start"] == 1.24
+    assert client.post(url + "/comment-report", json={"refresh": True},
+                       headers={"X-Client-Id": "bob"}).status_code == 404
+    monkeypatch.setattr(study_api, "_completion", lambda *args: lambda prompt: '{"findings":[]}')
+    refresh = client.post(url + "/comment-report", json={"refresh": True})
+    assert refresh.status_code == 422
+    assert client.get(url).json()["comment_report"] == report
+
+
+def test_obsidian_exports_saved_subtitle_pairs_comment_quotes_and_chapter_evidence(study_env):
+    client, store, _ = study_env
+    task_id = seed_task(store, comments=[CommentItem(comment_id="1", content="这条原评应该随笔记备份。")])
+    url = f"/tasks/{task_id}/study"
+    client.post(url + "/chapters")
+    client.post(url + "/translation", json={"language": "en"})
+    client.post(url + "/comment-report")
+    archive_response = client.get(url + "/obsidian")
+    with zipfile.ZipFile(io.BytesIO(archive_response.content)) as archive:
+        note = archive.read("note.md").decode()
+        assert "## 章节" in note and "## 原文" in note
+        assert "## 评论观点" in note and "这条原评应该随笔记备份。" in note
+        subtitle = archive.read("subtitles/en.md").decode()
+        assert "课程用了文件指纹。" in subtitle and "示例译文（en）" in subtitle
+        assert "subtitles/en.md" in note
+    assert client.get(url + "/obsidian", headers={"X-Client-Id": "bob"}).status_code == 404

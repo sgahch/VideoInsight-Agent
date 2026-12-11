@@ -5,6 +5,7 @@ import csv
 from datetime import datetime, timedelta, timezone
 import io
 import json
+import math
 import re
 import tempfile
 from typing import Literal
@@ -35,8 +36,23 @@ class _WorkbookResponse(StreamingResponse):
             self.buffer.close()
 
 
+def comment_timestamp(value) -> float | None:
+    if value in (None, "", 0, "0"):
+        return None
+    try:
+        stamp = float(value)
+        if stamp >= 100_000_000_000:
+            stamp /= 1000
+        return stamp if math.isfinite(stamp) and stamp > 0 else None
+    except (ValueError, TypeError):
+        try:
+            date = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            return (date if date.tzinfo else date.replace(tzinfo=timezone.utc)).timestamp()
+        except (ValueError, OverflowError, OSError):
+            return None
+
+
 def readable_time(value):
-    from crawler_service.store import comment_timestamp
     timestamp = comment_timestamp(value)
     if timestamp is not None:
         try:

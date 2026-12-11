@@ -8,8 +8,8 @@
   <link rel="icon" type="image/svg+xml" href="/static/assets/favicon.svg" />
   <link rel="stylesheet" href="/static/styles.css?v=20261201-task-comments2" />
   <link rel="stylesheet" href="/static/queue.css?v=20261201-asr1" />
-  <link rel="stylesheet" href="/static/workspace.css?v=20261202-platform-cookies" />
-  <link rel="stylesheet" href="/static/study.css?v=20261203-study3" />
+  <link rel="stylesheet" href="/static/workspace.css?v=20261211-study-seek" />
+  <link rel="stylesheet" href="/static/study.css?v=20261211-study-seek" />
 </head>
 
 <body class="workspace-v2">
@@ -427,19 +427,23 @@
         </div>
 
         <details id="taskStudy" class="task-study" hidden>
-          <summary><span>学习资料</span></summary>
+          <summary id="studyToggle"><span>学习资料</span><span id="studyOverview" class="study-overview"></span></summary>
           <div class="study-workspace">
-            <nav class="study-nav" aria-label="学习资料类型">
-              <button type="button" data-study-view="chapters" aria-pressed="true">章节</button>
-              <button type="button" data-study-view="translation" aria-pressed="false">双语字幕</button>
-              <button type="button" data-study-view="map" aria-pressed="false">思维导图</button>
-              <button type="button" data-study-view="frames" aria-pressed="false">截图笔记</button>
-              <button type="button" data-study-view="comments" aria-pressed="false">评论观点</button>
-            </nav>
+            <div class="study-workspace-bar">
+              <div class="study-nav" role="tablist" aria-label="学习资料类型">
+                <button type="button" id="studyChaptersTab" role="tab" aria-controls="studyWorkspaceView" aria-selected="true" data-study-view="chapters">章节</button>
+                <button type="button" id="studyTranslationTab" role="tab" aria-controls="studyWorkspaceView" aria-selected="false" tabindex="-1" data-study-view="translation">双语字幕</button>
+                <button type="button" id="studyMapTab" role="tab" aria-controls="studyWorkspaceView" aria-selected="false" tabindex="-1" data-study-view="map">思维导图</button>
+                <button type="button" id="studyFramesTab" role="tab" aria-controls="studyWorkspaceView" aria-selected="false" tabindex="-1" data-study-view="frames">截图笔记</button>
+                <button type="button" id="studyCommentsTab" role="tab" aria-controls="studyWorkspaceView" aria-selected="false" tabindex="-1" data-study-view="comments">评论观点</button>
+              </div>
+              <a id="studyObsidian" class="download-link" download hidden>导出 Obsidian</a>
+            </div>
             <div class="study-workspace-main">
-              <div class="study-workspace-actions"><a id="studyObsidian" class="download-link" href="#">导出 Obsidian</a></div>
-              <p id="studyStatus" class="study-note" role="status"></p>
-              <div id="studySection"></div>
+              <div id="studyWorkspaceView" role="tabpanel" aria-labelledby="studyChaptersTab" tabindex="0">
+                <p id="studyStatus" class="study-note study-status" role="status"></p>
+                <div id="studySection"></div>
+              </div>
             </div>
           </div>
         </details>
@@ -743,10 +747,10 @@
   <script src="/static/resumable-upload.js?v=20261126-upload1"></script>
   <script src="/static/asr-settings.js?v=20261205-sensevoice"></script>
   <script src="/static/evidence.js?v=20261203-subtitles"></script>
-  <script src="/static/transcript.js?v=20261203-study3"></script>
-  <script src="/static/study.js?v=20261211-history"></script>
+  <script src="/static/transcript.js?v=20261211-study-seek"></script>
+  <script src="/static/study.js?v=20261211-study-seek"></script>
   <script src="/static/bilibili-batch.js?v=20261203-batch"></script>
-  <script src="/static/app.js?v=20261211-history"></script>
+  <script src="/static/app.js?v=20261211-study-seek"></script>
   <script src="/static/workspace.js?v=20261202-platform-cookies"></script>
 </body>
 

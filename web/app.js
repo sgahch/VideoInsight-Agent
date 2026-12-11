@@ -725,57 +725,86 @@
     const sourceKind = state.currentTask?.result?.media?.source_kind;
     const isImagePost = sourceKind === 'image_post';
     const hasTimestamps = state.currentTask?.result?.diagnostics?.asr_timestamps !== false;
-    const blocks = window.VideoTranscript.transcriptBlocks(text, segments, sourceKind, hasTimestamps);
-    const timed = blocks.some(block => block.start !== null);
+    const rows = window.VideoTranscript.readingParagraphs(text, segments, sourceKind, hasTimestamps);
+    const speakers = [...new Set(rows.map(row => row.speaker).filter(Boolean))];
+    const timed = rows.some(row => row.parts.some(part => Number.isFinite(part.start)));
+    const hasVideo = !els.mediaVideo.hidden;
+    const hasAudio = !els.mediaAudio.hidden;
+    const task = state.currentTask;
+    let source;
+    if (timed && !hasVideo && !task?.request?.use_mock) {
+      for (const url of [task?.result?.media?.source_url, task?.request?.url]) {
+        source = window.VideoStudy?.bilibiliTimeLink(url, 0) || window.VideoTranscript.youtubeTimeLink(url, 0);
+        if (source) break;
+      }
+    }
+    const playable = hasVideo || source || hasAudio;
+    const instruction = hasVideo ? '点原文定位视频' : source ? '点原文在原平台定位' : hasAudio ? '点原文定位音频' : '原片时间';
     const hint = document.querySelector('.transcript-toolbar-hint');
-    const hasMedia = !els.mediaVideo.hidden || !els.mediaAudio.hidden;
     hint.textContent = isImagePost
-      ? `${state.currentTask.result.media.image_count} 张图片 · 按原图顺序保留文字`
-      : timed ? `${blocks.length} 个片段 · ${hasMedia ? '点击时间定位播放' : '按原视频时间分段'}` : `${blocks.length} 个段落 · 当前转写未提供时间戳`;
-    blocks.forEach((block, index) => {
-      const item = document.createElement("article");
-      item.className = "transcript-segment";
-      item.dataset.paragraph = String(index);
-      if (block.start !== null) {
-        const time = document.createElement(hasMedia ? "button" : "span");
-        time.className = "transcript-time";
-        time.textContent = formatTranscriptTime(block.start);
-        time.title = `${formatTranscriptTime(block.start)} 至 ${formatTranscriptTime(block.end)}`;
-        if (hasMedia) {
-          time.type = "button";
-          time.dataset.seconds = String(block.start);
-          time.setAttribute('aria-label', `定位到 ${formatTranscriptTime(block.start)}`);
-          time.addEventListener("click", () => {
-            els.transcriptOutput.querySelectorAll('.is-current').forEach(node => node.classList.remove('is-current'));
-            item.classList.add('is-current');
-            seekTranscript(block.start);
-          });
-        }
+      ? [state.currentTask.result.media.image_count + ' 张图片', '按原图顺序'].join(' · ')
+      : [rows.length + ' 段', speakers.length ? speakers.length + ' 位讲话人' : '',
+         timed ? instruction : '无时间戳'].filter(Boolean).join(' · ');
 
-        const body = document.createElement("p");
-        body.className = "transcript-text";
-        body.textContent = block.text;
-        item.append(time, body);
+    function cueElement(label, start, isTime = false) {
+      const interactive = playable && Number.isFinite(start);
+      const tag = interactive && source ? 'a' : interactive && isTime ? 'button' : 'span';
+      const cue = document.createElement(tag);
+      cue.textContent = label;
+      if (isTime) cue.className = 'transcript-time';
+      if (!interactive) return cue;
+      cue.classList.add('transcript-cue');
+      cue.dataset.seconds = String(start);
+      const time = formatTranscriptTime(start, true);
+      const actionLabel = (source ? '在原平台定位到 ' : isTime ? '从 ' : '定位到 ') + time
+        + (isTime && !source ? ' 播放' : '');
+      cue.title = actionLabel;
+      cue.setAttribute('aria-label', isTime ? actionLabel : label + '，' + actionLabel);
+      if (source) {
+        const url = new URL(source);
+        url.searchParams.set('t', Math.floor(start));
+        cue.href = url.href;
+        cue.target = '_blank';
+        cue.rel = 'noopener noreferrer';
+      } else if (isTime) {
+        cue.type = 'button';
       } else {
-        if (isImagePost) {
-          item.classList.add('transcript-segment-image');
-        } else {
-          item.classList.add('transcript-segment-plain');
-          const number = document.createElement('span');
-          number.className = 'transcript-paragraph-number';
-          number.textContent = String(index + 1).padStart(2, '0');
-          number.setAttribute('aria-hidden', 'true');
-          item.append(number);
+        cue.tabIndex = 0;
+        cue.setAttribute('role', 'button');
+      }
+      return cue;
+    }
+
+    for (const row of rows) {
+      const item = document.createElement('article');
+      item.className = isImagePost ? 'transcript-segment transcript-segment-image' : 'transcript-segment';
+      if (row.speaker || row.start !== null) {
+        const meta = document.createElement('header');
+        meta.className = 'transcript-meta';
+        if (row.speaker) {
+          const speaker = document.createElement('strong');
+          speaker.className = 'transcript-speaker';
+          speaker.dataset.tone = String(speakers.indexOf(row.speaker) % 4);
+          speaker.textContent = /^\d+$/.test(row.speaker) ? '讲话人 ' + row.speaker : row.speaker;
+          meta.append(speaker);
         }
-        const body = document.createElement('p');
-        body.className = 'transcript-text';
-        body.textContent = block.text;
-        item.append(body);
+        if (row.start !== null) {
+          meta.append(cueElement(formatTranscriptTime(row.start), row.start, true));
+        }
+        item.append(meta);
       }
-      if (item.textContent || item.children.length) {
-        fragment.appendChild(item);
+      const body = document.createElement('p');
+      body.className = 'transcript-text';
+      for (const part of row.parts) {
+        const cue = cueElement(part.text, part.start);
+        cue.dataset.paragraph = String(part.source);
+        cue.dataset.offset = String(part.offset);
+        if (part.join) body.append(part.join);
+        body.append(cue);
       }
-    });
+      item.append(body);
+      fragment.append(item);
+    }
     els.transcriptOutput.appendChild(fragment);
   }
 
@@ -787,60 +816,108 @@
     return parts[0] || 0;
   }
 
-  function formatTranscriptTime(value) {
-    const seconds = Math.max(0, Math.floor(parseTranscriptTime(value)));
+  function formatTranscriptTime(value, precise = false) {
+    const parsed = Math.max(0, parseTranscriptTime(value));
+    const milliseconds = precise ? Math.round(parsed * 1000) : 0;
+    const seconds = Math.floor(precise ? milliseconds / 1000 : parsed);
     const hours = Math.floor(seconds / 3600);
     const minutes = Math.floor((seconds % 3600) / 60);
     const remainder = seconds % 60;
-    return hours ? `${hours}:${String(minutes).padStart(2, "0")}:${String(remainder).padStart(2, "0")}` : `${minutes}:${String(remainder).padStart(2, "0")}`;
+    const time = hours ? `${hours}:${String(minutes).padStart(2, "0")}:${String(remainder).padStart(2, "0")}` : `${minutes}:${String(remainder).padStart(2, "0")}`;
+    const fraction = milliseconds % 1000;
+    return fraction ? time + "." + String(fraction).padStart(3, "0") : time;
   }
 
-  function seekTranscript(seconds) {
+  function seekTranscript(seconds, { play = true, reveal = false } = {}) {
     const media = els.mediaVideo.hidden ? els.mediaAudio : els.mediaVideo;
     if (!media.hidden && Number.isFinite(seconds)) {
       media.currentTime = Number.isFinite(media.duration) ? Math.min(seconds, media.duration) : seconds;
-      media.play().catch(() => {});
+      if (play) media.play().catch(() => {});
+      if (reveal) media.scrollIntoView({ block: 'nearest' });
     }
   }
 
-  function jumpToStudySource({ paragraph, offset, anchor_text: anchorText, start, query, play }) {
+  function bindTranscriptCues() {
+    const output = els.transcriptOutput;
+    output.addEventListener('click', (event) => {
+      const cue = event.target.closest('.transcript-cue');
+      if (!cue) return;
+      const isTime = cue.classList.contains('transcript-time');
+      const selection = window.getSelection();
+      if (!isTime && event.detail && selection && !selection.isCollapsed && output.contains(selection.anchorNode)) {
+        event.preventDefault();
+        return;
+      }
+      output.querySelector('.transcript-cue.is-selected')?.classList.remove('is-selected');
+      output.querySelectorAll('.is-current').forEach(row => row.classList.remove('is-current'));
+      cue.classList.add('is-selected');
+      cue.closest('.transcript-segment')?.classList.add('is-current');
+      if (cue.tagName !== 'A') seekTranscript(Number(cue.dataset.seconds), { play: isTime, reveal: !isTime });
+    });
+    output.addEventListener('keydown', (event) => {
+      const cue = event.target.closest('.transcript-cue[role="button"]');
+      if (cue && (event.key === 'Enter' || event.key === ' ')) {
+        event.preventDefault();
+        if (!event.repeat) cue.click();
+      }
+    });
+  }
+
+  function jumpToStudySource({ paragraph, offset, anchor_text: anchorText, start, query, play, fromStudy }) {
     document.getElementById("readerReadingTab")?.click();
     document.querySelector('.tab-btn[data-target="transcriptOutput"]')?.click();
-    let item = Number.isInteger(paragraph)
-      ? els.transcriptOutput.querySelector('[data-paragraph="' + paragraph + '"]')
-      : null;
-    if (query) {
-      const needle = query.toLocaleLowerCase();
-      if (!item?.textContent.toLocaleLowerCase().includes(needle)) {
-        item = [...els.transcriptOutput.querySelectorAll(".transcript-segment")]
-          .find((row) => row.textContent.toLocaleLowerCase().includes(needle));
-      }
-    }
-    els.transcriptOutput.querySelectorAll(".study-current-phrase").forEach((mark) => {
-      const body = mark.parentNode;
+    const output = els.transcriptOutput;
+    output.querySelector('.transcript-cue.is-selected')?.classList.remove('is-selected');
+    output.querySelector('.study-source-return')?.remove();
+    output.querySelectorAll('.study-current-phrase').forEach(mark => {
+      const parent = mark.parentNode;
       mark.replaceWith(mark.textContent);
-      body.normalize();
+      parent.normalize();
     });
-    els.transcriptOutput.querySelectorAll(".is-current").forEach((row) => row.classList.remove("is-current"));
-    if (item) {
-      item.classList.add("is-current");
-      const body = item.querySelector(".transcript-text");
-      let target = item;
-      if (Number.isInteger(offset) && anchorText && body?.firstChild?.nodeType === 3) {
-        const text = body.textContent;
-        const at = Array.from(text).slice(0, offset).join("").length;
-        const found = text.startsWith(anchorText, at) ? at : text.indexOf(anchorText);
-        if (found >= 0) {
+    output.querySelectorAll('.is-current').forEach(row => row.classList.remove('is-current'));
+    const pieces = Number.isInteger(paragraph)
+      ? [...output.querySelectorAll('[data-paragraph="' + paragraph + '"]')] : [];
+    let target = pieces[0];
+    if (Number.isInteger(offset) && pieces.length && anchorText) {
+      const result = state.currentTask?.result;
+      const original = window.VideoTranscript.transcriptBlocks(result.transcript, result.segments,
+        result.media?.source_kind, result.diagnostics?.asr_timestamps !== false)[paragraph]?.text || '';
+      const at = Array.from(original).slice(0, offset).join('').length;
+      for (const piece of pieces) {
+        const relative = at - Number(piece.dataset.offset);
+        if (relative < 0 || relative >= piece.textContent.length) continue;
+        target = piece;
+        const length = Math.min(anchorText.length, piece.textContent.length - relative);
+        if (piece.textContent.slice(relative, relative + length) === anchorText.slice(0, length)) {
           const range = document.createRange();
-          range.setStart(body.firstChild, found);
-          range.setEnd(body.firstChild, found + anchorText.length);
-          const mark = document.createElement("mark");
-          mark.className = "study-current-phrase";
+          range.setStart(piece.firstChild, relative);
+          range.setEnd(piece.firstChild, relative + length);
+          const mark = document.createElement('mark');
+          mark.className = 'study-current-phrase';
           range.surroundContents(mark);
           target = mark;
         }
+        break;
       }
-      target.scrollIntoView({ block: "center" });
+    }
+    if (query) {
+      const needle = query.toLocaleLowerCase();
+      const matches = node => node.textContent.toLocaleLowerCase().includes(needle);
+      target = pieces.find(matches) || [...output.querySelectorAll('.transcript-text')].find(matches) || target;
+    }
+    if (target) {
+      const article = target.closest('.transcript-segment');
+      article?.classList.add('is-current');
+      if (fromStudy && article) {
+        const back = document.createElement('button');
+        back.type = 'button';
+        back.className = 'mini-btn study-source-return';
+        back.textContent = '返回学习资料';
+        back.addEventListener('click', () => studyView?.focus());
+        article.prepend(back);
+        back.focus({ preventScroll: true });
+      }
+      target.scrollIntoView({block: 'center'});
     }
     if (play && Number.isFinite(start)) seekTranscript(start);
   }
@@ -2984,6 +3061,7 @@
   }
 
   function bindEvents() {
+    bindTranscriptCues();
     els.uploadForm.addEventListener("submit", submitUpload);
     els.uploadPause.addEventListener("click", () => uploadClient?.pause());
     els.uploadCancel.addEventListener("click", async () => {
@@ -3091,7 +3169,8 @@
     setIdentityControls(false);
     bindEvents();
     studyView = window.VideoStudy?.mount({
-      document, request: fetchJson, jump: jumpToStudySource,
+      document, request: fetchJson, copy: copyToClipboard,
+      jump: (row) => jumpToStudySource({ ...row, fromStudy: true }),
       openComments() {
         document.getElementById("readerReadingTab")?.click();
         document.querySelector('.tab-btn[data-target="commentsOutput"]')?.click();

@@ -35,6 +35,13 @@
     return nodes;
   }
 
+  function chapterMap(guide) {
+    return guide.map((chapter) => {
+      const detail = chapter.summary || chapter.excerpt;
+      return { text: chapter.title, anchor: chapter, children: detail ? [{ text: detail, children: [] }] : [] };
+    });
+  }
+
   function frameSeconds(timestamp) {
     const parts = timestamp.trim().split(":");
     if (parts.length > 3 || !parts.every((part, index) => (
@@ -108,14 +115,21 @@
     return markmapLoad;
   }
 
-  function mapMarkdown(title, nodes) {
+  function mapMarkdown(title, nodes, { sourceLinks = false, labelLimit = Infinity } = {}) {
     const entities = { "&": "&amp;", "<": "&lt;", ">": "&gt;" };
-    const escaped = (text) => text.replace(/[\\&<>"'`*_{}\[\]()#+.!|~\-]/g,
-      (character) => entities[character] || "\\" + character);
+    const escaped = (text) => {
+      const characters = Array.from(text);
+      const label = characters.length > labelLimit ? characters.slice(0, labelLimit).join("") + "…" : text;
+      return label.replace(/[\\&<>"'`*_{}\[\]()#+.!|~\-]/g,
+        (character) => entities[character] || "\\" + character);
+    };
     const lines = ["# " + escaped(title)];
     const addNodes = (items, indent) => {
       for (const node of items) {
-        lines.push(indent + "- " + escaped(node.text));
+        const label = escaped(node.text);
+        const id = node.anchor?.id;
+        const body = sourceLinks && Number.isSafeInteger(id) && id > 0 ? "[" + label + "](#study-source-" + id + ")" : label;
+        lines.push(indent + "- " + body);
         addNodes(node.children, indent + "  ");
       }
     };
@@ -123,11 +137,13 @@
     return lines.join("\n");
   }
 
-  function mount({ document, request, jump, openComments }) {
+  function mount({ document, request, jump, copy, openComments }) {
     const panel = document.getElementById("taskStudy");
     const deck = document.getElementById("studySection");
     const status = document.getElementById("studyStatus");
     const exportLink = document.getElementById("studyObsidian");
+    const workspace = document.getElementById("studyWorkspaceView");
+    const overview = document.getElementById("studyOverview");
     const tabs = Array.from(panel.querySelectorAll("[data-study-view]"));
     let scope = null;
     let active = "chapters";
@@ -145,6 +161,22 @@
       button.disabled = disabled;
       button.addEventListener("click", onClick);
       return button;
+    }
+
+    function controls(...children) {
+      const row = element("div", null, "study-controls");
+      row.append(...children);
+      return row;
+    }
+
+    function heading(title, detail, ...actions) {
+      const header = element("header", null, "study-view-heading");
+      const copy = element("div");
+      copy.append(element("h3", title));
+      if (detail) copy.append(element("p", detail, "study-view-detail"));
+      header.append(copy);
+      if (actions.length) header.append(controls(...actions));
+      deck.append(header);
     }
 
     function stamp(seconds) {
@@ -167,7 +199,7 @@
 
     function timelineLink(row) {
       if (!Number.isFinite(row.start)) {
-        return action("片段 " + row.id, () => jump({ ...row, play: false }));
+        return action("片段 " + row.id, () => jumpToSource(row));
       }
       const media = scope.task.result.media;
       const url = media?.source_kind === "bilibili_subtitle" && bilibiliTimeLink(media.source_url, row.start);
@@ -175,39 +207,55 @@
         const link = externalLink(stamp(row.start), url, "study-stamp");
         link.setAttribute("aria-label", "在 B 站从 " + stamp(row.start) + " 播放");
         link.title = "在 B 站播放此时间点";
-        link.addEventListener("click", () => jump({ ...row, play: false }));
+        link.addEventListener("click", () => jumpToSource(row));
         return link;
       }
-      const button = action(stamp(row.start), () => jump({ ...row, play: true }));
+      const button = action(stamp(row.start), () => jumpToSource(row, true));
       button.classList.add("study-stamp");
       return button;
     }
 
-    function api(current, path, body) {
-      const options = { signal: current.controller.signal };
-      if (body !== undefined) Object.assign(options, {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
-      });
-      return request(current.url + path, options, body === undefined ? 20000 : 130000);
+    function jumpToSource(row, play = false) {
+      if (deck.contains(document.activeElement)) scope.sourceTrigger = document.activeElement;
+      const anchor = row.anchor_text || row.text?.slice(0, 60);
+      jump({ ...row, anchor_text: anchor, play });
     }
 
-    async function run(key, message, load, apply) {
+    function api(current, path, body, method = body === undefined ? "GET" : "POST") {
+      const options = { signal: current.controller.signal, method };
+      if (body !== undefined) Object.assign(options, {
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+      });
+      return request(current.url + path, options, method === "POST" ? 130000 : 20000);
+    }
+
+    function setMessage(current, view, text, error = false) {
+      current.messages.set(view, { text, error });
+      if (current === scope && (active === view || view === "load")) updateStatus();
+    }
+
+    function updateStatus() {
+      const message = scope?.messages.get(scope.data ? active : "load");
+      status.textContent = message?.text || "";
+      status.classList.toggle("is-error", !!message?.error);
+    }
+
+    async function run(key, message, load, apply, view = key) {
       const current = scope;
       if (!current || current.busy.has(key)) return;
       current.busy.add(key);
-      status.textContent = message;
-      render();
+      setMessage(current, view, message);
+      if (active === view || view === "load") render();
       try {
         const value = await load(current);
         if (scope === current) {
-          apply(current, value);
-          status.textContent = value?.warning || "";
+          setMessage(current, view, apply(current, value) || value?.warning || "");
         }
       } catch (error) {
-        if (scope === current) status.textContent = error.message;
+        if (scope === current) setMessage(current, view, error.message, true);
       } finally {
         current.busy.delete(key);
-        if (scope === current) render();
+        if (scope === current && (active === view || view === "load")) render();
       }
     }
 
@@ -223,32 +271,39 @@
 
     function generate(key, message, path, body) {
       return run(key, message, (current) => api(current, path, body),
-        (current, response) => Object.assign(current.data, response));
+        (current, response) => { Object.assign(current.data, response); });
     }
 
     function renderChapters(current) {
-      if (!current.data.can_chapter) {
-        deck.append(element("p", "这份任务没有可用的原文。"));
+      const { chapter_guide: guide, chapter_kind: kind, has_timeline: timed } = current.data;
+      if (!guide.length) {
+        heading("章节", "这份任务没有可整理的原文。");
         return;
       }
-      if (!current.data.has_timeline) {
-        deck.append(element("p", "这份任务的章节可以定位到原文片段。", "study-note"));
-      }
-      if (!current.data.chapters.length) {
-        const label = current.data.has_timeline ? "生成时间章节" : "生成原文章节";
-        deck.append(action(label, () => generate("chapters", "正在整理章节…", "/chapters", {}),
-          current.busy.has("chapters")));
-        return;
-      }
+      const detail = { source: "按原文顺序分段", ai: "AI 整理", sample: "示例章节" }[kind];
+      const generateButton = action("生成 AI 章节",
+        () => generate("chapters", "正在整理 AI 章节…", "/chapters", {}), current.busy.has("chapters"));
+      const title = kind === "source" ? "原文目录" : "章节目录";
+      heading(title, detail + " · " + guide.length + " 节" + (timed ? " · 可查看时间范围" : ""),
+        ...(!current.data.mock && kind === "source" ? [generateButton] : []));
       const list = element("ol", null, "study-list study-chapters");
-      for (const chapter of current.data.chapters) {
+      for (const chapter of guide) {
         const row = element("li");
-        const copy = element("div");
-        const title = action(chapter.title, () => jump({ ...chapter, play: false }));
-        title.className = "study-chapter-title";
-        copy.append(title);
-        if (chapter.summary) copy.append(element("p", chapter.summary));
-        row.append(timelineLink(chapter), copy);
+        const index = element("div", null, "study-chapter-location");
+        if (Number.isFinite(chapter.start)) {
+          index.append(timelineLink(chapter));
+          if (chapter.range_end > chapter.start) index.append(element("span", "– " + stamp(chapter.range_end)));
+        } else {
+          index.append(element("span", "片段 " + chapter.id + (chapter.last_id === chapter.id ? "" : "–" + chapter.last_id)));
+        }
+        const content = element("div");
+        const label = action(chapter.title, () => jumpToSource(chapter));
+        label.className = "study-chapter-title";
+        label.setAttribute("aria-label", "定位原文 · " + chapter.title);
+        content.append(label);
+        if (chapter.summary) content.append(element("p", chapter.summary));
+        if (chapter.excerpt) content.append(element("p", chapter.excerpt, "study-excerpt"));
+        row.append(index, content);
         list.append(row);
       }
       deck.append(list);
@@ -261,128 +316,313 @@
         video.controls = true;
         video.preload = "metadata";
         video.addEventListener("error", () => {
-          if (scope === current && active === "frames") status.textContent = "视频预览加载失败。也可以直接输入时间截帧。";
+          setMessage(current, "frames", "视频预览加载失败。可以尝试按时间截帧。", true);
         });
         current.frameVideo = video;
+      }
+      if (!current.framePreview) {
+        current.framePreview = true;
         render();
       }
       if (Number.isFinite(start)) {
         const video = current.frameVideo;
         if (video.readyState >= 1) video.currentTime = start;
-        else video.addEventListener("loadedmetadata", () => { video.currentTime = start; }, { once: true });
+        else video.onloadedmetadata = () => { video.currentTime = start; };
         video.scrollIntoView({ block: "nearest" });
       }
     }
 
-    function renderFrames(current) {
-      const { can_capture: canCapture, frames } = current.data;
-      if (canCapture) {
-        if (Number.isFinite(current.data.duration) && current.data.duration > 0) {
-          deck.append(element("p", "视频时长 " + stamp(current.data.duration), "study-note"));
-        }
-        if (current.frameVideo) deck.append(current.frameVideo);
-        else deck.append(action("预览视频", () => openFrameVideo(current)));
-        const form = element("form", null, "study-controls");
-        const label = element("label", "截图时间");
-        const input = element("input", null, "form-input");
-        input.type = "text";
-        input.placeholder = "例如 01:23.5";
-        input.value = current.captureTime;
-        input.required = true;
-        input.addEventListener("input", () => { current.captureTime = input.value; });
-        label.append(input);
-        const submit = element("button", "附上截图", "mini-btn");
-        submit.type = "submit";
-        submit.disabled = current.busy.has("frame");
-        form.append(label, submit);
-        if (current.frameVideo) {
-          form.append(action("截取当前画面", () => {
-            const video = current.frameVideo;
-            if (video.readyState < 1) {
-              status.textContent = "视频还在加载。";
-              return;
-            }
-            current.captureTime = stamp(video.currentTime);
-            void generate("frame", "正在截取视频画面…", "/frames", { seconds: video.currentTime });
-          }, current.busy.has("frame")));
-        }
-        form.addEventListener("submit", (event) => {
-          event.preventDefault();
-          const seconds = frameSeconds(input.value);
-          if (seconds === null) {
-            status.textContent = "请输入有效的时间，格式如 01:23.5。";
-            return;
-          }
-          void generate("frame", "正在截取视频画面…", "/frames", { seconds });
-        });
-        deck.append(form);
-      } else {
-        deck.append(element("p", "这份任务没有可截帧的视频来源。"));
-      }
-      const gallery = element("div", null, "study-frames");
-      for (const row of frames) {
-        const figure = element("figure");
-        const image = element("img");
-        image.src = row.url;
-        image.alt = stamp(row.start) + " 的视频截图";
-        image.loading = "lazy";
-        const caption = element("figcaption", row.text);
-        caption.prepend(action(stamp(row.start), () => openFrameVideo(current, row.start), !canCapture));
-        figure.append(image, caption);
-        gallery.append(figure);
-      }
-      if (frames.length) deck.append(gallery);
+    function changeFrame(path, method, body, message, apply) {
+      return run("frame", message, (current) => api(current, path, body, method), (current, response) => {
+        current.data.frames = response.frames;
+        return apply(current);
+      }, "frames");
     }
 
-    function renderMap(current) {
-      const nodes = mindMapTree(current.task.result.output);
-      if (!nodes.length || current.task.request?.mode === "transcript") {
-        deck.append(element("p", "生成含标题或列表的总结后即可展开导图。"));
+    function capture(current, seconds) {
+      const duration = current.data.duration;
+      if (!Number.isFinite(seconds) || seconds < 0 || seconds > 1_000_000 || (duration > 0 && seconds >= duration)) {
+        setMessage(current, "frames", "请输入视频范围内的截图时间，例如 01:23.5 或 83.5 秒。", true);
         return;
       }
-      const title = current.task.result.title || current.task.result.media?.title || "视频内容";
-      const map = element("markmap-view", null, "study-markmap");
-      map.setAttribute("toolbar", "");
-      map.setAttribute("theme", "cards");
-      const source = element("script", mapMarkdown(title.replace(/\s+/g, " "), nodes));
-      source.type = "text/markdown";
-      map.append(source);
-      const loading = element("p", "正在加载思维导图…", "study-note");
-      deck.append(loading, map);
-      loadMarkmap(document).then(() => loading.remove(), () => {
-        if (!map.isConnected) return;
-        map.remove();
-        loading.replaceWith(action("思维导图加载失败，点击重试", render));
+      const note = current.captureNote.trim();
+      if (current.data.frames.some((row) => Math.round(row.start * 1000) === Math.round(seconds * 1000))) {
+        setMessage(current, "frames", "这个时间已有截图，可以在下方编辑笔记。");
+        return;
+      }
+      const body = note ? { seconds, note } : { seconds };
+      void changeFrame("/frames", "POST", body, "正在截取视频画面…", (saved) => {
+        saved.captureNote = "";
+        return "截图已保存 · " + stamp(seconds);
       });
     }
 
-    function loadTranslation(page = 1, submit = false) {
-      if (!scope?.data?.has_text) return;
-      const language = scope.language;
-      return run("translation", submit ? "正在翻译该页…" : "正在读取字幕…", async (current) => {
-        if (!submit) return api(current, "/translation?" + new URLSearchParams({ language, page }));
-        current.stopTranslation = false;
-        let previous = current.translation?.remaining ?? Infinity;
-        while (true) {
-          const batch = await api(current, "/translation", { language, page });
-          if (scope !== current || current.stopTranslation || !batch.remaining || batch.warning || batch.remaining >= previous) {
-            return batch;
-          }
-          current.translation = batch;
-          previous = batch.remaining;
-          status.textContent = "已译 " + (batch.rows.length - batch.remaining) + " / " + batch.rows.length + " 段…";
-          render();
+    function noteInput(value, update, name) {
+      const field = element("textarea", null, "form-textarea study-note-input");
+      field.value = value;
+      field.rows = 2;
+      field.maxLength = 1200;
+      field.setAttribute("aria-label", name);
+      field.addEventListener("input", () => { update(field.value); });
+      return field;
+    }
+
+    function frameCard(current, row) {
+      const card = element("figure");
+      card.dataset.frameId = row.id;
+      const image = element("img");
+      image.src = row.url;
+      image.alt = stamp(row.start) + " 的视频截图";
+      image.loading = "lazy";
+      const imageLink = externalLink("查看原图", row.url, "study-frame-img");
+      imageLink.replaceChildren(image);
+      const caption = element("figcaption");
+      const captionHead = controls(element("strong", stamp(row.start)));
+      const busy = current.busy.has("frame");
+      if (Number.isInteger(row.paragraph)) captionHead.append(action("定位原文", () => jumpToSource(row)));
+      if (current.data.can_capture) captionHead.append(action("回到画面", () => openFrameVideo(current, row.start)));
+      caption.append(captionHead);
+      if (row.text) caption.append(element("p", row.text, "study-excerpt"));
+      const path = "/frames/" + encodeURIComponent(row.id);
+      if (current.frameEditor?.id === row.id) {
+        const form = element("form", null, "study-frame-editor");
+        const field = noteInput(current.frameEditor.note, (note) => { current.frameEditor.note = note; }, "编辑截图笔记");
+        const save = element("button", "保存笔记", "mini-btn study-primary");
+        save.type = "submit";
+        field.disabled = save.disabled = busy;
+        form.append(field, controls(save, action("取消", () => { current.frameEditor = null; render(); }, busy)));
+        form.addEventListener("submit", (event) => {
+          event.preventDefault();
+          void changeFrame(path, "PATCH", { note: field.value }, "正在保存笔记…", () => {
+            current.frameEditor = null;
+            return "笔记已保存。";
+          });
+        });
+        caption.append(form);
+      } else {
+        if (row.note) caption.append(element("p", row.note, "study-frame-note"));
+        if (current.confirmFrame === row.id) {
+          const cancel = action("取消", () => { current.confirmFrame = null; render(); }, busy);
+          cancel.dataset.studyDeleteCancel = "";
+          caption.append(controls(element("span", "删除这张截图和笔记？"),
+            action("确认删除", () => changeFrame(path, "DELETE", undefined, "正在删除截图…", () => {
+              current.confirmFrame = null;
+              return "截图已删除。";
+            }), busy),
+            cancel));
+        } else {
+          caption.append(controls(
+            action(row.note ? "编辑笔记" : "添加笔记", () => {
+              current.confirmFrame = null;
+              current.frameEditor = { id: row.id, note: row.note || "" };
+              render();
+              deck.querySelector(".study-frame-editor textarea")?.focus();
+            }, busy),
+            action("删除截图", () => {
+              current.frameEditor = null;
+              current.confirmFrame = row.id;
+              render();
+              deck.querySelector("[data-study-delete-cancel]")?.focus();
+            }, busy)));
         }
-      },
-      (current, data) => { current.translation = data; });
+      }
+      card.append(imageLink, caption);
+      return card;
+    }
+
+    function renderFrames(current) {
+      const { can_capture: canCapture, frames, frame_limit: limit, duration } = current.data;
+      const busy = current.busy.has("frame");
+      const full = frames.length >= limit;
+      const length = Number.isFinite(duration) && duration > 0 ? " · 视频时长 " + stamp(duration) : "";
+      const detail = canCapture ? "已保存 " + frames.length + " / " + limit + " 张" + length
+        : "这份任务没有可截帧的视频。";
+      heading("截图笔记", detail);
+      if (canCapture) {
+        if (current.framePreview) deck.append(current.frameVideo);
+        const form = element("form", null, "study-capture");
+        const row = controls();
+        const label = element("label", "截图时间");
+        const input = element("input", null, "form-input");
+        input.type = "text";
+        input.placeholder = "01:23.5 或 83.5";
+        input.value = current.captureTime;
+        input.required = true;
+        input.disabled = busy || full;
+        input.addEventListener("input", () => { current.captureTime = input.value; });
+        label.append(input);
+        const submit = element("button", "保存截图", "mini-btn study-primary");
+        submit.type = "submit";
+        submit.disabled = busy || full;
+        row.append(label, submit);
+        if (current.framePreview) {
+          row.append(action("截取当前画面", () => {
+            const video = current.frameVideo;
+            if (video.readyState < 1) {
+              setMessage(current, "frames", "视频还在加载。");
+              return;
+            }
+            current.captureTime = stamp(video.currentTime);
+            capture(current, video.currentTime);
+          }, busy || full));
+          row.append(action("收起预览", () => {
+            current.frameVideo.pause();
+            current.framePreview = false;
+            render();
+          }));
+        } else {
+          row.append(action("预览视频", () => openFrameVideo(current)));
+        }
+        const note = noteInput(current.captureNote, (text) => { current.captureNote = text; }, "截图笔记（可选）");
+        note.placeholder = "写下这帧值得记住的内容（可选）";
+        note.disabled = busy || full;
+        form.append(row, note);
+        form.addEventListener("submit", (event) => {
+          event.preventDefault();
+          capture(current, frameSeconds(input.value));
+        });
+        deck.append(form);
+        if (full) deck.append(element("p", "已达截图上限。删除一张后可以继续保存。", "study-note"));
+      }
+      if (frames.length) {
+        const gallery = element("div", null, "study-frames");
+        gallery.append(...frames.map((row) => frameCard(current, row)));
+        deck.append(gallery);
+      }
+    }
+
+    function toggleControls(label, values, chosen, select) {
+      const group = controls();
+      group.setAttribute("role", "group");
+      group.setAttribute("aria-label", label);
+      for (const [key, text] of values) {
+        const button = action(text, () => select(key));
+        button.setAttribute("aria-pressed", String(key === chosen));
+        group.append(button);
+      }
+      return group;
+    }
+
+    function renderOutline(nodes) {
+      const list = element("ul", null, "study-map-outline");
+      for (const node of nodes) {
+        const row = element("li");
+        if (node.children.length) {
+          const branch = element("details");
+          branch.open = true;
+          branch.append(element("summary", node.text));
+          if (node.anchor) branch.append(action("定位原文", () => jumpToSource(node.anchor)));
+          branch.append(renderOutline(node.children));
+          row.append(branch);
+        } else {
+          row.append(element("span", node.text));
+          if (node.anchor) row.append(action("定位原文", () => jumpToSource(node.anchor)));
+        }
+        list.append(row);
+      }
+      return list;
+    }
+
+    function renderMap(current) {
+      const summary = current.task.result.mode === "transcript" ? [] : mindMapTree(current.task.result.output);
+      const chapters = chapterMap(current.data.chapter_guide);
+      const source = current.mapSource || (chapters.length ? "chapters" : "summary");
+      const nodes = source === "chapters" ? chapters : summary;
+      if (!nodes.length) {
+        heading("思维导图", "这份任务没有原文目录或可展开的总结结构。");
+        return;
+      }
+      const title = current.task.result.title || current.task.result.media?.title || "视频内容";
+      const mode = current.mapMode;
+      const name = title.replace(/\s+/g, " ");
+      const detail = source === "chapters"
+        ? (mode === "outline" ? "展开节点可定位到对应原文。" : "点击章节节点可以定位原文。") : "";
+      heading("思维导图", detail,
+        action("复制 Markdown", async () => {
+          try {
+            await copy(mapMarkdown(name, nodes));
+            setMessage(current, "map", "大纲已复制。");
+          } catch (error) {
+            setMessage(current, "map", error.message, true);
+          }
+        }));
+      const toolbar = element("div", null, "study-map-controls");
+      if (chapters.length && summary.length) {
+        toolbar.append(toggleControls("导图内容", [["chapters", "原文目录"], ["summary", "分析总结"]],
+          source, (value) => { current.mapSource = value; render(); }));
+      }
+      toolbar.append(toggleControls("导图显示", [["chart", "图形"], ["outline", "大纲"]], mode, (value) => {
+        current.mapMode = value;
+        setMessage(current, "map", "");
+        render();
+      }));
+      deck.append(toolbar);
+      if (mode === "outline") {
+        deck.append(renderOutline(nodes));
+        return;
+      }
+      const map = element("markmap-view", null, "study-markmap");
+      map.setAttribute("toolbar", "");
+      map.setAttribute("theme", "cards");
+      const sourceLinks = source === "chapters";
+      if (sourceLinks) {
+        map.tabIndex = 0;
+        const locations = new Map(chapters.map((chapter) => ["#study-source-" + chapter.anchor.id, chapter.anchor]));
+        map.addEventListener("click", (event) => {
+          const link = event.composedPath().find((item) => locations.has(item.getAttribute?.("href")));
+          if (!link) return;
+          event.preventDefault();
+          jumpToSource(locations.get(link.getAttribute("href")));
+        }, true);
+      }
+      const input = element("script", mapMarkdown(name, nodes, { sourceLinks, labelLimit: 42 }));
+      input.type = "text/markdown";
+      map.append(input);
+      const loading = element("p", "正在加载思维导图…", "study-note");
+      deck.append(loading, map);
+      loadMarkmap(document).then(() => loading.remove(), () => {
+        if (scope !== current || !map.isConnected) return;
+        current.mapMode = "outline";
+        setMessage(current, "map", "图形暂时无法加载，已打开文字大纲。", true);
+        render();
+      });
+    }
+
+    function loadTranslation(page = 1, mode = "read") {
+      const taskScope = scope;
+      if (!taskScope?.data?.has_text || taskScope.busy.has("translation")) return;
+      const language = taskScope.language;
+      taskScope.translating = mode !== "read";
+      taskScope.stopTranslation = false;
+      return run("translation", mode === "read" ? "正在读取字幕…" : "正在翻译，已完成的片段会逐批保存…", async (current) => {
+        if (mode === "read") return api(current, "/translation?" + new URLSearchParams({ language, page }));
+        let target = mode === "all" ? current.translation.progress.next_page : page;
+        let previous = current.translation.progress.translated;
+        let batch = current.translation;
+        while (target && scope === current && !current.stopTranslation) {
+          batch = await api(current, "/translation", { language, page: target });
+          if (scope !== current) return batch;
+          current.translation = batch;
+          if (batch.warning || (batch.remaining && batch.progress.translated <= previous)) break;
+          previous = batch.progress.translated;
+          target = batch.remaining ? batch.page : (mode === "all" ? batch.progress.next_page : null);
+          if (active === "translation" && target) render();
+        }
+        return batch;
+      }, (current, data) => {
+        current.translation = data;
+        if (current.stopTranslation && data.progress.next_page) return "已暂停。下次从未完成的片段继续。";
+        if (mode !== "read" && !data.progress.next_page) return "全文翻译已保存。";
+      }).finally(() => {
+        taskScope.translating = false;
+      });
     }
 
     function renderTranslation(current) {
       if (!current.data.has_text) {
-        deck.append(element("p", "这份任务没有可翻译的原文。"));
+        heading("双语字幕", "这份任务没有可翻译的原文。");
         return;
       }
-      const controls = element("div", null, "study-controls");
       const language = element("select", null, "form-select");
       language.setAttribute("aria-label", "翻译目标语言");
       for (const [value, name] of [["en", "英语"], ["zh", "简体中文"]]) {
@@ -398,82 +638,138 @@
         current.translation = null;
         void loadTranslation();
       });
-      controls.append(language);
       const batch = current.translation;
+      const toolbar = controls(language);
       if (!batch) {
-        if (!busy) controls.append(action("读取原文", () => loadTranslation()));
-        deck.append(controls);
+        if (!busy) toolbar.append(action("读取原文", () => loadTranslation()));
+        heading("双语字幕", "");
+        deck.append(toolbar);
         return;
       }
-      if (batch.remaining) {
-        const label = batch.remaining === batch.rows.length ? "翻译本页" : "继续翻译（" + batch.remaining + " 段）";
-        controls.append(action(label, () => loadTranslation(batch.page, true), busy));
+      const { translated, total, next_page: nextPage, timed } = batch.progress;
+      heading("双语字幕", "全篇已译 " + translated + " / " + total + " 段" + (timed ? "" : " · 无时间戳"),
+        ...(batch.download_ready ? [translationDownload(current, batch)] : []));
+      const progress = element("progress", null, "study-translation-progress");
+      progress.value = translated;
+      progress.max = total;
+      progress.setAttribute("aria-label", "全文翻译进度");
+      deck.append(progress);
+      if (!busy && batch.remaining) {
+        const translate = action("翻译本页", () => loadTranslation(batch.page, "page"));
+        translate.classList.add("study-primary");
+        toolbar.append(translate);
       }
-      if (busy && batch.remaining) {
-        controls.append(action(current.stopTranslation ? "正在停止" : "停止翻译", () => {
+      if (!busy && nextPage && (batch.pages > 1 || !batch.remaining)) {
+        toolbar.append(action(translated ? "继续翻译全文" : "翻译全文", () => loadTranslation(batch.page, "all")));
+      }
+      if (busy && current.translating) {
+        toolbar.append(action(current.stopTranslation ? "暂停中" : "暂停翻译", () => {
           current.stopTranslation = true;
-          status.textContent = "当前小批结束后停止。";
+          setMessage(current, "translation", "当前小批保存后暂停。");
           render();
         }, current.stopTranslation));
       }
-      controls.append(action("上一批", () => loadTranslation(batch.page - 1), busy || batch.page === 1),
-        element("span", batch.page + " / " + batch.pages),
-        action("下一批", () => loadTranslation(batch.page + 1), busy || batch.page === batch.pages));
+      if (batch.pages > 1) toolbar.append(translationPager(batch, busy));
       const list = element("ol", null, "study-list study-bilingual");
       for (const row of batch.rows) {
         const item = element("li");
         const pair = element("div", null, "study-text-pair");
         pair.append(element("p", row.text, "study-original"),
           element("p", row.translation || "待翻译", "study-translated"));
-        if (row.start !== null) {
-          const timing = element("div", null, "study-time-range");
-          timing.append(timelineLink(row));
-          if (Number.isFinite(row.end)) timing.append(element("span", "– " + stamp(row.end)));
-          item.append(timing);
-        }
+        const timing = element("div", null, "study-time-range");
+        timing.append(timelineLink(row));
+        if (Number.isFinite(row.end)) timing.append(element("span", "– " + stamp(row.end)));
+        item.append(timing);
         item.append(pair);
         list.append(item);
       }
-      deck.append(controls, list);
+      deck.append(toolbar, list);
+    }
+
+    function translationPager(batch, busy) {
+      const form = element("form", null, "study-pager");
+      const page = element("input", null, "form-input");
+      page.type = "number";
+      page.min = "1";
+      page.max = String(batch.pages);
+      page.value = String(batch.page);
+      page.required = true;
+      page.disabled = busy;
+      page.setAttribute("aria-label", "字幕页码");
+      const submit = element("button", "前往", "mini-btn");
+      submit.type = "submit";
+      submit.disabled = busy;
+      form.append(action("上一页", () => loadTranslation(batch.page - 1), busy || batch.page === 1),
+        page, element("span", "/ " + batch.pages), submit,
+        action("下一页", () => loadTranslation(batch.page + 1), busy || batch.page === batch.pages));
+      form.addEventListener("submit", (event) => {
+        event.preventDefault();
+        void loadTranslation(page.valueAsNumber);
+      });
+      return form;
+    }
+
+    function translationDownload(current, batch) {
+      const partial = batch.progress.next_page !== null;
+      const label = batch.progress.timed ? "下载 SRT" : "下载对照文稿";
+      const link = element("a", label + (partial ? "（已译部分）" : ""), "download-link");
+      link.href = current.url + "/translation/download?" + new URLSearchParams({ language: batch.language });
+      link.download = "";
+      return link;
     }
 
     function loadCommentSource() {
       if (!scope?.data) return;
       return run("comment-source", "正在核对评论采集状态…", (current) => api(current, "/comment-source"),
-        (current, data) => { current.commentSource = data; });
+        (current, data) => { current.commentSource = data; }, "comments");
     }
 
     function renderComments(current) {
       const report = current.data.comment_report;
+      const busy = current.busy.has("comments") || current.busy.has("comment-source");
+      const audience = action("查看观众评论", openComments);
+      const generateReport = (refresh) => generate("comments", "正在整理评论样本与视频原文…",
+        "/comment-report", { refresh });
       if (!report) {
         const source = current.commentSource;
-        if (!source) {
-          if (!current.busy.has("comment-source")) deck.append(action("刷新评论状态", loadCommentSource));
-          return;
-        }
-        if (!source.total) {
-          deck.append(element("p", source.message || "这条任务还没有采集到可分析的评论。", "study-note"));
+        if (!source?.total) {
+          const detail = source?.message || (source ? "此任务还没有可分析的评论。" : "");
+          heading("评论观点", detail, audience);
           const video = douyinVideoPage(current.task.result.media?.source_url)
             || douyinVideoPage(current.task.request?.url);
-          if (video && /核验|人机验证/.test(source.message)) {
-            deck.append(externalLink("打开抖音原视频", video));
-          }
-          deck.append(action("查看观众评论", openComments));
-          deck.append(action("刷新评论状态", loadCommentSource, current.busy.has("comment-source")));
+          const actions = controls(action("刷新评论状态", loadCommentSource, busy));
+          if (video && /核验|人机验证/.test(detail)) actions.append(externalLink("打开抖音原视频", video));
+          deck.append(actions);
           return;
         }
-        deck.append(element("p", "已取得 " + source.total + " 条评论。", "study-note"));
-        deck.append(action("生成评论观点对照", () => generate("comments", "正在整理评论样本…", "/comment-report", {}),
-          current.busy.has("comments") || current.busy.has("comment-source")));
+        heading("评论观点", "可用评论 " + source.total + " 条",
+          action("整理样本观点", () => generateReport(false), busy), audience);
         return;
       }
-      deck.append(element("p", "样本 " + report.sample_size + " 条。 " + report.scope));
+      heading("评论观点", "本轮样本 " + report.sample_size + " 条。 " + report.scope,
+        action("更新观点", () => generateReport(true), busy), audience);
       const list = element("ol", null, "study-list study-comment-findings");
-      deck.append(action("查看观众评论", openComments));
       const sources = new Map(report.sources.map((source) => [source.id, source]));
+      const transcript = new Map((report.transcript_sources || []).map((source) => [source.id, source]));
+      const labels = [["support", "赞同"], ["question", "提问"], ["challenge", "质疑"],
+        ["addition", "补充"], ["other", "其他"]];
+      const kinds = labels.filter(([key]) => report.findings.some((row) => (row.kind || "other") === key));
+      const filter = kinds.some(([key]) => current.commentKind === key) ? current.commentKind : "all";
+      if (kinds.length > 1) {
+        deck.append(toggleControls("观点分类", [["all", "全部"], ...kinds], filter,
+          (key) => { current.commentKind = key; render(); }));
+      }
       for (const finding of report.findings) {
+        if (filter !== "all" && filter !== (finding.kind || "other")) continue;
         const row = element("li");
-        row.append(element("strong", finding.topic), element("p", finding.summary));
+        const kind = labels.find(([key]) => key === finding.kind)?.[1];
+        const head = element("div", null, "study-finding-heading");
+        head.append(element("h4", finding.topic));
+        if (kind && finding.kind !== "other") head.append(element("span", kind));
+        row.append(head, element("p", finding.summary));
+        const evidence = element("div", null, "study-evidence");
+        const comments = element("div", null, "study-evidence-group");
+        comments.append(element("h5", "观众原评"));
         for (const id of finding.source_ids) {
           const source = sources.get(id);
           if (!source) continue;
@@ -485,8 +781,24 @@
           if (url) quote.append(externalLink("在 B 站打开原评", url));
           const record = commentCenterLink(current.task.result.diagnostics?.comment_job_id, source.comment_id, current.task.task_id);
           if (record) quote.append(externalLink("定位采集原评", record));
-          row.append(quote);
+          comments.append(quote);
         }
+        evidence.append(comments);
+        if (finding.transcript_ids?.length) {
+          const video = element("div", null, "study-evidence-group");
+          video.append(element("h5", "视频原文"));
+          for (const id of finding.transcript_ids) {
+            const excerpt = transcript.get(id);
+            if (!excerpt) continue;
+            const quote = element("div", null, "study-source-quote");
+            quote.append(element("blockquote", excerpt.text),
+              action(Number.isFinite(excerpt.start) ? "定位原文 · " + stamp(excerpt.start) : "定位原文片段 " + id,
+                () => jumpToSource(excerpt)));
+            video.append(quote);
+          }
+          evidence.append(video);
+        }
+        row.append(evidence);
         list.append(row);
       }
       deck.append(list);
@@ -496,45 +808,90 @@
       translation: renderTranslation, comments: renderComments };
 
     function render() {
+      const oldFocus = document.activeElement;
+      const focusInDeck = deck.contains(oldFocus);
+      const focusName = focusInDeck && (oldFocus.getAttribute("aria-label") || oldFocus.textContent);
+      const focusFrame = focusInDeck && oldFocus.closest("[data-frame-id]")?.dataset.frameId;
       deck.replaceChildren();
-      for (const tab of tabs) tab.setAttribute("aria-pressed", String(tab.dataset.studyView === active));
-      if (!scope) return;
-      if (scope.data?.mock) {
-        deck.append(element("p", "当前任务使用示例模型。", "study-note"));
+      for (const tab of tabs) {
+        const selected = tab.dataset.studyView === active;
+        tab.setAttribute("aria-selected", String(selected));
+        tab.tabIndex = selected ? 0 : -1;
+        if (selected) workspace.setAttribute("aria-labelledby", tab.id);
       }
-      if (scope.data) views[active](scope);
-      else if (!scope.busy.has("load")) deck.append(action("读取学习资料", loadSummary));
+      updateStatus();
+      exportLink.hidden = !scope?.data;
+      overview.textContent = "";
+      if (!scope) return;
+      if (scope.data) {
+        const { chapter_guide: guide, frames, mock } = scope.data;
+        overview.textContent = [guide.length ? guide.length + " 节" : "",
+          frames.length ? frames.length + " 张截图" : "", mock ? "示例任务" : ""].filter(Boolean).join(" · ");
+        views[active](scope);
+      } else if (!scope.busy.has("load")) {
+        deck.append(action("读取学习资料", async () => { await loadSummary(); loadActiveView(); }));
+      }
+      if (focusInDeck) {
+        const control = Array.from(deck.querySelectorAll("button, select, input, textarea, a[href]"))
+          .find((item) => !item.disabled && (item.getAttribute("aria-label") || item.textContent) === focusName
+            && (!focusFrame || item.closest("[data-frame-id]")?.dataset.frameId === focusFrame));
+        (control || workspace).focus({ preventScroll: true });
+      }
+    }
+
+    function loadActiveView() {
+      if (active === "translation" && !scope?.translation) void loadTranslation();
+      if (active === "comments" && !scope?.data?.comment_report && !scope?.commentSource) void loadCommentSource();
     }
 
     for (const tab of tabs) {
       tab.addEventListener("click", () => {
+        if (scope?.frameVideo && tab.dataset.studyView !== "frames") scope.frameVideo.pause();
         active = tab.dataset.studyView;
-        status.textContent = "";
         render();
-        if (active === "translation" && !scope?.translation) void loadTranslation();
-        if (active === "comments") void loadCommentSource();
+        loadActiveView();
+      });
+      tab.addEventListener("keydown", (event) => {
+        const index = tabs.indexOf(tab);
+        const next = { ArrowLeft: (index - 1 + tabs.length) % tabs.length, ArrowRight: (index + 1) % tabs.length,
+          Home: 0, End: tabs.length - 1 }[event.key];
+        if (next === undefined) return;
+        event.preventDefault();
+        tabs[next].focus();
+        tabs[next].click();
       });
     }
     panel.addEventListener("toggle", async () => {
-      if (!panel.open) return;
+      if (!panel.open) {
+        scope?.frameVideo?.pause();
+        return;
+      }
+      const current = scope;
       await loadSummary();
-      if (active === "translation" && !scope?.translation) void loadTranslation();
-      if (active === "comments") void loadCommentSource();
+      if (scope === current && panel.open) loadActiveView();
     });
 
     function showTask(task) {
       const id = task?.status === "succeeded" && task.result ? task.task_id : null;
       if (id && scope?.task.task_id === id) return;
+      scope?.frameVideo?.pause();
       scope?.controller.abort();
       scope = id ? { task, url: "/tasks/" + encodeURIComponent(id) + "/study",
-        controller: new AbortController(), busy: new Set(), data: null,
-        language: "en", translation: null, captureTime: "" } : null;
+        controller: new AbortController(), busy: new Set(), messages: new Map(), data: null,
+        language: "en", translation: null, captureTime: "", captureNote: "", mapMode: "chart" } : null;
       panel.hidden = !scope;
       panel.open = false;
       exportLink.href = id ? scope.url + "/obsidian" : "#";
       active = "chapters";
-      status.textContent = "";
       render();
+    }
+
+    function focus() {
+      if (!scope) return;
+      panel.open = true;
+      const target = scope.sourceTrigger?.isConnected ? scope.sourceTrigger : tabs.find((tab) => tab.dataset.studyView === active);
+      target?.focus({ preventScroll: true });
+      target?.scrollIntoView({ block: "center" });
     }
 
     const form = document.getElementById("libraryTranscriptForm");
@@ -590,10 +947,10 @@
       searchStatus.textContent = "";
     }
 
-    return { showTask, clearSearch };
+    return { showTask, clearSearch, focus };
   }
 
-  const api = { mindMapTree, frameSeconds, mapMarkdown, bilibiliTimeLink, bilibiliCommentLink, commentCenterLink, mount };
+  const api = { mindMapTree, chapterMap, frameSeconds, mapMarkdown, bilibiliTimeLink, bilibiliCommentLink, commentCenterLink, mount };
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.VideoStudy = api;
 })(typeof window !== "undefined" ? window : globalThis);
