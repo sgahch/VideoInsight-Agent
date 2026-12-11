@@ -1270,7 +1270,7 @@
     const sourceTaskId = inherit ? result.diagnostics?.source_task_id : null;
     if (jobId || sourceTaskId) {
       inlineComments = TaskComments.mount(box, {
-        jobId, sourceTaskId, request: fetchJson, renderComment: buildCommentNode,
+        jobId, taskId: task.task_id, sourceTaskId, request: fetchJson, renderComment: buildCommentNode,
         onMissing: () => renderComments(task, false),
       });
       inlineComments.setActive(activePanelId() === "commentsOutput");
@@ -1980,7 +1980,7 @@
       if (error.status === 404) {
         rememberTask(null);
         setTaskStatus("failed", "任务不存在或已被删除。");
-        queueView?.onTaskError("任务不存在、已被删除或不属于当前浏览器。");
+        queueView?.onTaskError("任务不存在、已被删除或当前会话无权访问。");
       } else if ([401, 403].includes(error.status)) {
         els.taskMessage.textContent = "登录或访问令牌已失效，请重新验证。";
         queueView?.onTaskError(els.taskMessage.textContent);

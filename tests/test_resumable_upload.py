@@ -4,6 +4,7 @@ import hashlib
 import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -66,6 +67,35 @@ def send_all(client, session, data=b"abcdefghij"):
 
 def finish(client, session, **options):
     return client.post(f"/uploads/{session['upload_id']}/complete", json={"use_mock": True, **options})
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["new-upload", "retry-legacy-upload"])
+def test_admin_completed_upload_appears_in_another_browser(upload_env, monkeypatch, legacy):
+    original, settings, _, _ = upload_env
+    if legacy:
+        session = new_upload(original)
+        send_all(original, session)
+        completed = finish(original, session, mode="summary")
+        assert completed.status_code == 202
+        assert wait_for_task(original, session["upload_id"])["status"] == "succeeded"
+
+    config = replace(settings, auth_username="fixture-admin", auth_password_hash=account_auth.hash_password("local-password"))
+    for module in (main, workflow, security, account_auth):
+        monkeypatch.setattr(module, "settings", config)
+    alternate = TestClient(main.app, headers={"X-Client-Id": "second-browser"})
+    credentials = {"username": "fixture-admin", "password": "local-password"}
+    assert original.post("/auth/login", json=credentials).status_code == 200
+    assert alternate.post("/auth/login", json=credentials).status_code == 200
+
+    if not legacy:
+        session = new_upload(original)
+        send_all(original, session)
+    response = finish(original, session, mode="summary")
+    assert response.status_code == 202, response.text
+    task_id = response.json()["task_id"]
+    assert task_id == session["upload_id"]
+    assert wait_for_task(alternate, task_id)["status"] == "succeeded"
+    assert [task["task_id"] for task in alternate.get("/queue").json()["tasks"]] == [task_id]
 
 
 def test_link_submission_key_prevents_double_enqueuing_and_is_scoped(upload_env, monkeypatch):

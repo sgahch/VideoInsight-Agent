@@ -70,10 +70,12 @@
     return url.href;
   }
 
-  function commentCenterLink(jobId, commentId) {
+  function commentCenterLink(jobId, commentId, taskId) {
     if (!/^[a-f0-9]{32}$/.test(jobId) || typeof commentId !== "string"
         || !commentId.trim() || commentId.length > 200) return null;
-    return "/comments?" + new URLSearchParams({ job: jobId, comment: commentId });
+    const params = new URLSearchParams({ job: jobId, comment: commentId });
+    if (taskId) params.set("task_id", taskId);
+    return "/comments?" + params;
   }
 
   function douyinVideoPage(value) {
@@ -481,7 +483,7 @@
             element("blockquote", source.content + (source.truncated ? "…" : "")));
           const url = bilibiliCommentLink(current.task.result.media?.source_url || current.task.request?.url, source.comment_id);
           if (url) quote.append(externalLink("在 B 站打开原评", url));
-          const record = commentCenterLink(current.task.result.diagnostics?.comment_job_id, source.comment_id);
+          const record = commentCenterLink(current.task.result.diagnostics?.comment_job_id, source.comment_id, current.task.task_id);
           if (record) quote.append(externalLink("定位采集原评", record));
           row.append(quote);
         }

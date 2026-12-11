@@ -55,5 +55,10 @@
     params.delete("offset");params.delete("limit");params.set("format", format);
     return {all:`${base}?${new URLSearchParams({format})}`,filtered:`${base}?${params}`};
   }
-  globalThis.CommentUtils = {timestamp, formatTime, flatten, select, engineLabel, needsCookieAuthorization, exportLinks};
+  function withTaskId(url, taskId) {
+    if (!taskId) return url;
+    const separator = url.includes("?") ? "&" : "?";
+    return `${url}${separator}${new URLSearchParams({task_id: taskId})}`;
+  }
+  globalThis.CommentUtils = {timestamp, formatTime, flatten, select, engineLabel, needsCookieAuthorization, exportLinks, withTaskId};
 })();

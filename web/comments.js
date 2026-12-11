@@ -7,6 +7,7 @@
   const navigation = new URLSearchParams(location.search);
   let selected = navigation.get("job"), offset = 0, current = null, busy = false, poll = null;
   let citedComment = selected && navigation.get("comment");
+  let linkedTaskId = selected && navigation.get("task_id");
   let detailVersion = 0, renderedPage = "";
   const {formatTime,engineLabel,needsCookieAuthorization} = CommentUtils;
   function filters() {
@@ -19,7 +20,8 @@
     if(!selected)return;
     const format=$("exportFormat").value||"xlsx";
     const links=CommentUtils.exportLinks(selected,format,filters());
-    $("export").href=links.all;$("exportFiltered").href=links.filtered;
+    $("export").href=CommentUtils.withTaskId(links.all,linkedTaskId);
+    $("exportFiltered").href=CommentUtils.withTaskId(links.filtered,linkedTaskId);
     $("export").textContent=`导出全部 ${format.toUpperCase()}`;
   }
   function commentNode(item, expand = true) {
@@ -74,7 +76,8 @@
     try { token = localStorage.getItem("videoinsight_auth_token") || ""; } catch (error) { /* 存储不可用 */ }
     if (token) headers["X-Auth-Token"] = token;
     if (options.body) headers["Content-Type"] = "application/json";
-    const response = await fetch(`/comment-api${path}`,{...options,headers});
+    const endpoint = path.startsWith("/jobs/") ? CommentUtils.withTaskId(path,linkedTaskId) : path;
+    const response = await fetch(`/comment-api${endpoint}`,{...options,headers});
     if (response.status === 401) {location.assign("/login");throw Error("请重新登录。");}
     const data = await response.json();
     if (!response.ok) throw Error(typeof data.detail === "string" ? data.detail : "请求失败，请稍后重试。");
@@ -125,7 +128,7 @@
     if(selected)await detail();
   }
   async function choose(id) {
-    citedComment=null;$("commentReference").hidden=true;
+    citedComment=null;linkedTaskId=null;$("commentReference").hidden=true;
     selected=id;offset=0;renderedPage="";
     history.replaceState(null,"",`/comments?job=${encodeURIComponent(id)}`);
     await detail();await refresh();

@@ -4,7 +4,7 @@ import asyncio
 import logging
 import re
 from contextlib import asynccontextmanager, nullcontext, suppress
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterable
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -61,6 +61,7 @@ from app.schemas import (
 from app.security import (
     AUTH_COOKIE_MAX_AGE,
     AUTH_COOKIE_NAME,
+    admin_task_owner,
     auth_middleware,
     token_matches,
 )
@@ -104,27 +105,32 @@ def _client_id_from_header(x_client_id: str | None = None) -> str | None:
 CLIENT_COOKIE_NAME = "videoinsight_client_id"
 
 
-def _client_id_from_media_request(
+def _task_owner_from_header(x_client_id: str | None = None) -> str | None:
+    client_id = _client_id_from_header(x_client_id)
+    return admin_task_owner() or client_id
+
+
+def _task_owner_from_media_request(
     x_client_id: str | None,
     client_cookie: str | None,
 ) -> str | None:
-    return _client_id_from_header(x_client_id) or _client_id_from_header(client_cookie)
+    return _task_owner_from_header(x_client_id) or _task_owner_from_header(client_cookie)
 
 
-def _owned_task(task_id: str, client_id: str | None) -> TaskRecord | None:
-    """按归属取任务：请求身份必须与任务归属**严格一致**，否则视为不存在。
-
-    无归属（client_id=NULL）的任务只对同样无身份的请求可见。这里此前写作
-    `if task.request.client_id and task.request.client_id != client_id`，
-    等于把无归属任务对任意身份开放——任何带 X-Client-Id 的调用方都能读取、
-    删除，并能对它发起 /chat（消耗服务端 LLM 额度）。
-    """
+def _owned_task(task_id: str, owner_id: str | None) -> TaskRecord | None:
+    """Match stored ownership exactly, including for anonymous requests."""
     task = task_store.get(task_id)
     if task is None:
         return None
-    if task.request.client_id != client_id:
+    if task.owner_id != owner_id:
         return None
     return task
+
+
+def _redact_admin_browser_ids(tasks: Iterable[TaskRecord | TaskSummary]) -> None:
+    if admin_task_owner():
+        for task in tasks:
+            task.request.client_id = None
 
 
 def _resume_task(item: PendingTask) -> None:
@@ -250,6 +256,16 @@ def _install_loop_exception_handler() -> None:
 
 @app.middleware("http")
 async def persist_client_session(request: Request, call_next):
+    admin_owner = admin_task_owner()
+    if admin_owner:
+        if request.method == "GET" and request.url.path == "/auth/me":
+            # Promote the workspace's legacy browser identity before it loads history.
+            # Its existing cookie and client header must agree.
+            browser_id = request.cookies.get(CLIENT_COOKIE_NAME)
+            if (browser_id and not browser_id.startswith(ACCOUNT_OWNER_PREFIX)
+                    and browser_id == request.headers.get("x-client-id", "").strip()):
+                await asyncio.to_thread(task_store.adopt_browser_tasks, browser_id, admin_owner)
+        return await call_next(request)
     response = await call_next(request)
     if account_owner():
         return response
@@ -500,20 +516,30 @@ def submit_analysis(
             raise HTTPException(400, str(exc)) from exc
     from app.adapters.multi_asr import pin_provider
     request = pin_provider(request, settings)
+    admin_owner = admin_task_owner()
+    owner_id = admin_owner or request.client_id
     task_id = None
     lock = nullcontext()
     if idempotency_key is not None:
         # Namespace retries by owner without exposing the raw submission key.
-        digest = sha256(f"{idempotency_key.hex}:{request.client_id or ''}".encode()).hexdigest()
+        digest = sha256(f"{idempotency_key.hex}:{owner_id or ''}".encode()).hexdigest()
         task_id = digest[:32]
         lock = LINK_SUBMISSION_LOCKS[int(digest[-2:], 16) % len(LINK_SUBMISSION_LOCKS)]
     with lock:
-        task = _owned_task(task_id, request.client_id) if task_id else None
+        task = _owned_task(task_id, owner_id) if task_id else None
+        if task is None and idempotency_key is not None and admin_owner and request.client_id:
+            # An in-flight retry already knows the original browser and submission IDs.
+            legacy_id = sha256(f"{idempotency_key.hex}:{request.client_id}".encode()).hexdigest()[:32]
+            legacy = task_store.get(legacy_id)
+            if legacy is not None and legacy.owner_id in {admin_owner, request.client_id}:
+                task = legacy
         if task:
             if task.request.url != request.url or task.request.mode != request.mode:
                 raise HTTPException(409, "这次提交已用于另一项任务，请重新选择视频。")
+            if admin_owner and request.client_id and task.owner_id == request.client_id:
+                task_store.adopt_browser_tasks(request.client_id, admin_owner, task_id=task.task_id)
         else:
-            task = task_store.create(request, task_id=task_id)
+            task = task_store.create(request, task_id=task_id, owner_id=owner_id)
             try:
                 task_queue.submit(task.task_id, task_store, run_analysis_task, task.task_id, request, task_store)
             except TaskQueueFull as exc:
@@ -559,7 +585,7 @@ def submit_file_analysis(
     )
     from app.adapters.multi_asr import pin_provider
     request = pin_provider(request, settings)
-    task = task_store.create(request)
+    task = task_store.create(request, owner_id=admin_task_owner())
     try:
         media_path = _save_upload(file, task.task_id)
     except BaseException:
@@ -630,7 +656,10 @@ def complete_upload(
         task_queue.submit(task.task_id, task_store, run_file_analysis_task, task.task_id, task.request, media_path, task_store)
 
     try:
-        task = UploadStore(settings).complete(upload_id, _client_id_from_header(x_client_id), options, task_store, enqueue)
+        task = UploadStore(settings).complete(
+            upload_id, _client_id_from_header(x_client_id), options, task_store, enqueue,
+            task_owner_id=admin_task_owner(),
+        )
     except TaskQueueFull as exc:
         raise HTTPException(429, detail=str(exc), headers={"Retry-After": "3"}) from exc
     return AnalyzeResponse(task_id=task.task_id, status=task.status, status_url=f"/tasks/{task.task_id}")
@@ -781,11 +810,13 @@ def list_tasks(
     view: Literal["full", "summary"] = "full",
 ) -> list[TaskRecord] | list[TaskSummary]:
     listing = task_store.list_summaries if view == "summary" else task_store.list_tasks
-    return listing(
+    tasks = listing(
         limit=limit,
         status=status,
-        client_id=_client_id_from_header(x_client_id),
+        client_id=_task_owner_from_header(x_client_id),
     )
+    _redact_admin_browser_ids(tasks)
+    return tasks
 
 
 @app.get("/queue")
@@ -793,7 +824,7 @@ def queue_overview(
     x_client_id: str | None = Header(default=None),
     limit: int = Query(default=100, ge=1, le=200),
 ) -> dict[str, object]:
-    client_id = _client_id_from_header(x_client_id)
+    client_id = _task_owner_from_header(x_client_id)
     pool = task_queue.snapshot()
     positions = {task_id: index + 1 for index, task_id in enumerate(pool.pop("queued_task_ids"))}
     pool.pop("active_task_ids")
@@ -815,6 +846,7 @@ def queue_overview(
             task.stage = "done"
         elif task.status == TaskStatus.queued:
             task.queue_position = positions.get(task.task_id)
+    _redact_admin_browser_ids(tasks)
     return {
         "pool": pool,
         "counts": task_store.status_counts(client_id),
@@ -834,7 +866,7 @@ def get_task(
     task_id: str,
     x_client_id: str | None = Header(default=None, description="客户端身份标识（浏览器持久化 UUID）"),
 ) -> TaskRecord:
-    task = _owned_task(task_id, _client_id_from_header(x_client_id))
+    task = _owned_task(task_id, _task_owner_from_header(x_client_id))
     if task is None:
         raise HTTPException(status_code=404, detail="Task not found")
     # 运行中且存在实时追踪时，把真实进度/阶段/ETA 填入响应（Mock 或追踪缺失则留空）。
@@ -850,6 +882,7 @@ def get_task(
             task.transcribe_seconds = snap["transcribe_seconds"]
             task.elapsed_seconds = snap["elapsed_seconds"]
             task.estimated_total_seconds = snap["estimated_total_seconds"]
+    _redact_admin_browser_ids((task,))
     return task
 
 
@@ -858,7 +891,7 @@ def mark_task_used(
     task_id: str,
     x_client_id: str | None = Header(default=None),
 ) -> dict[str, str]:
-    used_at = task_store.mark_used(task_id, _client_id_from_header(x_client_id))
+    used_at = task_store.mark_used(task_id, _task_owner_from_header(x_client_id))
     if used_at is None:
         raise HTTPException(status_code=404, detail="Task not found")
     return {"task_id": task_id, "used_at": used_at.isoformat()}
@@ -906,7 +939,7 @@ def delete_task(
     task_id: str,
     x_client_id: str | None = Header(default=None, description="客户端身份标识（浏览器持久化 UUID）"),
 ) -> None:
-    task = _owned_task(task_id, _client_id_from_header(x_client_id))
+    task = _owned_task(task_id, _task_owner_from_header(x_client_id))
     if task is None:
         raise HTTPException(status_code=404, detail="Task not found")
     try:
@@ -920,7 +953,7 @@ def delete_task(
 
 @app.post("/tasks/{task_id}/regenerate", response_model=AnalyzeResponse, status_code=202)
 def regenerate_analysis(task_id: str, request: RegenerateRequest, x_client_id: str | None = Header(default=None)):
-    owner = _client_id_from_header(x_client_id)
+    owner = _task_owner_from_header(x_client_id)
     if _owned_task(task_id, owner) is None:
         raise HTTPException(404, "Task not found")
     snapshots = RegenerationStore(settings)
@@ -968,7 +1001,7 @@ def _prepare_task_chat(task_id: str, request: ChatRequest, x_client_id: str | No
     if not question:
         raise HTTPException(status_code=422, detail="请输入要提问的内容。")
 
-    task = _owned_task(task_id, _client_id_from_header(x_client_id))
+    task = _owned_task(task_id, _task_owner_from_header(x_client_id))
     if task is None:
         raise HTTPException(status_code=404, detail="Task not found")
     if task.status is not TaskStatus.succeeded or task.result is None:
@@ -1001,7 +1034,7 @@ def _prepare_task_chat(task_id: str, request: ChatRequest, x_client_id: str | No
                 [m.model_dump() for m in request.history], index_dir, metadata=metadata)
         except ValueError as exc:
             raise HTTPException(422,str(exc)) from exc
-        if _owned_task(task_id, _client_id_from_header(x_client_id)) is None:
+        if _owned_task(task_id, _task_owner_from_header(x_client_id)) is None:
             delete_index(index_dir,task_id)
             raise HTTPException(404,'Task not found')
         transcript = evidence['transcript']
@@ -1108,7 +1141,7 @@ def export_subtitles(task_id: str, format: Literal["srt", "vtt"] = "srt",
                      x_client_id: str | None = Header(default=None),
                      client_cookie: str | None = Cookie(default=None, alias=CLIENT_COOKIE_NAME)) -> Response:
     from app.subtitles import render_subtitles
-    task = _owned_task(task_id, _client_id_from_media_request(x_client_id, client_cookie))
+    task = _owned_task(task_id, _task_owner_from_media_request(x_client_id, client_cookie))
     if task is None:
         raise HTTPException(404, "Task not found")
     if task.result is None or not task.result.diagnostics.get("asr_timestamps", True):
@@ -1123,7 +1156,7 @@ def export_subtitles(task_id: str, format: Literal["srt", "vtt"] = "srt",
 def get_task_image(task_id: str, number: int,
                    x_client_id: str | None = Header(default=None),
                    client_cookie: str | None = Cookie(default=None, alias=CLIENT_COOKIE_NAME)) -> FileResponse:
-    task = _owned_task(task_id, _client_id_from_media_request(x_client_id, client_cookie))
+    task = _owned_task(task_id, _task_owner_from_media_request(x_client_id, client_cookie))
     if task is None or task.result is None:
         raise HTTPException(404, 'Image not found')
     paths = task.result.media.image_paths
@@ -1149,7 +1182,7 @@ def get_task_media(
     client_cookie: str | None = Cookie(default=None, alias=CLIENT_COOKIE_NAME),
 ) -> FileResponse:
     """返回任务关联的媒体文件（默认是转写用的音频/原始文件）：内联预览，?download=1 触发下载。"""
-    client_id = _client_id_from_media_request(x_client_id, client_cookie)
+    client_id = _task_owner_from_media_request(x_client_id, client_cookie)
     media_path = _resolve_media_path(_owned_task(task_id, client_id))
     if media_path is None:
         raise HTTPException(status_code=404, detail="Media not found")
@@ -1164,7 +1197,7 @@ def get_task_video(
     client_cookie: str | None = Cookie(default=None, alias=CLIENT_COOKIE_NAME),
 ) -> FileResponse:
     """返回完整视频；抖音转写缓存按需另取源视频，上传及其他已存视频直接返回。"""
-    client_id = _client_id_from_media_request(x_client_id, client_cookie)
+    client_id = _task_owner_from_media_request(x_client_id, client_cookie)
     task = _owned_task(task_id, client_id)
     if task and task.result and task.result.media.source_kind == 'image_post':
         raise HTTPException(status_code=422, detail='这是图文作品，请在结果页查看原图或下载配乐。')
@@ -1263,7 +1296,7 @@ def _save_upload(file: UploadFile, task_id: str) -> Path:
 
 app.include_router(create_study_router(
     get_store=lambda: task_store, get_settings=lambda: settings, owned_task=_owned_task,
-    client_id=_client_id_from_header, media_client_id=_client_id_from_media_request,
+    client_id=_task_owner_from_header, media_client_id=_task_owner_from_media_request,
     resolve_media_path=_resolve_media_path,
     fetch_source_video=lambda task: _ensure_source_video(task, _resolve_media_path(task)),
     is_video_extension=_is_video_extension,

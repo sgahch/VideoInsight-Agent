@@ -216,11 +216,18 @@ class UploadStore:
     def complete(
         self, upload_id: str, owner: str | None, options: UploadOptions, store: SQLiteTaskStore,
         enqueue: Callable[[TaskRecord, Path], None],
+        *,
+        task_owner_id: str | None = None,
     ) -> TaskRecord:
         with self._locked(upload_id, owner) as (connection, row, directory):
             # The deterministic task ID survives a crash between the task commit and session commit.
             existing = store.get(upload_id)
             if existing is not None:
+                if task_owner_id and owner and existing.owner_id == owner:
+                    store.adopt_browser_tasks(owner, task_owner_id, task_id=upload_id)
+                    existing = store.get(upload_id)
+                if existing is None or existing.owner_id != (task_owner_id or owner):
+                    raise HTTPException(404, "上传对应的分析任务不存在。")
                 connection.execute("UPDATE upload SET state = 'completed', task_id = ?, updated_at = ?", (upload_id, time.time()))
                 return existing
             if row["state"] == "completed":
@@ -259,7 +266,7 @@ class UploadStore:
                 )
                 from app.adapters.multi_asr import pin_provider
                 request = pin_provider(request, self.settings)
-                task = store.create(request, task_id=upload_id)
+                task = store.create(request, task_id=upload_id, owner_id=task_owner_id)
                 try:
                     enqueue(task, target)
                 except TaskQueueFull:

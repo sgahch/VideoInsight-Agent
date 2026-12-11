@@ -53,8 +53,7 @@ class AnalyzeRequest(BaseModel):
     )
     client_id: str | None = Field(
         default=None,
-        description="客户端身份标识（浏览器生成的持久化 UUID）。用于任务归属隔离，"
-        "列表/详情/删除/对话/媒体均只允许访问本客户端创建的任务。",
+        description="客户端身份标识，用于加载分析配置。服务端账号会话决定已登录任务的归属。",
     )
     llm_provider: str | None = Field(default=None, exclude=True, repr=False)
     llm_base_url: str | None = Field(default=None, exclude=True, repr=False)
@@ -133,6 +132,7 @@ class TaskRecord(BaseModel):
     task_id: str
     status: TaskStatus
     request: AnalyzeRequest
+    owner_id: str | None = Field(default=None, exclude=True, repr=False)
     created_at: datetime
     updated_at: datetime
     used_at: datetime | None = None

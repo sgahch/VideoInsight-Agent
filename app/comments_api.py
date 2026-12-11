@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 from app.config import Settings, settings
 from app.account_auth import _check_origin, account_owner, task_account_scope
 from app.media_urls import canonical_media_url
+from app.security import admin_task_owner
 from app.url_safety import UnsafeURL
 from crawler_service.exports import ExportFormat, MEDIA_TYPES
 
@@ -203,20 +204,43 @@ def checked_id(job_id: str):
     return job_id
 
 
+def _job_owner(job_id: str, request: Request) -> str:
+    task_id = request.query_params.get("task_id")
+    admin_owner = admin_task_owner()
+    if not task_id or not admin_owner:
+        return owner(request)
+    from app.main import _owned_task
+
+    task = _owned_task(task_id, admin_owner)
+    if not task or not task.result or task.result.diagnostics.get("comment_job_id") != job_id:
+        raise HTTPException(404, "评论任务不存在。")
+    return task.request.client_id or ""
+
+
+def _public_job(data: dict, request: Request) -> dict:
+    if admin_task_owner() and request.query_params.get("task_id"):
+        data.pop("owner", None)
+    return data
+
+
 @router.get("/comment-api/jobs/{job_id}")
 def job(job_id: str, request: Request):
-    return service_request("GET", f"/jobs/{checked_id(job_id)}", params={"owner": owner(request)})
+    path = f"/jobs/{checked_id(job_id)}"
+    return _public_job(service_request("GET", path, params={"owner": _job_owner(job_id, request)}), request)
 
 
 @router.post("/comment-api/jobs/{job_id}/{action}")
 def action(job_id: str, action: str, request: Request):
     if action not in {"retry", "cancel"}:
         raise HTTPException(404)
-    params = {"owner": owner(request)}
+    if admin_task_owner() and request.query_params.get("task_id"):
+        _check_origin(request)
+    path = f"/jobs/{checked_id(job_id)}"
+    params = {"owner": _job_owner(job_id, request)}
     if action == "retry":
         from app.comment_login_api import local_request
         from app.cookies import cookie_platform_for_media
-        existing = job(job_id, request)
+        existing = service_request("GET", path, params=params.copy())
         if account_owner():
             try:
                 safe_url = canonical_media_url(existing.get("url", ""), resolve_short=True)
@@ -230,7 +254,7 @@ def action(job_id: str, action: str, request: Request):
             _check_origin(request)
             params["interactive"] = True
         prepare_account_cookies(settings, platform)
-    return service_request("POST", f"/jobs/{checked_id(job_id)}/{action}", params=params)
+    return _public_job(service_request("POST", f"{path}/{action}", params=params), request)
 
 
 @router.get("/comment-api/jobs/{job_id}/comments")
@@ -239,7 +263,8 @@ def comments(job_id: str, request: Request, offset: int = 0, limit: int = 100,
              root_id: str | None = Query(default=None, min_length=1, max_length=200),
              top: int | None = Query(default=None, ge=1, le=1000),
              comment_id: str | None = Query(default=None, min_length=1, max_length=200)):
-    params = {"owner": owner(request), "offset": max(0, offset), "limit": max(1, min(limit, 200)),
+    path = f"/jobs/{checked_id(job_id)}/comments"
+    params = {"owner": _job_owner(job_id, request), "offset": max(0, offset), "limit": max(1, min(limit, 200)),
               "sort": sort, "scope": scope}
     if root_id is not None:
         params["root_id"] = root_id
@@ -247,7 +272,7 @@ def comments(job_id: str, request: Request, offset: int = 0, limit: int = 100,
         params["top"] = top
     if comment_id is not None:
         params["comment_id"] = comment_id
-    return service_request("GET", f"/jobs/{checked_id(job_id)}/comments", params=params)
+    return service_request("GET", path, params=params)
 
 
 @router.get("/comment-api/jobs/{job_id}/export")
@@ -257,9 +282,9 @@ def export(job_id: str, request: Request, sort: CommentSort = "collected", scope
     checked_id(job_id)
     if not settings.comment_crawler_url or not settings.comment_crawler_token:
         raise HTTPException(503, "评论服务尚未配置。")
+    params = {"owner": _job_owner(job_id, request), "sort": sort, "scope": scope}
     client = httpx.Client(timeout=60, trust_env=False, verify=service_tls_context())
     try:
-        params = {"owner": owner(request), "sort": sort, "scope": scope}
         if root_id is not None:
             params["root_id"] = root_id
         if top is not None:

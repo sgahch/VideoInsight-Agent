@@ -84,12 +84,15 @@ class SQLiteTaskStore:
         conn.execute(_INDEX_CLIENT_ID)
         conn.execute(_INDEX_CLIENT_HISTORY)
 
-    def create(self, request: AnalyzeRequest, *, task_id: str | None = None) -> TaskRecord:
+    def create(
+        self, request: AnalyzeRequest, *, task_id: str | None = None, owner_id: str | None = None,
+    ) -> TaskRecord:
         now = datetime.now()
         task = TaskRecord(
             task_id=task_id or uuid4().hex,
             status=TaskStatus.queued,
             request=request,
+            owner_id=owner_id if owner_id is not None else request.client_id,
             created_at=now,
             updated_at=now,
         )
@@ -105,13 +108,23 @@ class SQLiteTaskStore:
                         task.request.model_dump_json(),
                         task.created_at.isoformat(timespec="seconds"),
                         task.updated_at.isoformat(timespec="seconds"),
-                        task.request.client_id,
+                        task.owner_id,
                     ),
                 )
                 conn.commit()
             finally:
                 conn.close()
         return task
+
+    def adopt_browser_tasks(self, client_id: str, owner_id: str, *, task_id: str | None = None) -> None:
+        """Move only this browser's rows. Keep request identities for worker configuration."""
+        sql = "UPDATE tasks SET client_id = ? WHERE client_id = ?"
+        params = [owner_id, client_id]
+        if task_id is not None:
+            sql += " AND task_id = ?"
+            params.append(task_id)
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute(sql, params)
 
     def get(self, task_id: str) -> TaskRecord | None:
         with self._lock:
@@ -216,7 +229,7 @@ class SQLiteTaskStore:
                    WHERE task_id = ? AND client_id IS ? AND status = 'succeeded'
                    ON CONFLICT (task_id, feature) DO UPDATE
                    SET version = excluded.version, content = excluded.content""",
-                (version, feature, content, task.task_id, task.request.client_id),
+                (version, feature, content, task.task_id, task.owner_id),
             )
             return bool(cursor.rowcount)
 
@@ -366,6 +379,7 @@ class SQLiteTaskStore:
             task_id=row["task_id"],
             status=TaskStatus(row["status"]),
             request=request,
+            owner_id=row["client_id"],
             created_at=datetime.fromisoformat(row["created_at"]),
             updated_at=datetime.fromisoformat(row["updated_at"]),
             used_at=datetime.fromisoformat(row["used_at"]) if row["used_at"] else None,

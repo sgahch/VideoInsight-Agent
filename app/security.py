@@ -21,12 +21,13 @@ from __future__ import annotations
 
 import logging
 import secrets
+from contextvars import ContextVar
 from urllib.parse import unquote
 
 from fastapi import Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 
-from app.account_auth import _owner, account_identity, login_required, session_account
+from app.account_auth import ACCOUNT_OWNER_PREFIX, _owner, account_identity, login_required, session_account
 from app.config import settings
 
 
@@ -37,6 +38,11 @@ AUTH_COOKIE_NAME = "videoinsight_token"
 AUTH_COOKIE_MAX_AGE = 7 * 24 * 60 * 60
 # 浏览器在数据请求上携带的账号身份标识，用于探测「账号已切换」的过期配置。
 ACCOUNT_ID_HEADER = "X-VideoInsight-Account-Id"
+_admin_task_owner: ContextVar[str | None] = ContextVar("admin_task_owner", default=None)
+
+
+def admin_task_owner() -> str | None:
+    return _admin_task_owner.get()
 
 # 必须匿名可达的路径：
 # - "/" 与 /static：页面本身和它的 JS/CSS 得先加载出来，才能让用户输入令牌
@@ -106,7 +112,13 @@ async def auth_middleware(request: Request, call_next) -> Response:
             content={"code": "account_changed", "detail": "检测到账号已切换，请刷新页面后重新配置。"},
         )
     token = _owner.set(account.owner if account else None)
+    # Only task ownership changes for administrators. Platform credentials and
+    # other account policies still use the existing regular-user owner context.
+    admin_token = _admin_task_owner.set(
+        f"{ACCOUNT_OWNER_PREFIX}{account_identity(account)}" if account and account.is_admin else None
+    )
     try:
         return await call_next(request)
     finally:
+        _admin_task_owner.reset(admin_token)
         _owner.reset(token)

@@ -36,7 +36,7 @@
     return select;
   }
 
-  function mount(box, {jobId, sourceTaskId, request, renderComment, onMissing}) {
+  function mount(box, {jobId, taskId, sourceTaskId, request, renderComment, onMissing}) {
     const status = element("div", "正在读取评论…", "comments-summary");
     status.setAttribute("role", "status");
     const problem = element("p", "", "comments-empty");
@@ -69,6 +69,7 @@
     let active = false, offset = 0, timer, currentRequest, lastPageKey;
     let disposed = false;
     const jobPath = () => `/comment-api/jobs/${encodeURIComponent(jobId)}`;
+    const scoped = (url) => CommentUtils.withTaskId(url, taskId);
 
     async function inheritedJob(options) {
       const seen = new Set();
@@ -76,7 +77,7 @@
         seen.add(id);
         const source = await request(`/tasks/${encodeURIComponent(id)}`, options);
         const diagnostics = source.result?.diagnostics;
-        if (diagnostics?.comment_job_id) return diagnostics.comment_job_id;
+        if (diagnostics?.comment_job_id) return {jobId: diagnostics.comment_job_id, taskId: id};
         id = diagnostics?.source_task_id;
       }
       return null;
@@ -91,8 +92,8 @@
     function updateExport() {
       if (!jobId) return;
       const links = CommentUtils.exportLinks(jobId, format.value, filters());
-      exportAll.href = links.all;
-      exportFiltered.href = links.filtered;
+      exportAll.href = scoped(links.all);
+      exportFiltered.href = scoped(links.filtered);
     }
 
     async function load() {
@@ -114,10 +115,10 @@
           const inherited = await inheritedJob(options);
           if (controller.signal.aborted) return;
           if (!inherited) { onMissing(); return; }
-          jobId = inherited;
+          ({jobId, taskId} = inherited);
         }
         const base = jobPath();
-        const [job, page] = await Promise.all([request(base, options), request(`${base}/comments?${params}`, options)]);
+        const [job, page] = await Promise.all([request(scoped(base), options), request(scoped(`${base}/comments?${params}`), options)]);
         if (controller.signal.aborted) return;
         shouldPoll = IN_PROGRESS.has(job.status);
         const needsAuthorization = CommentUtils.needsCookieAuthorization(job);
@@ -139,7 +140,7 @@
               scope: "replies", root_id: rootId, sort: params.get("sort"),
               offset: String(replyOffset), limit: String(PAGE_SIZE),
             });
-            return request(`${base}/comments?${query}`);
+            return request(scoped(`${base}/comments?${query}`));
           };
           list.replaceChildren(...page.items.map(row => renderComment(row, true, loadReplies)));
           if (!page.items.length) {
@@ -176,7 +177,7 @@
       if (disposed || retry.disabled || !jobId) return;
       retry.disabled = true;
       try {
-        await request(`${jobPath()}/retry`, {method: "POST"});
+        await request(scoped(`${jobPath()}/retry`), {method: "POST"});
         offset = 0;
         await load();
       } catch (error) {
