@@ -12,7 +12,8 @@ WITH owned AS MATERIALIZED (
     SELECT task_id, created_at, result_json,
            COALESCE(NULLIF(json_extract(result_json, '$.title'), ''),
                     NULLIF(json_extract(result_json, '$.media.title'), ''), '未命名视频') AS title,
-           COALESCE(json_extract(result_json, '$.diagnostics.asr_timestamps'), 1) AS timed
+           COALESCE(json_extract(result_json, '$.diagnostics.asr_timestamps'), 1) AS timed,
+           json_extract(result_json, '$.diagnostics.legacy_study_transcript') AS legacy
     FROM tasks
     WHERE client_id IS :owner AND status = 'succeeded' AND json_valid(result_json)
 ), excerpts AS (
@@ -25,13 +26,23 @@ WITH owned AS MATERIALIZED (
         THEN json_extract(o.result_json, '$.segments')
         ELSE json_array(json_object('text', json_extract(o.result_json, '$.transcript'))) END) i
     WHERE i.type = 'object'
-), found AS (
+), found AS MATERIALIZED (
     SELECT *, instr(lower(body), lower(:query)) AS position FROM excerpts
     WHERE typeof(body) = 'text'
+), matches AS (
+    SELECT * FROM found WHERE position > 0
+    UNION ALL
+    SELECT o.task_id, o.title, o.created_at, 0, NULL, NULL, NULL,
+           json_extract(o.result_json, '$.transcript'),
+           instr(lower(json_extract(o.result_json, '$.transcript')), lower(:query))
+    FROM owned o
+    WHERE o.legacy AND NOT EXISTS (
+        SELECT 1 FROM found f WHERE f.task_id = o.task_id AND f.position > 0
+    )
 )
 SELECT task_id, title, timed, cue, start, end,
        substr(body, max(1, position - 75), 150 + length(:query)) AS excerpt
-FROM found WHERE position > 0
+FROM matches WHERE position > 0
 ORDER BY created_at DESC, task_id DESC, cue ASC LIMIT :limit OFFSET :offset
 """
 

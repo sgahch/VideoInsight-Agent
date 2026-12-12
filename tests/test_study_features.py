@@ -484,6 +484,8 @@ def test_retimed_legacy_transcript_keeps_existing_study_material(study_env):
 
     assert client.get(url).json() == before
     assert client.get(url + "/translation").json() == translations
+    spanning = client.get("/library/transcript-search", params={"q": "视频。第二句"}).json()["items"]
+    assert len(spanning) == 1 and spanning[0]["task_id"] == task_id
     exported = client.get(f"/tasks/{task_id}/subtitles")
     assert exported.status_code == 200, exported.text
     assert "00:00:08,000 --> 00:00:11,000" in exported.text
