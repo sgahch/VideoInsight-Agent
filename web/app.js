@@ -876,11 +876,15 @@
       parent.normalize();
     });
     output.querySelectorAll('.is-current').forEach(row => row.classList.remove('is-current'));
+    const result = state.currentTask?.result;
+    if (fromStudy && result?.diagnostics?.legacy_study_transcript === true) {
+      const location = window.VideoTranscript.legacyStudyAnchor(result.transcript, result.segments, paragraph, offset ?? 0);
+      if (location) ({ paragraph, offset } = location);
+    }
     const pieces = Number.isInteger(paragraph)
       ? [...output.querySelectorAll('[data-paragraph="' + paragraph + '"]')] : [];
     let target = pieces[0];
     if (Number.isInteger(offset) && pieces.length && anchorText) {
-      const result = state.currentTask?.result;
       const original = window.VideoTranscript.transcriptBlocks(result.transcript, result.segments,
         result.media?.source_kind, result.diagnostics?.asr_timestamps !== false)[paragraph]?.text || '';
       const at = Array.from(original).slice(0, offset).join('').length;

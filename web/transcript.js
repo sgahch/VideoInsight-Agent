@@ -132,7 +132,34 @@
     return rows;
   }
 
-  const api = {transcriptBlocks, readingParagraphs, youtubeTimeLink};
+  function legacyStudyAnchor(transcript, segments, paragraph, offset) {
+    if (!Number.isInteger(paragraph) || paragraph < 0 || !Number.isInteger(offset) || offset < 0) return null;
+    if (!Array.isArray(segments) || segments.map(segment => segment.text).join('') !== transcript) return null;
+    const lines = [...transcript.matchAll(/[^\r\n]+/g)].filter(line => line[0].trim());
+    const line = lines[paragraph];
+    if (!line) return null;
+    const characters = Array.from(line[0].trim());
+    if (offset >= characters.length) return null;
+    const leading = line[0].length - line[0].trimStart().length;
+    const target = line.index + leading + characters.slice(0, offset).join('').length;
+    let cursor = 0;
+    let source = 0;
+    for (const { text } of segments) {
+      const end = cursor + text.length;
+      if (text.trim()) {
+        if (target < end) {
+          const trimmed = text.trimStart();
+          const local = Math.max(0, target - cursor - (text.length - trimmed.length));
+          return { paragraph: source, offset: Array.from(trimmed.slice(0, local)).length };
+        }
+        source++;
+      }
+      cursor = end;
+    }
+    return null;
+  }
+
+  const api = {transcriptBlocks, readingParagraphs, youtubeTimeLink, legacyStudyAnchor};
   if (typeof module === 'object' && module.exports) module.exports = api;
   else root.VideoTranscript = api;
 })(typeof window !== 'undefined' ? window : globalThis);

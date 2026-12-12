@@ -49,7 +49,9 @@ class StudyDocument:
 def study_document(result: AnalysisResult) -> StudyDocument:
     timed = result.diagnostics.get("asr_timestamps", True)
     segments = [(s.text.strip(), s.start, s.end) for s in result.segments if s.text.strip()]
-    if not segments or result.media.source_kind == "image_post":
+    # Backfilled cue times leave the source IDs in saved learning material intact.
+    legacy_study = result.diagnostics.get("legacy_study_transcript") is True
+    if not segments or result.media.source_kind == "image_post" or legacy_study:
         text = result.transcript
         separators = r"\r?\n\r?\n(?=\[图片 \d+\]\r?\n)" if result.media.source_kind == "image_post" else r"\r?\n"
         segments = [(line.strip(), None, None) for line in re.split(separators, text) if line.strip()]

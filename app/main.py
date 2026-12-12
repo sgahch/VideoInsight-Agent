@@ -1146,7 +1146,10 @@ def export_subtitles(task_id: str, format: Literal["srt", "vtt"] = "srt",
         raise HTTPException(404, "Task not found")
     if task.result is None or not task.result.diagnostics.get("asr_timestamps", True):
         raise HTTPException(409, "此任务没有真实时间戳，无法导出字幕。")
-    try: content = render_subtitles(task.result.segments, format)
+    segments = task.result.segments
+    if task.result.diagnostics.get("legacy_study_transcript") is True:
+        segments = [segment for segment in segments if segment.start < segment.end]
+    try: content = render_subtitles(segments, format)
     except ValueError: raise HTTPException(409, "此任务没有有效字幕时间轴。") from None
     return Response(content, media_type="text/vtt" if format == "vtt" else "application/x-subrip",
                     headers={"Content-Disposition": f'attachment; filename="{task_id}.{format}"'})

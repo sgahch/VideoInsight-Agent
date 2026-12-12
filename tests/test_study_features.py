@@ -458,3 +458,33 @@ def test_obsidian_exports_saved_subtitle_pairs_comment_quotes_and_chapter_eviden
         assert "课程用了文件指纹。" in subtitle and "示例译文（en）" in subtitle
         assert "subtitles/en.md" in note
     assert client.get(url + "/obsidian", headers={"X-Client-Id": "bob"}).status_code == 404
+
+
+def test_retimed_legacy_transcript_keeps_existing_study_material(study_env):
+    client, store, _ = study_env
+    first = "第一句来自原始视频。"
+    second = "第二句说明了缓存的细节。"
+    unverified = "这句暂时缺少可靠的时间锚点。"
+    task_id = seed_task(store, texts=(first + second + unverified,), plain=True, comments=[
+        CommentItem(comment_id="evidence", content="缓存部分很清楚。"),
+    ])
+    url = f"/tasks/{task_id}/study"
+    client.post(url + "/chapters").raise_for_status()
+    client.post(url + "/translation", json={"language": "en"}).raise_for_status()
+    client.post(url + "/comment-report").raise_for_status()
+    before = client.get(url).json()
+    translations = client.get(url + "/translation").json()
+
+    result = store.get(task_id).result
+    result.segments = [TranscriptSegment(start=2, end=5, text=first),
+                       TranscriptSegment(start=8, end=11, text=second),
+                       TranscriptSegment(start=0, end=0, text=unverified)]
+    result.diagnostics.update(asr_timestamps=True, legacy_study_transcript=True)
+    store.set_succeeded(task_id, result)
+
+    assert client.get(url).json() == before
+    assert client.get(url + "/translation").json() == translations
+    exported = client.get(f"/tasks/{task_id}/subtitles")
+    assert exported.status_code == 200, exported.text
+    assert "00:00:08,000 --> 00:00:11,000" in exported.text
+    assert unverified not in exported.text

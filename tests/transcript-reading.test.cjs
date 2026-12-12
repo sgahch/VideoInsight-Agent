@@ -81,3 +81,14 @@ test('YouTube timestamp links keep the real video ID on official hosts', () => {
   assert.equal(youtubeTimeLink('https://www.youtube.com.example.com/watch?v=dQw4w9WgXcQ', 85), null);
   assert.equal(youtubeTimeLink('https://www.youtube.com/watch?v=dQw4w9WgXcQ', -1), null);
 });
+
+
+test('saved learning anchors map to the same phrase after the original text receives sentence cues', () => {
+  const { legacyStudyAnchor } = require('../web/transcript.js');
+  const segments = [{ text: '   第一段😊。 ' }, { text: '再谈缓存问题。\r\n\r\n' }, { text: '另一个片段。' }];
+  const original = segments.map(segment => segment.text).join('');
+  assert.deepEqual(legacyStudyAnchor(original, segments, 0, 8), { paragraph: 1, offset: 2 });
+  assert.deepEqual(legacyStudyAnchor(original, segments, 1, 1), { paragraph: 2, offset: 1 });
+  assert.equal(legacyStudyAnchor(original, segments, 0, 200), null);
+  assert.equal(legacyStudyAnchor(original + '意外变化', segments, 0, 1), null);
+});
