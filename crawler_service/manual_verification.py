@@ -21,10 +21,17 @@ REQUIRED = "抖音要求人机验证，授权和已有评论已保留。请在�
 MAX_IMAGE = 1_500_000
 MAX_COMMAND = 8192
 MAX_HOLD_IDLE = 10
+LEGACY_BROWSER_ERRORS = ("抓取未完成（Error）", "抓取未完成（TimeoutError）")
+PAGE_FAILED = "抖音页面未就绪"
+
+
+def saved_count(total: int) -> str:
+    return f"已保存 {total} 条评论。" if total else "还没有抓到评论。"
 
 
 def needs_work_page(job: dict) -> bool:
     return (job.get("message") or "").startswith((
+        *LEGACY_BROWSER_ERRORS, PAGE_FAILED,
         "抖音评论接口未返回可用分页（DataFetchError）", "抖音评论响应为空",
         "抖音评论请求返回网页", "抖音评论响应格式异常", "抖音作品页加载失败",
     ))

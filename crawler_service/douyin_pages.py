@@ -82,6 +82,8 @@ class WorkPage:
         self.first = asyncio.Event()
 
     def capture(self, response):
+        if getattr(getattr(response, "request", None), "method", "GET") != "GET":
+            return
         key = response_key(response.url, self.video)
         if key is not None and len(self.responses) < 64:
             self.responses.setdefault(key, response)
@@ -114,6 +116,10 @@ class WorkPage:
                     await asyncio.wait_for(self.first.wait(), 3)
                 except asyncio.TimeoutError:
                     await self.check_page()
+                    # On desktop the comments may be below the player, without a tab.
+                    section = self.page.locator('[data-e2e="comment-list"]').first
+                    if await section.is_visible():
+                        await section.scroll_into_view_if_needed(timeout=3000)
                     tab = self.page.get_by_role("tab", name=re.compile(r"^评论(?:\s*[\d.万亿+()（）]+)?$")).first
                     if await tab.is_visible() and await tab.get_attribute("aria-selected") != "true":
                         try:
@@ -121,7 +127,7 @@ class WorkPage:
                         except Exception:
                             pass
                     try:
-                        await asyncio.wait_for(self.first.wait(), 4)
+                        await asyncio.wait_for(self.first.wait(), 12)
                     except asyncio.TimeoutError:
                         pass
             await self.check_page()
@@ -159,12 +165,26 @@ class WorkPage:
                     body = None
                 if body is None:
                     raise PageIssue(INVALID) from None
-                raise fetch_issue(body if body.strip() else "account blocked,") from None
+                if not body.strip():
+                    await self.check_page()
+                    raise PageIssue(EMPTY + " 作品页返回了空白内容。") from None
+                raise fetch_issue(body) from None
         else:
             # Use the regular client only for a page not present in the tab.
             # Never retry a refusal or send captured requests a second time.
             await self.check_page()
-            data = await method(*args)
+            try:
+                data = await asyncio.wait_for(method(*args), 25)
+            except asyncio.TimeoutError:
+                raise PageIssue("抖音作品页加载失败，等待评论分页超时。") from None
+            except Exception as exc:
+                if type(exc).__name__ != "DataFetchError":
+                    raise
+                issue = fetch_issue(exc)
+                if str(issue) == EMPTY:
+                    await self.check_page()
+                    raise PageIssue(EMPTY + " 作品页未加载目标分页，接口也没有返回内容。") from None
+                raise issue from None
         if not isinstance(data, dict):
             raise PageIssue(INVALID)
         for item in data.get("comments") or []:

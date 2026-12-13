@@ -242,7 +242,10 @@ def _public_job(data: dict, request: Request) -> dict:
                 data["can_verify"] = True
                 if mv.needs_work_page(data):
                     data["work_page_retry"] = True
-                    if "DataFetchError" in data.get("message", ""):
+                    if data.get("message", "").startswith(mv.LEGACY_BROWSER_ERRORS):
+                        data["message"] = ("上次采集意外中断。" + mv.saved_count(data.get("total", 0))
+                                           + "可从作品页继续，如出现验证画面请手动完成。")
+                    elif "DataFetchError" in data.get("message", ""):
                         data["message"] = "上次请求未取得评论分页。可从原作品页继续，授权和已有评论会保留。"
                 else:
                     data["message"] = mv.STOPPED if data.get("message") == mv.STOPPED else mv.REQUIRED

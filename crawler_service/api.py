@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from typing import Literal
@@ -103,6 +104,40 @@ def stop_process(process):
         process.terminate()
 
 
+DY_IDLE_SECONDS = 120
+
+
+def wait_douyin(process, job_id):
+    """A hung browser must not monopolize the single queue worker."""
+    while True:
+        try:
+            return process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        with lock:
+            job = store.job(job_id)
+            if job and job["status"] == "running":
+                # The human-only viewer has its own three-minute timeout.
+                limit = 200 if job["message"] == mv.WAITING else DY_IDLE_SECONDS
+                if time.time() - job["updated"] < limit:
+                    continue
+                message = (mv.STOPPED if job["message"] == mv.WAITING else
+                           f"{mv.PAGE_FAILED}，连续 {limit} 秒未取得新进度，已释放队列。"
+                           "授权和已保存的评论均已保留，可从作品页继续。")
+                if not store.status(job_id, "partial" if job["total"] else "blocked",
+                                    message, expected=("running",)):
+                    continue
+            stop_process(process)
+        try:
+            return process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            return process.wait(timeout=5)
+
+
 def execute(job_id: str):
     try:
         with lock:
@@ -138,7 +173,10 @@ def execute(job_id: str):
                 if child is not None:
                     child.close()
             processes[job_id] = process
-        code = process.wait()
+        if job["platform"] == "dy" and sys.platform.startswith("linux"):
+            code = wait_douyin(process, job_id)
+        else:
+            code = process.wait()
         job = store.job(job_id)
         if job["status"] == "running":
             store.status(job_id, "partial" if job["total"] else "failed", f"抓取进程已中断（退出码 {code}），可点击继续。", expected=("running",))
@@ -375,7 +413,7 @@ def retry(job_id: str, owner: str, interactive: bool = False, verify: bool = Fal
         if (interactive and sys.platform == "win32" and job["platform"] == "dy"
                 and job["status"] in {"blocked", "partial"}
                 and (job["message"] or "").startswith(("抖音要求人机验证", "抖音人机验证未完成",
-                                                        "抖音人机验证窗口", "抓取未完成（TimeoutError）"))):
+                                                        "抖音人机验证窗口", *mv.LEGACY_BROWSER_ERRORS, mv.PAGE_FAILED))):
             interactive_retries.add(job_id)
         if job_id in executing:
             retry_requested.add(job_id)

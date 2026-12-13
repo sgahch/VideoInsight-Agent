@@ -32,15 +32,40 @@ class PlatformAuthorizationUnconfirmed(Exception):
     pass
 
 
+def capture_failure(exc: BaseException, platform: str, total: int) -> str:
+    """Never forward browser logs, URLs or cookie values to the UI."""
+    detail = str(exc)
+    kind = type(exc).__name__
+    saved = mv.saved_count(total)
+    if "BrowserType.launch" in detail:
+        return f"采集浏览器启动失败（{kind}），请检查浏览器运行环境。{saved}"
+    if "BrowserContext.add_cookies" in detail:
+        return f"平台授权载入失败（{kind}），请检查平台 Cookies 格式。{saved}"
+    if platform == "dy" and kind in {"Error", "TimeoutError", "TargetClosedError"}:
+        reason = "采集浏览器中断"
+        for marker, description in (
+            ("ERR_CONNECTION_RESET", "连接被重置"), ("ERR_NAME_NOT_RESOLVED", "域名解析失败"),
+            ("ERR_CERT_", "证书验证失败"), ("ERR_CONNECTION_TIMED_OUT", "连接超时"),
+            ("Execution context was destroyed", "页面跳转中断了读取"),
+            ("ERR_ABORTED", "页面加载中断"), ("Page.goto", "首页加载失败"),
+            ("Page.title", "读取页面标题失败"), ("Page.evaluate", "读取页面信息失败"),
+        ):
+            if marker in detail:
+                reason = description
+                break
+        return f"{mv.PAGE_FAILED}（{reason}，{kind}）。{saved}可稍后重试。"
+    return f"评论采集中断（{kind}）。{saved}请稍后重试。"
+
+
 async def wait_for_douyin_verification(client, store, job_id, *, interactive, page=None, verification=None):
     if page is None:
         page = getattr(client, "playwright_page", None)
     if page is None:
         return False
     try:
-        title = await asyncio.wait_for(page.title(), 6) if verification is not None else await page.title()
+        title = await asyncio.wait_for(page.title(), 6)
     except asyncio.TimeoutError:
-        raise PlatformVerificationRequired() from None
+        raise PageIssue(mv.PAGE_FAILED + "，读取页面标题超时。") from None
     if not mv.challenge(title):
         return False
     if verification is not None:
@@ -90,6 +115,23 @@ async def check_douyin_account_page(browser_context, store, job_id, *, interacti
         return True
     finally:
         await page.close()
+
+
+def bind_douyin_work(crawler, target_url, collect):
+    """A validated work ID is enough. Video metadata is not a comment dependency."""
+    from app.media_urls import _canonical_shape
+    from urllib.parse import urlsplit
+    # Extract only the numeric ID here. The original URL is never navigated.
+    canonical, short = _canonical_shape(target_url)
+    path = urlsplit(canonical).path
+    video = path.rsplit("/", 1)[-1]
+    if short or not path.startswith("/video/") or not video.isdecimal():
+        raise ValueError("未解析到抖音作品编号")
+
+    async def collect_work():
+        return await collect(crawler.dy_client, video)
+
+    crawler.get_specified_awemes = collect_work
 
 
 async def run(job_id: str, *, interactive: bool = False, verification=None):
@@ -244,7 +286,7 @@ async def run(job_id: str, *, interactive: bool = False, verification=None):
             video_id = args[0] if args else kwargs.get("aweme_id") or kwargs.get("photo_id") or kwargs.get("video_id") or kwargs.get("note_id")
             token = (args[1] if len(args) > 1 else kwargs.get("xsec_token", "")) if platform == "xhs" else ""
             try:
-                if platform == "dy" and (verification is not None or interactive):
+                if platform == "dy" and getattr(client, "playwright_page", None) is not None:
                     async def check_verification():
                         if await wait_for_douyin_verification(
                             client, store, job_id, interactive=not config.HEADLESS, verification=verification
@@ -307,7 +349,7 @@ async def run(job_id: str, *, interactive: bool = False, verification=None):
                     if name and sep:
                         entries.append({"name": name, "value": value, "domain": domain, "path": "/"})
             await context.add_cookies(entries)
-            if platform == "dy" and (interactive or verification is not None):
+            if platform == "dy":
                 original_new_page = context.new_page
 
                 async def entry_page():
@@ -318,7 +360,7 @@ async def run(job_id: str, *, interactive: bool = False, verification=None):
                     return page
 
                 context.new_page = entry_page
-                message = "正在加载抖音验证页。" if verification is not None else "抖音抓取窗口已打开，正在加载抖音页面。"
+                message = "正在加载抖音页面，确认作品访问权限。"
                 store.status(job_id, "running", message, expected=WORKER_STATES)
             if platform == "bili":
                 from urllib.parse import urlsplit
@@ -333,6 +375,8 @@ async def run(job_id: str, *, interactive: bool = False, verification=None):
             return context
 
         crawler.launch_browser = launch
+        if platform == "dy":
+            bind_douyin_work(crawler, target_url, collect)
         await asyncio.wait_for(crawler.start(), timeout=24 * 60 * 60)
         if verification_required:
             raise PlatformVerificationRequired()
@@ -360,6 +404,10 @@ async def run(job_id: str, *, interactive: bool = False, verification=None):
             message = "抖音要求人机验证，服务器的采集窗口已暂停。授权和已有评论已保留。"
         store.status(job_id, "partial" if current["total"] else "blocked",
                      message, expected=WORKER_STATES)
+    except PageIssue as exc:
+        current = store.job(job_id)
+        store.status(job_id, "partial" if current["total"] else "blocked",
+                     f"{exc} 授权和已有评论已保留。", expected=WORKER_STATES)
     except PlatformAuthorizationUnconfirmed:
         current = store.job(job_id)
         store.status(job_id, "partial" if current["total"] else "blocked",
@@ -384,7 +432,7 @@ async def run(job_id: str, *, interactive: bool = False, verification=None):
                 stage = "等待页面响应"
             message = f"抖音人机验证窗口{stage}超时。授权已保留，可点「继续抓取」重试。"
         else:
-            message = f"抓取未完成（{type(exc).__name__}）。请检查登录状态、平台验证或服务器 IP 限制，已抓到的数据已保存。"
+            message = capture_failure(exc, platform, current["total"])
         store.status(job_id, "partial" if current["total"] else "blocked", message, expected=WORKER_STATES)
     finally:
         if client_class is not None and original_pong is not None:
