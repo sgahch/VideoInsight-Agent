@@ -1,10 +1,9 @@
-(() => {
-  "use strict";
-  const $ = (id) => document.getElementById(id);
+function mountComments(root, {search = location.search, signal, onJob} = {}) {
+  const $ = (id) => root.getElementById(id);
   const names = {dy:"抖音",ks:"快手",bili:"B站",xhs:"小红书"};
   const labels = {queued:"排队中",running:"抓取中",completed:"已遍历完成",needs_login:"等待登录",blocked:"需要处理",partial:"部分完成",failed:"抓取失败",cancelled:"已停止",interrupted:"待继续"};
   const active = (job) => job && ["queued","running"].includes(job.status);
-  const navigation = new URLSearchParams(location.search);
+  const navigation = new URLSearchParams(search);
   let selected = navigation.get("job"), offset = 0, current = null, busy = false, poll = null;
   let citedComment = selected && navigation.get("comment");
   let linkedTaskId = selected && navigation.get("task_id");
@@ -70,17 +69,20 @@
     return node;
   }
   const clientId = getClientId();
-  const verification = window.CommentVerification?.mount(api, refresh);
+  const verification = window.CommentVerification?.mount(api, refresh, root, signal);
   async function api(path, options = {}) {
+    signal?.throwIfAborted();
     const headers = {"X-Client-Id":clientId,...options.headers};
     let token = "";
     try { token = localStorage.getItem("videoinsight_auth_token") || ""; } catch (error) { /* 存储不可用 */ }
     if (token) headers["X-Auth-Token"] = token;
     if (options.body) headers["Content-Type"] = "application/json";
     const endpoint = path.startsWith("/jobs/") ? CommentUtils.withTaskId(path,linkedTaskId) : path;
-    const response = await fetch(`/comment-api${endpoint}`,{...options,headers});
+    const response = await fetch(`/comment-api${endpoint}`,{signal,...options,headers});
+    signal?.throwIfAborted();
     if (response.status === 401) {location.assign("/login");throw Error("请重新登录。");}
     const data = await response.json();
+    signal?.throwIfAborted();
     if (!response.ok) throw Error(typeof data.detail === "string" ? data.detail : "请求失败，请稍后重试。");
     return data;
   }
@@ -136,7 +138,8 @@
     }
     citedComment=null;linkedTaskId=null;$("commentReference").hidden=true;
     selected=id;offset=0;renderedPage="";
-    history.replaceState(null,"",`/comments?job=${encodeURIComponent(id)}`);
+    if (onJob) onJob(id);
+    else history.replaceState(null,"",`/comments?job=${encodeURIComponent(id)}`);
     await detail();await refresh();
   }
   async function detail() {
@@ -220,5 +223,9 @@
   platforms().catch(error=>notice(error.message,true));
   refresh().then(showCitation).catch(error=>notice(error.message,true));
   poll=setInterval(()=>{if(!document.hidden)refresh();},4000);
-  window.addEventListener("pagehide",()=>clearInterval(poll));
-})();
+  const stop = () => clearInterval(poll);
+  if (signal) signal.addEventListener("abort", stop, {once:true});
+  else window.addEventListener("pagehide", stop);
+}
+window.mountComments = mountComments;
+if (document.getElementById("jobForm")) mountComments(document);

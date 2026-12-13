@@ -35,7 +35,7 @@
     try { localStorage.removeItem("videoinsight_auth_token"); } catch (_) { /* HttpOnly sessions do not need localStorage. */ }
   }
 
-  function codeSender({ button, endpoint, payload, validate, status, error, code, email, key }) {
+  function codeSender({ button, endpoint, payload, validate, status, error, code, email, key, signal }) {
     const deadlines = new Map();
     let pending = false;
     const recipient = () => email ? email.value.trim().toLowerCase() : key();
@@ -45,8 +45,9 @@
       button.textContent = pending ? "发送中..." : seconds ? `${seconds} 秒后重发` : "获取验证码";
     }
     const timer = setInterval(update, 1000);
-    window.addEventListener("pageshow", update);
-    window.addEventListener("pagehide", event => { if (!event.persisted) clearInterval(timer); });
+    window.addEventListener("pageshow", update, {signal});
+    signal?.addEventListener("abort", () => clearInterval(timer), {once:true});
+    window.addEventListener("pagehide", event => { if (!event.persisted) clearInterval(timer); }, {signal});
     if (email) email.addEventListener("input", () => {
       code.value = "";
       status.textContent = "";
@@ -81,14 +82,17 @@
     return { update };
   }
 
-  for (const button of document.querySelectorAll("[data-toggle-password]")) {
-    button.addEventListener("click", () => {
-      const input = document.getElementById(button.dataset.togglePassword);
-      const visible = input.type === "password";
-      input.type = visible ? "text" : "password";
-      button.textContent = visible ? "隐藏" : "显示";
-      button.setAttribute("aria-pressed", String(visible));
-    });
+  function bindPasswords(root) {
+    for (const button of root.querySelectorAll("[data-toggle-password]")) {
+      button.addEventListener("click", () => {
+        const input = root.getElementById(button.dataset.togglePassword);
+        const visible = input.type === "password";
+        input.type = visible ? "text" : "password";
+        button.textContent = visible ? "隐藏" : "显示";
+        button.setAttribute("aria-pressed", String(visible));
+      });
+    }
   }
-  globalThis.AccountAuth = { post, message, clearLegacyToken, codeSender };
+  bindPasswords(document);
+  globalThis.AccountAuth = { bindPasswords, post, message, clearLegacyToken, codeSender };
 })();

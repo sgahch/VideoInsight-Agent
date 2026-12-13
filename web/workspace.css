@@ -994,3 +994,7 @@ html[data-theme] #agent .chat-input {font-size:14px;line-height:1.65;min-height:
   .workspace-v2[data-view=detail] .reader-pane-tabs button {height:36px}
   #readerContent .transcript-output {padding-top:8px}
 }
+
+.workspace-v2[data-panel]:not([data-panel="settings"]) .settings-page-heading {display:none}
+.workspace-v2 #workspacePanel {align-self:stretch;min-width:0;width:100%}
+.workspace-v2 #accountSecurity[aria-current="page"] {color:var(--accent);background:var(--success-soft)}

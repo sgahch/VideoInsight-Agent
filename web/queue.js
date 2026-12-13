@@ -92,7 +92,9 @@
         $("taskDetailMeta").textContent = [source(task).name, MODES[task.request?.mode] || "视频分析",
           Number.isNaN(created.valueOf()) ? "" : created.toLocaleDateString("zh-CN")].filter(Boolean).join("  ·  ");
         $("taskDetailNotice").hidden = true;
-        document.title = `${options.title(task)} · VideoInsight`;
+        const title = `${options.title(task)} · VideoInsight`;
+        if (window.WorkspacePanels) window.WorkspacePanels.setReaderTitle(title);
+        else document.title = title;
       }
 
       function onTaskUsed(taskId, usedAt) {
@@ -423,7 +425,11 @@
       });
       $("queuePrevious").addEventListener("click", () => { page -= 1; renderTasks(); });
       $("queueNext").addEventListener("click", () => { page += 1; renderTasks(); });
-      window.addEventListener("popstate", route);
+      window.addEventListener("popstate", () => {
+        // Returning from a panel over this reader must not restart playback.
+        if (selectedId && location.pathname === "/view/" + encodeURIComponent(selectedId)) return;
+        route();
+      });
       document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(true); });
       window.addEventListener("pagehide", (event) => {
         if (!event.persisted) { stopped = true; window.clearTimeout(timer); }

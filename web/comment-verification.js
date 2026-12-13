@@ -2,8 +2,8 @@
 // samples in order and never retry input after a network interruption.
 (() => {
   "use strict";
-  function mount(api, refresh) {
-    const byId = id => document.getElementById(id);
+  function mount(api, refresh, root = document, signal) {
+    const byId = id => root.getElementById(id);
     const panel = byId("verificationPanel");
     const image = byId("verificationImage");
     const hint = byId("verificationHint");
@@ -111,7 +111,8 @@
       zoom.textContent = enlarged ? "适应宽度" : "放大画面";
       if (enlarged) image.parentElement.scrollLeft = (image.scrollWidth - image.parentElement.clientWidth) / 2;
     };
-    window.addEventListener("pagehide", close);
+    window.addEventListener("pagehide", close, {signal});
+    signal?.addEventListener("abort", close, {once:true});
     return {sync, close};
   }
   window.CommentVerification = {mount};

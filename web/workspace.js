@@ -26,8 +26,9 @@
   document.getElementById('readerChatTab').addEventListener('click', () => setReaderPane('chat'));
 
   function syncPanel() {
-    const panel = location.hash.slice(1);
-    const isSettings = panel === 'cookies' || panel === 'settings';
+    const panel = location.hash.slice(1).split('?')[0];
+    const inline = panel === 'comments' || panel === 'account';
+    const isSettings = inline || panel === 'cookies' || panel === 'settings';
     if (isSettings) {
       document.body.dataset.panel = panel;
       title.textContent = '模型设置';
@@ -35,7 +36,7 @@
       delete document.body.dataset.panel;
     }
     if (panel === 'agent') setReaderPane('chat');
-    const panelHref = panel === 'cookies' ? '/#cookies' : '#' + panel;
+    const panelHref = inline ? '/' + panel : panel === 'cookies' ? '/#cookies' : '#' + panel;
     document.querySelectorAll('.sidebar-nav-item').forEach(link => {
       const selected = isSettings ? link.getAttribute('href') === panelHref :
         panel === 'agent' ? link.getAttribute('href') === '#agent' : link.id === 'queueHomeLink';
@@ -43,6 +44,7 @@
       if (selected) link.setAttribute('aria-current', 'page');
       else link.removeAttribute('aria-current');
     });
+    window.WorkspacePanels?.sync(panel);
     if (isSettings) window.scrollTo({top: 0});
   }
   function syncNavigation() {

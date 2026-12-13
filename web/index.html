@@ -9,7 +9,7 @@
   <link rel="stylesheet" href="/static/tokens.css?v=20261213-editorial" />
   <link rel="stylesheet" href="/static/styles.css?v=20261213-editorial" />
   <link rel="stylesheet" href="/static/queue.css?v=20261213-editorial" />
-  <link rel="stylesheet" href="/static/workspace.css?v=20261213-editorial" />
+  <link rel="stylesheet" href="/static/workspace.css?v=20261213-panels" />
   <link rel="stylesheet" href="/static/study.css?v=20261213-editorial" />
   <link rel="icon" type="image/svg+xml" href="/static/assets/insight.svg" />
   <link rel="stylesheet" href="/static/components.css?v=20261213-editorial" />
@@ -105,8 +105,8 @@
           <svg id="themeToggleIcon" class="ui-icon" aria-hidden="true"><use href="#icon-moon"/></svg>
           <span id="themeToggleText">深色模式</span>
         </button>
-        <a id="accountSecurity" href="/account" title="账号安全" hidden>
-          <svg class="ui-icon" aria-hidden="true"><use href="#icon-lock"/></svg><span>账号安全</span>
+        <a id="accountSecurity" href="/account" title="个人资料与账号安全" aria-label="个人资料与账号安全" hidden>
+          <svg class="ui-icon" aria-hidden="true"><use href="#icon-lock"/></svg><span>个人资料</span>
         </a>
         <button id="accountLogout" type="button" title="退出登录" aria-label="退出登录" hidden>
           <svg class="ui-icon" aria-hidden="true"><use href="#icon-logout"/></svg>
@@ -116,6 +116,7 @@
 
     <!-- ================= 2. MAIN CANVAS (PC 画布 & 移动端沉浸单列) ================= -->
     <main class="main-canvas">
+      <section id="workspacePanel" hidden></section>
 
       <header class="workspace-heading">
         <h1>视频工作台</h1>
@@ -775,7 +776,7 @@
 
   <script src="/static/comment-utils.js?v=20261211-history"></script>
   <script src="/static/task-comments.js?v=20261213-pages"></script>
-  <script src="/static/queue.js?v=20261213-editorial"></script>
+  <script src="/static/queue.js?v=20261213-panels"></script>
   <script src="/static/platform-cookies.js?v=20261202-cookie-https"></script>
   <script src="/static/client-identity.js?v=20261127"></script>
   <script src="/static/resumable-upload.js?v=20261126-upload1"></script>
@@ -785,7 +786,8 @@
   <script src="/static/study.js?v=20261213-editorial"></script>
   <script src="/static/bilibili-batch.js?v=20261203-batch"></script>
   <script src="/static/app.js?v=20261213-editorial"></script>
-  <script src="/static/workspace.js?v=20261213-editorial"></script>
+  <script src="/static/workspace-panels.js?v=20261213-panels"></script>
+  <script src="/static/workspace.js?v=20261213-panels"></script>
   <dialog id="readingDialog" aria-labelledby="toolsTitle">
     <header><h2 id="toolsTitle">阅读工具</h2><button class="mini-btn" type="button" autofocus id="dismissTools">关闭</button></header>
     <div id="readingActions"></div>
