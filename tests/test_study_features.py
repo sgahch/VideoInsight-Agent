@@ -490,3 +490,182 @@ def test_retimed_legacy_transcript_keeps_existing_study_material(study_env):
     assert exported.status_code == 200, exported.text
     assert "00:00:08,000 --> 00:00:11,000" in exported.text
     assert unverified not in exported.text
+
+
+@pytest.mark.parametrize('operation', ['save', 'remove'])
+def test_stale_study_request_cannot_overwrite_a_new_source_version(study_env, operation):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from app.study import study_document
+
+    _, store, _ = study_env
+    task_id = seed_task(store)
+    old_task = store.get(task_id)
+    old_version = study_document(old_task.result).version
+    ready, resume = Event(), Event()
+    other_store = SQLiteTaskStore(store.db_path)
+
+    def late_write():
+        ready.set()
+        assert resume.wait(5)
+        changes = ({'save': {'frame:1': b'old-image', 'frame-note:1': b'old-note'}}
+                   if operation == 'save' else {'remove': ('frame:1', 'frame-note:1')})
+        return other_store.update_study(old_task, old_version, **changes)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(late_write)
+        try:
+            assert ready.wait(5)
+            result = store.get(task_id).result
+            result.segments[0].text = '修订后的原文。'
+            result.transcript = '修订后的原文。\n随后讲到缓存。'
+            store.set_succeeded(task_id, result)
+            current = store.get(task_id)
+            new_version = study_document(current.result).version
+            assert new_version != old_version
+            assert store.update_study(current, new_version,
+                                      save={'frame:1': b'new-image', 'frame-note:1': b'new-note'})
+        finally:
+            resume.set()
+        accepted = pending.result(timeout=5)
+
+    assert store.read_study(task_id, new_version, 'frame:1') == b'new-image'
+    assert store.read_study(task_id, new_version, 'frame-note:1') == b'new-note'
+    assert store.read_study(task_id, old_version, 'frame:1') is None
+    assert accepted is False
+
+
+def test_study_artifacts_roll_back_together_on_database_error(study_env):
+    import sqlite3
+    from app.study import study_document
+
+    _, store, _ = study_env
+    task = store.get(seed_task(store))
+    version = study_document(task.result).version
+    with sqlite3.connect(store.db_path) as connection:
+        connection.execute("""CREATE TRIGGER reject_frame_note BEFORE INSERT ON task_study
+            WHEN NEW.feature = 'frame-note:1' BEGIN SELECT RAISE(ABORT, 'injected write failure'); END""")
+
+    with pytest.raises(sqlite3.IntegrityError, match='injected write failure'):
+        store.update_study(task, version, save={'frame:1': b'image', 'frame-note:1': b'note'})
+
+    assert store.read_study(task.task_id, version, 'frame:1') is None
+    assert store.read_study(task.task_id, version, 'frame-note:1') is None
+
+
+def test_review_keyword_ownership_schedule_and_source_version(study_env, monkeypatch):
+    client, store, _ = study_env
+    task = seed_task(store, texts=("缓存命中后读取缓存。", "缓存命中后读取缓存。", "别的内容。"))
+    url = f"/tasks/{task}/study/cards"
+    body = {"source": "keyword", "keyword": "缓存"}
+    assert client.get(url).json()["cards"] == []
+    assert client.post(url, json={"source": "keyword", "keyword": "  "}).status_code == 422
+    assert client.post(url, json={"source": "keyword", "keyword": "不存在"}).status_code == 422
+    created = client.post(url, json=body).json()
+    assert created["added"] == 1 and created["skipped"] == 1
+    card, = created["cards"]
+    assert card["front"] == "____命中后读取____。" and card["back"] == "缓存"
+    assert card["block"]["start"] == 0.24 and card["due"]
+    target = f'{url}/{card["id"]}'
+    other = {"X-Client-Id": "bob"}
+    assert client.get(url, headers=other).status_code == 404
+    assert client.post(url, json=body, headers=other).status_code == 404
+    assert client.get(url + "/download", headers=other).status_code == 404
+    assert client.delete(target, headers=other).status_code == 404
+    assert client.post(target, json={"grade": "good"}, headers=other).status_code == 404
+    assert client.post(target, json={"grade": "invalid"}).status_code == 422
+    from app import study_cards
+    now = 1800000000
+    monkeypatch.setattr(study_cards, "now_seconds", lambda: now)
+    for grade, days in [("good", 1), ("good", 6), ("easy", 15), ("again", 1), ("hard", 1)]:
+        result = client.post(target, json={"grade": grade})
+        assert result.status_code == 200, result.text
+        assert result.json() == {"review": {"id": card["id"], "days": days, "next_review": now + days * 86400}}
+        saved, = client.post(url, json=body).json()["cards"]
+        assert not saved["due"] and saved["next_review"] == now + days * 86400
+        assert client.post(target, json={"grade": grade}).status_code == 409
+        now += days * 86400
+        assert client.get(url).json()["cards"][0]["due"]
+    result = store.get(task).result
+    result.segments[0].text = "替换后的原文。"
+    store.set_succeeded(task, result)
+    assert client.get(url).json()["cards"] == []
+    assert client.delete(target).status_code == 404
+
+
+def test_review_bilingual_export_is_stable_and_escaped(study_env, tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    client, store, _ = study_env
+    task = seed_task(store, texts=("<img src=x>第一句[sound:x.mp3]", "下一行"), plain=True)
+    url = f"/tasks/{task}/study/cards"
+    body = {"source": "translation", "language": "en"}
+    assert client.get(url + "/download").status_code == 409
+    assert client.post(url, json=body).status_code == 422
+    client.post(f"/tasks/{task}/study/translation", json={"language": "en"}).raise_for_status()
+    assert client.post(url, json={**body, "language": "zh"}).status_code == 422
+    cards = client.post(url, json=body).json()["cards"]
+    assert len(cards) == 2 and cards[0]["block"]["start"] is None
+    assert cards[0]["back"].startswith("示例译文（en）")
+    guids = []
+    for _ in range(2):
+        response = client.get(url + "/download")
+        assert response.headers["cache-control"] == "private, no-store"
+        assert ".apkg" in response.headers["content-disposition"]
+        path = tmp_path / "export.db"
+        with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+            path.write_bytes(archive.read("collection.anki2"))
+        with closing(sqlite3.connect(path)) as db:
+            assert db.execute("SELECT count(*) FROM cards").fetchone() == (2,)
+            notes = db.execute("SELECT guid, flds FROM notes ORDER BY guid").fetchall()
+            guids.append({g for g, _ in notes})
+            fields = "".join(f for _, f in notes)
+            assert "&lt;img" in fields and "<img" not in fields and "[sound:" not in fields
+            assert "00:00" not in fields
+    assert len(guids[0]) == 2 and guids[0] == guids[1]
+    assert len(client.delete(url + "/" + cards[0]["id"]).json()["cards"]) == 1
+    assert client.get(url).json()["cards"][0]["id"] == cards[1]["id"]
+    client.delete(f"/tasks/{task}").raise_for_status()
+    assert client.get(url).status_code == 404
+
+
+def test_review_ai_requires_exact_evidence_and_ignores_bad_rows(study_env, monkeypatch):
+    from app import study_api
+    client, store, _ = study_env
+    url = f"/tasks/{seed_task(store)}/study/cards"
+    rows = [{"id": 1, "front": "用了什么？", "back": "不在原文"},
+            {"id": 42, "front": "回答", "back": "缓存"},
+            {"id": True, "front": "错误", "back": "文件指纹"}]
+    monkeypatch.setattr(study_api, "_completion", lambda *_: lambda prompt: json.dumps({"cards": rows}))
+    assert client.post(url, json={"source": "ai"}).status_code == 422
+    rows.append({"id": 2, "front": "随后讲到什么？", "back": "缓存"})
+    card, = client.post(url, json={"source": "ai"}).json()["cards"]
+    assert card["back"] == "缓存" and card["block"]["paragraph"] == 1
+    assert card["block"]["text"] == "随后讲到缓存。"
+
+
+def test_review_sqlite_fallback_and_conflict(study_env, tmp_path):
+    import sqlite3
+    from contextlib import closing
+    from types import SimpleNamespace
+    from app.study import study_document
+    from app.study_cards import _database_bytes
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE example (col TEXT)")
+        data = _database_bytes(SimpleNamespace(backup=db.backup))
+    path = tmp_path / "backup.db"
+    path.write_bytes(data)
+    with closing(sqlite3.connect(path)) as backup:
+        assert backup.execute("SELECT * FROM example").fetchall() == []
+
+    client, store, _ = study_env
+    task = store.get(seed_task(store))
+    version = study_document(task.result).version
+    url = f"/tasks/{task.task_id}/study/cards"
+    card, = client.post(url, json={"source": "keyword", "keyword": "缓存"}).json()["cards"]
+    old = store.read_study(task.task_id, version, "cards")
+    client.post(url + "/" + card["id"], json={"grade": "easy"}).raise_for_status()
+    assert not store.update_study(task, version, save={"cards": b"[]"}, expected=("cards", old))
+    assert not client.get(url).json()["cards"][0]["due"]

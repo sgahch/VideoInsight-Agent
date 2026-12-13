@@ -10,7 +10,7 @@ from typing import Literal
 from fastapi import APIRouter, Cookie, Depends, Header, HTTPException, Query, Response
 from pydantic import BaseModel, Field, ValidationError
 
-from app import comments_api
+from app import comments_api, study_cards
 from app.errors import VideoInsightError, WorkflowError
 from app.llm_settings import analyzer_for
 from app.media_urls import media_platform
@@ -33,6 +33,16 @@ Language = Literal["zh", "en"]
 class TranslationInput(BaseModel):
     language: Language = "en"
     page: int = Field(default=1, ge=1)
+
+
+class CardsInput(BaseModel):
+    source: Literal["keyword", "translation", "ai"]
+    keyword: str = Field(default="", max_length=80)
+    language: Language = "en"
+
+
+class ReviewInput(BaseModel):
+    grade: study_cards.Grade
 
 
 class FrameInput(BaseModel):
@@ -319,6 +329,84 @@ def create_study_router(*, get_store, get_settings, owned_task, client_id, media
             raise HTTPException(409, "还没有已保存的译文。")
         return _attachment(bilingual_markdown(document, translated, language), "text/markdown",
                            f"{task_id}-{language}.md")
+
+    def read_cards(task, document):
+        raw = get_store().read_study(task.task_id, document.version, "cards")
+        return raw, json.loads(raw) if raw else []
+
+    def save_cards(task, document, previous, cards):
+        content = json.dumps(cards, ensure_ascii=False).encode()
+        if not get_store().update_study(task, document.version, save={"cards": content},
+                                        expected=("cards", previous)):
+            raise HTTPException(409, "原文或卡片已变动，请刷新卡片后再试。")
+
+    @router.get("/tasks/{task_id}/study/cards")
+    def get_cards(task_id: str, x_client_id: str | None = Header(default=None)):
+        task, document = load(task_id, client_id(x_client_id))
+        return study_cards.describe(read_cards(task, document)[1], document)
+
+    @router.post("/tasks/{task_id}/study/cards")
+    def add_cards(task_id: str, body: CardsInput, x_client_id: str | None = Header(default=None)):
+        task, document = load(task_id, client_id(x_client_id))
+        raw, cards = read_cards(task, document)
+        if len(cards) >= study_cards.LIMIT:
+            raise HTTPException(409, "卡片已满，请先移除不再需要的卡片。")
+        try:
+            if body.source == "keyword":
+                candidates = study_cards.keyword_cards(document, body.keyword)
+                empty = "没有包含这个词的完整例句，请换个关键词。"
+            elif body.source == "translation":
+                saved = _saved_translations(get_store(), task, document, body.language)
+                candidates = ((b.id, b.text, saved[b.id]) for b in document.blocks if b.id in saved)
+                empty = "还没有这个语种的译文，请先在双语字幕中翻译。"
+            else:
+                candidates = study_cards.ai_cards(document, _completion(task, get_settings()))
+                empty = "没有找到能与原文核对的问答，请重试或使用关键词挖空。"
+            added, skipped, full = study_cards.merge(cards, candidates, body.source)
+        except VideoInsightError as exc:
+            raise HTTPException(422, str(exc)) from None
+        if not added and not skipped:
+            raise HTTPException(422, empty)
+        if added:
+            save_cards(task, document, raw, cards)
+        return {**study_cards.describe(cards, document), "added": added, "skipped": skipped, "full": full}
+
+    @router.get("/tasks/{task_id}/study/cards/download")
+    def download_cards(task_id: str, x_client_id: str | None = Header(default=None),
+                       client_cookie: str | None = Cookie(default=None, alias=client_cookie_name)):
+        task, document = load(task_id, media_client_id(x_client_id, client_cookie))
+        _, cards = read_cards(task, document)
+        if not cards:
+            raise HTTPException(409, "还没有可导出的卡片。")
+        package = study_cards.anki_package(task_id, task.result.media.title or "", cards, document)
+        return _attachment(package, "application/octet-stream", f"{task_id}.apkg")
+
+    def change_card(task_id, owner, card_id, grade):
+        task, document = load(task_id, owner)
+        raw, cards = read_cards(task, document)
+        for index, card in enumerate(cards):
+            if card["id"] != card_id:
+                continue
+            if grade is None:
+                cards.pop(index)
+            else:
+                now = study_cards.now_seconds()
+                if card["next_review"] > now:
+                    raise HTTPException(409, "这张卡已复习，请刷新卡片。")
+                cards[index] = study_cards.schedule(card, grade, now)
+            save_cards(task, document, raw, cards)
+            if grade is not None:
+                return {"review": {key: cards[index][key] for key in ("id", "days", "next_review")}}
+            return study_cards.describe(cards, document)
+        raise HTTPException(404, "卡片不存在，请刷新卡片。")
+
+    @router.post("/tasks/{task_id}/study/cards/{card_id}")
+    def review_card(task_id: str, card_id: str, body: ReviewInput, x_client_id: str | None = Header(default=None)):
+        return change_card(task_id, client_id(x_client_id), card_id, body.grade)
+
+    @router.delete("/tasks/{task_id}/study/cards/{card_id}")
+    def delete_card(task_id: str, card_id: str, x_client_id: str | None = Header(default=None)):
+        return change_card(task_id, client_id(x_client_id), card_id, None)
 
     @router.post("/tasks/{task_id}/study/frames")
     def save_frame(task_id: str, body: FrameInput, x_client_id: str | None = Header(default=None)):

@@ -618,8 +618,8 @@
     const linkTranscript = els.linkMode.value === "transcript";
     els.uploadRealRow.hidden = uploadTranscript;
     els.linkRealRow.hidden = linkTranscript;
-    if (!uploadClient?.running) els.uploadSubmit.textContent = uploadClient?.session ? "继续上传并入队" : "上传并入队";
-    els.linkSubmit.textContent = "加入处理队列";
+    if (!uploadClient?.running) els.uploadSubmit.textContent = uploadClient?.session ? "继续上传" : "上传分析";
+    els.linkSubmit.textContent = "开始分析";
   }
 
   /* ======================================================================
@@ -1655,6 +1655,7 @@
           stopPolling();
           if (error.status === 404) rememberTask(null);
           els.taskMessage.textContent = error.status === 404 ? "任务不存在或已被删除。" : "登录或访问令牌已失效，请重新验证。";
+          if (document.body.dataset.view === "detail") queueView?.onTaskError(els.taskMessage.textContent);
           return;
         }
         failures += 1;
@@ -1710,6 +1711,7 @@
     if (!identityResolved) return;
     const pending = getUploadClient().pending();
     els.uploadResumeHint.hidden = pending.length === 0;
+    $("#workspaceUploadPending").hidden = pending.length === 0;
     if (pending.length) {
       els.uploadResumeHint.textContent = `有未完成的上传：${pending[0].filename}。重新选择原文件并点击上传即可续传；也可以取消此上传。`;
       els.uploadCancel.hidden = false;
@@ -1855,8 +1857,6 @@
       }
       const data = await submitLinkTask(body);
       state.pendingCookieRetry = null;
-      els.videoUrl.value = url;
-      els.linkMode.value = mode;
       await queueView.onSubmitted(data.task_id);
     } catch (error) {
       setTaskStatus("failed", `提交失败：${error.message}`);
@@ -1872,7 +1872,7 @@
     event.preventDefault();
     const mode = els.linkMode.value;
     // 优先使用解析出的干净链接与标签；未解析（如纯链接）时退回输入框原文。
-    const parsed = state.parsedLink;
+    const parsed = state.parsedLink?.input === els.videoUrl.value.trim() ? state.parsedLink : null;
     const url = (parsed && parsed.url) ? parsed.url : els.videoUrl.value.trim();
     const label = (parsed && parsed.url && els.linkLabel.value.trim()) ? els.linkLabel.value.trim() : (parsed ? parsed.label : null);
     await startLinkAnalysis({
@@ -1886,16 +1886,15 @@
   /** 防抖解析分享文案：实时调用 /parse-link 预览干净链接与可编辑标签。 */
   function attachLinkParser() {
     let timer = null;
+    let revision = 0;
     els.videoUrl.addEventListener("input", () => {
       const text = els.videoUrl.value.trim();
-      if (timer) {
-        clearTimeout(timer);
-      }
-      if (!text) {
-        state.parsedLink = null;
-        els.linkPreview.classList.add("hidden");
-        return;
-      }
+      const current = ++revision;
+      clearTimeout(timer);
+      // A submit during the debounce window must use the new input, not the old preview.
+      state.parsedLink = null;
+      els.linkPreview.classList.add("hidden");
+      if (!text) return;
       timer = setTimeout(async () => {
         try {
           const data = await fetchJson("/parse-link", {
@@ -1903,11 +1902,11 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ text: text }),
           }, 8000);
-          state.parsedLink = data;
+          if (current !== revision || els.videoUrl.value.trim() !== text) return;
+          state.parsedLink = { ...data, input: text };
           renderLinkPreview(data);
-        } catch (error) {
-          state.parsedLink = null;
-          els.linkPreview.classList.add("hidden");
+        } catch {
+          // Submission also parses raw share text on the server.
         }
       }, 350);
     });
@@ -1982,17 +1981,29 @@
     }
     els.historyMessage.textContent = `共 ${tasks.length} 条（最多显示最近 50 条）`;
 
+    let lastDate = "";
+    const dayFormat = new Intl.DateTimeFormat("zh-CN", { year: "numeric", month: "long", day: "numeric" });
     tasks.forEach((task) => {
+      const created = new Date(task.created_at);
+      const day = Number.isNaN(created.valueOf()) ? "日期未知" : dayFormat.format(created);
+      if (day !== lastDate) {
+        const heading = document.createElement("div");
+        heading.className = "history-day";
+        heading.textContent = day;
+        els.historyList.appendChild(heading);
+        lastDate = day;
+      }
       const item = document.createElement("div");
       item.className = "history-mini-item";
       item.dataset.taskId = task.task_id;
 
       const top = document.createElement("div");
       top.className = "history-mini-top";
-      const mode = document.createElement("span");
+      const mode = document.createElement("a");
+      mode.href = "/view/" + encodeURIComponent(task.task_id);
       mode.className = "history-mini-mode";
       mode.textContent = truncate(taskDisplayTitle(task), 30);
-      mode.title = taskDisplayTitle(task);
+      mode.title = taskDisplayTitle(task) + "\n" + formatTime(task.created_at);
       const badge = document.createElement("span");
       badge.className = `badge ${STATUS_BADGE[task.status] || "badge-muted"}`;
       badge.textContent = STATUS_TEXT[task.status] || task.status;
@@ -2006,8 +2017,6 @@
 
       const meta = document.createElement("div");
       meta.className = "history-mini-meta";
-      const time = document.createElement("span");
-      time.textContent = formatTime(task.created_at);
       const usedAt = taskUsedAt(task);
       if (usedAt) {
         const used = document.createElement("span");
@@ -2024,11 +2033,14 @@
         event.stopPropagation();
         deleteHistoryTask(task.task_id);
       });
-      meta.prepend(time);
       meta.append(del);
 
       item.append(top, url, meta);
-      item.addEventListener("click", () => openHistoryTask(task.task_id));
+      item.addEventListener("click", (event) => {
+        if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        openHistoryTask(task.task_id);
+      });
       els.historyList.appendChild(item);
     });
 
@@ -2043,9 +2055,9 @@
   }
 
   /** 回看某个历史任务。 */
-  async function openHistoryTask(taskId) {
+  async function openHistoryTask(taskId, navigation) {
     els.taskCookieNotice.hidden = true;
-    queueView?.showDetail(taskId);
+    queueView?.showDetail(taskId, navigation);
     stopPolling();
     inlineComments?.setActive(false);
     const version = state.watchVersion;
@@ -2073,6 +2085,24 @@
     }
   }
 
+  function forgetDeletedTask(taskId) {
+    state.chatSessions.delete(taskId);
+    try {
+      const cache = JSON.parse(localStorage.getItem(chatStorageKey()) || "{}");
+      delete cache[taskId];
+      localStorage.setItem(chatStorageKey(), JSON.stringify(cache));
+    } catch (error) { /* Storage may be disabled. */ }
+    if (state.currentTaskId === taskId) {
+      stopPolling();
+      state.currentTaskId = null;
+      state.currentTask = null;
+      rememberTask(null);
+      updateAgentContext();
+      if (document.body.dataset.view === "detail") queueView?.showHome();
+    }
+    state.usedTasks.delete(taskId);
+  }
+
   /** 删除历史任务并刷新列表。 */
   async function deleteHistoryTask(taskId) {
     if (!window.confirm(`确认删除任务 ${taskId}？关联的结果文件与临时文件也会一并删除。`)) {
@@ -2080,21 +2110,8 @@
     }
     try {
       await fetchJson(`/tasks/${taskId}`, { method: "DELETE" }, 15000);
-      state.chatSessions.delete(taskId);
-      try {
-        const cache = JSON.parse(localStorage.getItem(chatStorageKey()) || "{}");
-        delete cache[taskId];
-        localStorage.setItem(chatStorageKey(), JSON.stringify(cache));
-      } catch (error) { /* Storage may be disabled. */ }
-      if (state.currentTaskId === taskId) {
-        stopPolling();
-        state.currentTaskId = null;
-        state.currentTask = null;
-        rememberTask(null);
-        updateAgentContext();
-        queueView?.showHome();
-      }
-      await loadHistory();
+      forgetDeletedTask(taskId);
+      await queueView.refresh(true);
     } catch (error) {
       els.historyMessage.textContent = `删除失败：${error.message}`;
     }
@@ -2110,7 +2127,10 @@
 
   /** 更新对话框右上角的上下文徽章。 */
   function updateAgentContext() {
-    if (!loadModelConfig() && !serverModelConfig) {
+    const hasModel = Boolean(loadModelConfig() || serverModelConfig);
+    const setup = document.getElementById("modelRequired");
+    if (setup) setup.hidden = hasModel;
+    if (!hasModel) {
       els.agentContext.className = "badge badge-danger";
       els.agentContext.textContent = "未配置 API Key";
       els.agentContext.title = "请先在模型设置中配置你的 API Key";
@@ -2151,7 +2171,7 @@
 
     const avatar = document.createElement("div");
     avatar.className = "chat-avatar";
-    avatar.textContent = role === "user" ? "我" : "AI";
+    avatar.textContent = role === "user" ? "我" : "AI 助手";
 
     const content = document.createElement("div");
     content.className = "chat-content";
@@ -2165,8 +2185,10 @@
     }
 
     bubble.append(avatar, content);
-    els.chatMessages.appendChild(bubble);
-    scrollChatToBottom();
+    const log = els.chatMessages;
+    const follow = log.scrollHeight - log.clientHeight - log.scrollTop < 56;
+    log.appendChild(bubble);
+    if (role === "user" || follow) scrollChatToBottom();
     return content;
   }
 
@@ -2204,7 +2226,6 @@
         { error: true },
       );
       scrollToSettings();
-      els.chatInput.focus();
       return;
     }
 
@@ -2232,6 +2253,7 @@
       return;
     }
 
+    document.getElementById("promptMenu").open = false;
     const messages = loadChatMessages(task.task_id).slice();
     const chatEpoch=accountStateEpoch;
     const history = chatHistory(messages);
@@ -2250,6 +2272,7 @@
     const render = () => {
       renderTimer = null;
       if (!thinking.isConnected || chatEpoch!==accountStateEpoch) return;
+      const follow = els.chatMessages.scrollHeight - els.chatMessages.clientHeight - els.chatMessages.scrollTop < 56;
       thinking.classList.remove("is-thinking");
       thinking.innerHTML = renderMarkdown(answer);
       window.VideoEvidence?.decorate(thinking, reply.sources, evidenceOptions(task));
@@ -2259,7 +2282,7 @@
       }
       reply.content = answer.slice(0, 20000);
       saveChatMessages(task.task_id, messages);
-      scrollChatToBottom();
+      if (follow) scrollChatToBottom();
     };
 
     try {
@@ -2289,12 +2312,13 @@
       );
     } catch (error) {
       if (!thinking.isConnected) return;
+      const follow = els.chatMessages.scrollHeight - els.chatMessages.clientHeight - els.chatMessages.scrollTop < 56;
       thinking.classList.remove("is-thinking");
       const message = error.name === "AbortError" ? "连接超时，请稍后重试。" : error.message;
       failureMessage = `提问失败：${message}`;
       thinking.innerHTML = renderMarkdown(answer ? `${answer}\n\n生成中断：${message}` : `提问失败：${message}`);
       thinking.parentElement.classList.add("is-error");
-      scrollChatToBottom();
+      if (follow) scrollChatToBottom();
     } finally {
       window.clearTimeout(renderTimer);
       if(chatEpoch!==accountStateEpoch) return;
@@ -2311,10 +2335,8 @@
 
   /** 平滑滚动到模型设置区。 */
   function scrollToSettings() {
-    const target = document.getElementById("settings");
-    if (target) {
-      target.scrollIntoView({ behavior: "smooth", block: "start" });
-    }
+    if (location.hash !== "#settings") location.hash = "settings";
+    else document.getElementById("settings").scrollIntoView({ block: "start" });
   }
 
   /** 从历史任务中取最近一个成功任务，作为默认对话上下文。 */
@@ -2436,6 +2458,7 @@
     state.pendingCookieRetry = null;
     serverModelConfig = null;
     legacyModelConfig = null;
+    renderModelDependency();
     modelOperationEpoch++;
     modelTestEpoch++;
     modelSaving = false;
@@ -2489,6 +2512,7 @@
     const disabled = !ready || modelSaving;
     for (const control of [els.llmProvider, els.llmBaseUrl, els.llmProtocol, els.llmModel, els.llmApiKey,
       els.saveModelConfig, els.clearModelConfig, els.migrateModelConfig]) control.disabled = disabled;
+
     els.testModelConfig.disabled = disabled || modelTesting;
     els.refreshModelList.disabled = disabled || modelListLoading;
     els.llmModelSelect.disabled = disabled || !discoveredModels.length;
@@ -2551,6 +2575,8 @@
       credential_saved: metadata.credential_saved === true,
       source: metadata.source || "server", sync_scope: metadata.sync_scope || (state.accountId ? "account" : "browser"),
     } : null;
+    syncModelControls();
+    renderModelDependency();
     renderModelState();
     renderModelCredentialHint();
     updateAgentContext();
@@ -2805,8 +2831,13 @@
   function applyTheme(theme) {
     document.documentElement.dataset.theme = theme;
     const isDark = theme !== "light";
-    els.themeToggleIcon.textContent = isDark ? "🌙" : "☀️";
-    els.themeToggleText.textContent = isDark ? "深色模式" : "浅色模式";
+    const useEl = els.themeToggleIcon?.querySelector("use");
+    if (useEl) {
+      useEl.setAttribute("href", isDark ? "#icon-sun" : "#icon-moon");
+    } else if (els.themeToggleIcon) {
+      els.themeToggleIcon.textContent = isDark ? "☀" : "☾";
+    }
+    els.themeToggleText.textContent = isDark ? "浅色模式" : "深色模式";
   }
 
   /** 读取本地主题偏好，默认浅色阅读主题。 */
@@ -2942,13 +2973,60 @@
    * 12. 服务状态
    * ==================================================================== */
 
+  let commentServiceConfigured = false;
+
+  async function refreshCommentDependency() {
+    const status = $("#commentDependency");
+    if (!status) return;
+    if (!commentServiceConfigured) {
+      status.textContent = "未配置独立服务";
+      return;
+    }
+    const epoch = accountStateEpoch;
+    try {
+      const result = await fetchJson("/comment-api/health", {}, 3500);
+      if (epoch === accountStateEpoch) status.textContent = result?.status === "ok" ? "已连接" : "暂不可用";
+    } catch (error) {
+      if (epoch === accountStateEpoch) status.textContent = "暂不可用";
+    }
+  }
+
+  function renderModelDependency(message) {
+    const status = $("#modelDependency");
+    const button = $("#modelDependencyTest");
+    if (!status || !button) return;
+    const model = serverModelConfig;
+    status.textContent = message || (model ? `${model.model} · 待验证` : "未配置");
+    button.disabled = !identityResolved || !model;
+  }
+
+  async function checkModelDependency() {
+    const model = serverModelConfig;
+    const button = $("#modelDependencyTest");
+    if (!identityResolved || !model || button.disabled) return;
+    const epoch = accountStateEpoch;
+    renderModelDependency(`${model.model} · 检查中`);
+    button.disabled = true;
+    let message;
+    try {
+      const result = await fetchJson("/llm/test", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+      }, 60000);
+      message = result?.ok ? `${model.model} · 连接正常` : (result?.error || "连接失败");
+    } catch (error) {
+      message = `连接失败：${error.message}`;
+    }
+    if (epoch === accountStateEpoch && model === serverModelConfig) renderModelDependency(message);
+  }
+
   /** 拉取 /health 并展示服务与默认模式。 */
   async function refreshServiceState() {
     try {
       const health = await fetchJson("/health", {}, 8000);
       if (typeof health?.login_required !== "boolean") throw new Error("Invalid health response");
       els.statusDot.classList.remove("is-offline");
-      els.serviceState.textContent = `服务正常 · 默认 ${health.mock_mode ? "Mock" : "真实"} 模式`;
+      els.serviceState.textContent = `服务在线 · ${health.mock_mode ? "Mock" : "真实"} 模式`;
+      commentServiceConfigured = health.comment_source === "mediacrawler-service";
 
       accountLoginEnabled = health.login_required;
       document.getElementById("accountLogout").hidden = !accountLoginEnabled;
@@ -2978,7 +3056,7 @@
       }
     } catch (error) {
       els.statusDot.classList.add("is-offline");
-      els.serviceState.textContent = "本地服务未连接";
+      els.serviceState.textContent = "服务未连接";
     }
   }
 
@@ -3009,11 +3087,18 @@
   function bindSidebarNav() {
     document.querySelectorAll(".sidebar-nav-item").forEach((item) => {
       item.addEventListener("click", (event) => {
-        if (item.getAttribute("href") === "#agent" && document.body.dataset.view !== "detail") {
+        if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+        if (item.getAttribute("href") === "#agent" && (document.body.dataset.view !== "detail" || document.body.dataset.panel)) {
           event.preventDefault();
           if (state.currentTaskId) {
-            openHistoryTask(state.currentTaskId).then(() => document.getElementById("agent").scrollIntoView({ block: "start" }));
+            const id = state.currentTaskId;
+            openHistoryTask(id, { chat: true }).then(() => {
+              if (location.hash === "#agent" && state.currentTaskId === id) {
+                document.getElementById("agent").scrollIntoView({ block: "start" });
+              }
+            });
           } else {
+            if (document.body.dataset.panel) queueView?.showHome();
             queueView?.notify("请先打开一条视频任务。");
             document.getElementById("queueDashboard").scrollIntoView({ block: "start" });
             return;
@@ -3061,12 +3146,57 @@
 
     els.mediaFile.addEventListener("change", () => {
       const file = els.mediaFile.files && els.mediaFile.files[0];
-      els.fileName.textContent = file ? file.name : "点击或拖入音频、视频或字幕";
+      els.fileName.textContent = file ? file.name : "点击选择或拖入文件";
     });
+  }
+
+  function bindImportMethods() {
+    const methods = $("#workspaceImportMethods");
+    const tabs = [...methods.querySelectorAll('[role="tab"]')];
+    const panels = tabs.map(tab => document.getElementById(tab.getAttribute("aria-controls")));
+    let selected = 0;
+
+    function render() {
+      tabs.forEach((tab, index) => {
+        const active = index === selected;
+        tab.setAttribute("aria-selected", String(active));
+        tab.tabIndex = active ? 0 : -1;
+        panels[index].hidden = !active;
+        panels[index].setAttribute("role", "tabpanel");
+        panels[index].setAttribute("aria-labelledby", tab.id);
+      });
+    }
+
+    tabs.forEach((tab, index) => {
+      tab.addEventListener("click", () => {
+        selected = index;
+        render();
+      });
+      tab.addEventListener("keydown", event => {
+        if (event.key === "Home") selected = 0;
+        else if (event.key === "End") selected = tabs.length - 1;
+        else if (event.key === "ArrowLeft") selected = (index + tabs.length - 1) % tabs.length;
+        else if (event.key === "ArrowRight") selected = (index + 1) % tabs.length;
+        else return;
+        event.preventDefault();
+        render();
+        tabs[selected].focus();
+      });
+    });
+
+    // Keep both drafts mounted when switching, including the native file input.
+    $("#workspace").addEventListener("dragenter", event => {
+      if (event.dataTransfer?.types.includes("Files") && selected !== 1) {
+        selected = 1;
+        render();
+      }
+    });
+    render();
   }
 
   function bindEvents() {
     bindTranscriptCues();
+    bindImportMethods();
     els.uploadForm.addEventListener("submit", submitUpload);
     els.uploadPause.addEventListener("click", () => uploadClient?.pause());
     els.uploadCancel.addEventListener("click", async () => {
@@ -3111,11 +3241,14 @@
     els.newChatBtn.addEventListener("click", () => {
       resetCurrentSession();
       queueView?.showHome();
-      els.videoUrl.focus();
+      $("#workspaceLinkTab").click();
+      window.scrollTo({top: 0});
+      els.videoUrl.focus({preventScroll:true});
     });
     els.copyTranscriptBtn.addEventListener("click", copyTranscript);
     els.chatInput.addEventListener("keydown", (event) => {
-      if (event.key === "Enter") {
+      if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
+        event.preventDefault();
         sendChat(els.chatInput.value);
       }
     });
@@ -3173,6 +3306,7 @@
   async function boot() {
     setIdentityControls(false);
     bindEvents();
+    $("#modelDependencyTest")?.addEventListener("click", checkModelDependency);
     studyView = window.VideoStudy?.mount({
       document, request: fetchJson, copy: copyToClipboard,
       jump: (row) => jumpToStudySource({ ...row, fromStudy: true }),
@@ -3193,6 +3327,7 @@
       isCookieFailure,
       usedAt: taskUsedAt,
       onTasks: renderHistory,
+      onDeleted: forgetDeletedTask,
       onRefreshError: (error) => {
         els.historyMessage.textContent = `状态更新暂时中断，正在重试：${error.message}`;
       },
@@ -3219,6 +3354,7 @@
     renderUploadResumeHint();
     queueView.start();
     const cookieStatus = refreshCookieStatus();
+    const commentDependency = refreshCommentDependency();
     try {
       const configEpoch = accountStateEpoch;
       const configModelOperation = modelOperationEpoch;
@@ -3232,14 +3368,14 @@
         fillModelForm(serverModelConfig || legacyModelConfig);
         if (!legacyConfigCleared && !legacyModelConfig) {
           setModelMessage(serverModelConfig
-            ? (serverModelConfig.source === "account" ? "已加载你保存的模型配置，Key 不会回显。可直接分析和追问。" : "服务器默认模型已就绪，可直接分析和追问。填写自己的 Key 可覆盖默认模型。")
+            ? (serverModelConfig.source === "account" ? "已加载账号保存的模型配置。可先测试连接。" : "已配置服务器默认模型。可先测试连接，也可填写自己的 Key。")
             : "填写模型接口和 Key 后，可先拉取模型列表，再保存配置。", serverModelConfig ? "ok" : "");
         } else if (legacyModelConfig) {
           setModelMessage("检测到当前身份的旧版浏览器配置。点击「迁移旧配置」后，将加密保存到服务器。Key 不会回填到页面。");
         }
       }
     } catch (error) { /* Service state already reports connection errors. */ }
-    await cookieStatus;
+    await Promise.all([cookieStatus, commentDependency]);
   }
 
   boot();

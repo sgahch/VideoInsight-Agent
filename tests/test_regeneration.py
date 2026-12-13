@@ -201,3 +201,48 @@ def test_concurrent_identical_requests_create_one_generation(env):
         replies = list(pool.map(lambda _: submit(client, original.task_id), range(4)))
     assert [r.status_code for r in replies] == [202]*4
     assert len({r.json()['task_id'] for r in replies}) == 1
+
+
+def test_retry_adopts_legacy_generation_after_only_source_was_adopted(env):
+    from fastapi import HTTPException
+    from app.regeneration import RegenerateRequest, RegenerationStore
+
+    _, store, config = env
+    original = source(store)
+    snapshots = RegenerationStore(config)
+    options = RegenerateRequest(idempotency_key='legacy-retry')
+    generated_id, _ = snapshots.create(original.task_id, 'owner', options)
+    # A link submission retry can adopt the source before /auth/me adopts history.
+    new_owner = 'account:admin:fixture'
+    store.adopt_browser_tasks('owner', new_owner, task_id=original.task_id)
+
+    with pytest.raises(HTTPException) as error:
+        snapshots.create(original.task_id, new_owner, options.model_copy(update={'mode': AnalysisMode.interview}))
+    assert error.value.status_code == 409
+    assert store.get(generated_id).owner_id == 'owner'
+
+    retried_id, request = snapshots.create(original.task_id, new_owner, options)
+
+    assert retried_id == generated_id and request is None
+    assert store.get(generated_id).owner_id == new_owner
+    assert store.get(generated_id).request.client_id == 'owner'
+    assert len(store.list_tasks(client_id=new_owner)) == 2
+
+
+@pytest.mark.parametrize('prior_owner', ['another-browser', 'account:' + 'a' * 32])
+def test_retry_never_returns_a_generation_owned_by_someone_else(env, prior_owner):
+    from fastapi import HTTPException
+    from app.regeneration import RegenerateRequest, RegenerationStore
+
+    _, store, config = env
+    original = source(store)
+    snapshots = RegenerationStore(config)
+    options = RegenerateRequest(idempotency_key='separate-owner')
+    generated_id, _ = snapshots.create(original.task_id, 'owner', options)
+    store.adopt_browser_tasks('owner', prior_owner, task_id=generated_id)
+
+    with pytest.raises(HTTPException) as error:
+        snapshots.create(original.task_id, 'owner', options)
+
+    assert error.value.status_code == 404
+    assert store.get(generated_id).owner_id == prior_owner

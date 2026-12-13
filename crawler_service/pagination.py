@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 
 from crawler_service.credentials import LoginExpired
+from crawler_service.douyin_pages import PageIssue, PlatformVerificationRequired, fetch_issue, INVALID, VERIFY, LIMITED, DENIED
 from crawler_service.store import Store
 
 
@@ -58,13 +59,25 @@ class Pager:
                     message = str(result.get("status_msg") or result.get("message") or "").lower()
                     if any(text in message for text in DOUYIN_LOGIN_MESSAGES):
                         raise LoginExpired()
+                    if any(text in message for text in ("安全验证", "人机验证", "验证码", "captcha")):
+                        raise PageIssue(VERIFY)
+                    if "频繁" in message or "频率" in message:
+                        raise PageIssue(LIMITED)
                     if result.get("status_code") is not None:
-                        raise ValueError("抖音没有接受评论请求。")
+                        raise PageIssue(DENIED)
+                if self.platform == "dy" and (
+                    not isinstance(result.get("comments"), list)
+                    or result.get("has_more") not in (0, 1, True, False)
+                    or result.get("cursor") is None
+                ):
+                    raise PageIssue(INVALID)
                 await asyncio.sleep(self.interval)
                 return result
-            except LoginExpired:
+            except (LoginExpired, PageIssue, PlatformVerificationRequired):
                 raise
-            except Exception:
+            except Exception as exc:
+                if self.platform == "dy" and type(exc).__name__ == "DataFetchError":
+                    raise fetch_issue(exc) from None
                 if attempt == 2:
                     raise
                 await asyncio.sleep(2 ** (attempt + 1))
@@ -102,8 +115,11 @@ class Pager:
                     continue
                 try:
                     await self.replies(client, video_id, token, item, row["comment_id"])
-                except LoginExpired:
+                except (LoginExpired, PlatformVerificationRequired):
                     raise
+                except PageIssue as exc:
+                    self.issues.append(f"{exc} 回复尚未取完，授权和已有评论已保留。")
+                    return []
                 except Exception as exc:
                     self.issues.append(f"评论 {row['comment_id']} 的回复未取完（{type(exc).__name__}），可点击继续重试。")
             # Do not advance past a root page while any of its reply streams failed.

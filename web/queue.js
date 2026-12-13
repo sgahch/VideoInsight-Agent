@@ -39,20 +39,26 @@
         $("queueNotice").textContent = message;
       }
 
+      // pushState does not fire hashchange. Tell the shell even for programmatic navigation.
+      function navigate(url) {
+        if (location.pathname + location.hash !== url) history.pushState({}, "", url);
+        window.dispatchEvent(new Event("workspace:navigate"));
+      }
+
       function showHome(push = true) {
         options.stopWatching();
         selectedId = null;
         document.body.dataset.view = "queue";
         delete document.body.dataset.detailLoading;
         $("taskDetailHeader").hidden = true;
-        if (push && location.pathname !== "/") history.pushState({}, "", "/");
+        if (push) navigate("/");
         document.title = "任务工作台 · VideoInsight Agent";
         if (!document.body.dataset.panel) $("queueHomeLink").classList.add("active");
         renderTasks();
         refresh();
       }
 
-      function showDetail(taskId) {
+      function showDetail(taskId, { push = true, chat = false } = {}) {
         selectedId = taskId;
         document.body.dataset.view = "detail";
         document.body.dataset.detailLoading = "true";
@@ -61,8 +67,9 @@
         $("taskDetailMeta").textContent = taskId;
         $("taskDetailNotice").hidden = true;
         const url = `/view/${encodeURIComponent(taskId)}`;
-        if (location.pathname !== url) history.pushState({}, "", url);
+        if (push) navigate(chat ? url + "#agent" : url);
         $("taskDetailHeader").scrollIntoView({ block: "start" });
+        if (push) $("taskDetailTitle").focus({ preventScroll: true });
       }
 
       function onTask(task) {
@@ -81,7 +88,9 @@
         if (selectedId !== task.task_id) return;
         delete document.body.dataset.detailLoading;
         $("taskDetailTitle").textContent = options.title(task);
-        $("taskDetailMeta").textContent = `${MODES[task.request?.mode] || "视频分析"} · ${STATUS[task.status] || task.status} · ${task.task_id.slice(0, 8)}`;
+        const created = new Date(task.created_at);
+        $("taskDetailMeta").textContent = [source(task).name, MODES[task.request?.mode] || "视频分析",
+          Number.isNaN(created.valueOf()) ? "" : created.toLocaleDateString("zh-CN")].filter(Boolean).join("  ·  ");
         $("taskDetailNotice").hidden = true;
         document.title = `${options.title(task)} · VideoInsight`;
       }
@@ -113,8 +122,21 @@
         }
       }
 
+      function icon(name, fallback) {
+        if (!document.createElementNS) return fallback;
+        const ns = "http://www.w3.org/2000/svg";
+        const svg = document.createElementNS(ns, "svg");
+        const use = document.createElementNS(ns, "use");
+        svg.setAttribute("class", "ui-icon");
+        svg.setAttribute("aria-hidden", "true");
+        use.setAttribute("href", "#icon-" + name);
+        svg.append(use);
+        return svg;
+      }
+
       function iconButton(symbol, label, action) {
         const button = element("button", "queue-icon-button", symbol);
+        if (symbol === "×" || symbol === "↻") button.replaceChildren(icon(symbol === "×" ? "trash" : "retry", symbol));
         button.type = "button";
         button.title = label;
         button.setAttribute("aria-label", label);
@@ -140,13 +162,16 @@
           link.append(image);
         } else {
           const mark = element("span", "queue-task-logo queue-task-fallback", platform.name === "本地文件" ? "AV" : "↗");
+          mark.replaceChildren(icon(platform.name === "本地文件" ? "video" : "link", "↗"));
           mark.setAttribute("aria-hidden", "true");
           link.append(mark);
         }
         const content = element("div");
         const title = element("span", "queue-task-title", options.title(task));
         title.title = options.title(task);
-        const subtitle = element("span", "queue-task-source", `${platform.name} · ${platform.label}`);
+        const description = platform.label === title.textContent || platform.label === task.request?.url
+          ? MODES[task.request?.mode] : platform.label;
+        const subtitle = element("span", "queue-task-source", [platform.name, description].filter(Boolean).join(" · "));
         subtitle.title = platform.label;
         content.append(title, subtitle);
         const stage = element("div", "queue-task-stage");
@@ -158,10 +183,17 @@
         } else if (task.status === "queued" && task.queue_position) {
           label = `排队第 ${task.queue_position} 位`;
         } else if (task.status === "failed") {
-          label = needsAuthorization ? "需要平台登录授权" : task.error || "处理失败";
+          label = needsAuthorization ? "需要平台登录授权" :
+            (task.error || "").replace(/^ASR \[[^\]]+\]\s*/, "") || "处理失败";
+        }
+        if (task.status === "failed") {
+          const reason = element("span", "queue-error-reason", label);
+          reason.title = label;
+          content.append(reason);
+          label = "失败";
         }
         const stageLabel = element("span", "queue-task-stage-label", label);
-        stageLabel.title = label;
+        stageLabel.title = task.status === "failed" && task.error ? task.error : label;
         stage.append(stageLabel);
         const usedAt = options.usedAt(task);
         if (usedAt) {
@@ -177,7 +209,7 @@
           stage.append(progress);
         }
         const date = new Date(task.created_at);
-        const time = element("time", "queue-task-time", Number.isNaN(date.valueOf()) ? "" : date.toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }));
+        const time = element("time", "queue-task-time", Number.isNaN(date.valueOf()) ? "" : date.toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }).replace("/", "-"));
         link.append(content, stage, time);
         link.addEventListener("click", (event) => {
           if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
@@ -204,13 +236,17 @@
             if (!window.confirm(task.status === "queued" ? "将此任务移出等待队列？" : "删除此任务及其分析结果？")) return;
             try {
               await options.fetchJson(`/tasks/${task.task_id}`, { method: "DELETE" });
+              options.onDeleted?.(task.task_id);
               notify("任务已删除。");
               await refresh(true);
             } catch (error) { notify(error.message, true); }
           }));
-        } else {
-          const arrow = element("a", "queue-icon-button", "→");
+        }
+        if (task.status !== "failed") {
+          const arrow = element("a", "queue-icon-button queue-open", "→");
+          arrow.replaceChildren(icon("next", "→"));
           arrow.href = link.href;
+          arrow.tabIndex = -1; // The title link already opens this task via keyboard.
           arrow.title = "查看视频详情";
           arrow.setAttribute("aria-label", "查看视频详情");
           arrow.addEventListener("click", (event) => {
@@ -229,7 +265,8 @@
         // Password managers can fill the search field when retrying a task.
         // Only focused editing changes the query; polling reconciles silent fills.
         if (document.activeElement !== searchInput) searchInput.value = searchText;
-        const focused = document.activeElement?.closest(".queue-task-row")?.dataset.taskId;
+        const active = document.activeElement;
+        const focused = active?.closest(".queue-task-row")?.dataset.taskId;
         const visible = tasks.filter((task) =>
           (filter === "all" || task.status === filter) &&
           `${options.title(task)} ${task.request?.url || ""} ${task.request?.label || ""}`.toLocaleLowerCase().includes(search)
@@ -242,10 +279,28 @@
         const pages = Math.max(1, Math.ceil(visible.length / pageSize));
         page = Math.max(1, Math.min(page, pages));
         const start = (page - 1) * pageSize;
-        const nodes = visible.slice(start, start + pageSize).map(taskRow);
+        const list = $("queueTaskList");
+        const existing = new Map([...list.querySelectorAll(".queue-task-row[data-task-id]")].map((row) => [row.dataset.taskId, row]));
+        const nodes = visible.slice(start, start + pageSize).map((task) => {
+          const signature = JSON.stringify([task.status, task.stage, task.progress, options.usedAt(task),
+            options.title(task), task.queue_position, task.error, task.created_at, task.request]);
+          const prev = existing.get(task.task_id);
+          if (prev && prev.dataset.renderSig === signature) return prev;
+          const row = taskRow(task);
+          if (prev && prev.dataset.status !== task.status) row.classList.add("status-changed");
+          row.dataset.renderSig = signature;
+          return row;
+        });
         if (!nodes.length) nodes.push(element("div", "queue-empty", tasks.length ? "没有匹配的任务" : "暂无任务"));
-        $("queueTaskList").replaceChildren(...nodes);
-        if (focused) $("queueTaskList").querySelector(`a[data-task-id="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
+        if (nodes.length !== list.children.length || nodes.some((node, i) => list.children[i] !== node)) {
+          list.replaceChildren(...nodes);
+          if (focused) {
+            const row = nodes.find(node => node.dataset.taskId === focused);
+            const sameAction = row && [...row.querySelectorAll("button, a")].find(node =>
+              node.tagName === active.tagName && node.getAttribute("aria-label") === active.getAttribute("aria-label"));
+            (sameAction || row?.querySelector(".queue-task-link"))?.focus({ preventScroll: true });
+          }
+        }
         $("queuePageLabel").textContent = `${visible.length ? start + 1 : 0}–${Math.min(start + pageSize, visible.length)} / ${visible.length} 条 · 最近 200 条`;
         $("queuePageNumber").textContent = `${page} / ${pages}`;
         $("queuePrevious").disabled = page === 1;
@@ -254,6 +309,7 @@
 
       function renderOverview(data) {
         const counts = data.counts;
+        $("queueAllCount").textContent = counts.running + counts.queued + counts.succeeded + counts.failed;
         $("queueRunningCount").textContent = counts.running;
         $("queueWaitingCount").textContent = counts.queued;
         $("queueDoneCount").textContent = counts.succeeded;
@@ -318,19 +374,31 @@
 
       function route() {
         const match = location.pathname.match(/^\/view\/([a-zA-Z0-9_-]+)\/?$/);
-        if (match) options.openTask(decodeURIComponent(match[1]));
+        if (match) options.openTask(decodeURIComponent(match[1]), { push: false });
         else showHome(false);
       }
 
       $("queueRefresh").addEventListener("click", () => refresh(true));
-      $("queueHomeLink").addEventListener("click", (event) => { event.preventDefault(); showHome(); window.scrollTo({ top: 0 }); });
-      $("backToQueue").addEventListener("click", (event) => { event.preventDefault(); showHome(); window.scrollTo({ top: 0 }); });
+      function returnHome(event) {
+        if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        showHome();
+        if (event.currentTarget === $("backToQueue")) {
+          $("queueDashboard").scrollIntoView({ block: "start" });
+          $("queueTitle").focus({ preventScroll: true });
+        } else window.scrollTo({ top: 0 });
+      }
+      $("queueHomeLink").addEventListener("click", returnHome);
+      $("backToQueue").addEventListener("click", returnHome);
       $("queueFilters").addEventListener("click", (event) => {
         const button = event.target.closest("[data-queue-filter]");
         if (!button) return;
         filter = button.dataset.queueFilter;
         page = 1;
-        $("queueFilters").querySelectorAll("button").forEach((item) => item.setAttribute("aria-selected", String(item === button)));
+        $("queueFilters").querySelectorAll("button").forEach((item) => {
+          item.setAttribute("aria-selected", String(item === button));
+          item.tabIndex = item === button ? 0 : -1;
+        });
         renderTasks();
       });
       $("queueFilters").addEventListener("keydown", (event) => {
@@ -365,7 +433,7 @@
         showHome, showDetail, onTask, onTaskUsed, onTaskError, notify, refresh,
         prepare() {
           const match = location.pathname.match(/^\/view\/([a-zA-Z0-9_-]+)\/?$/);
-          if (match) showDetail(match[1]);
+          if (match) showDetail(match[1], { push: false });
           else document.body.dataset.view = "queue";
         },
         start() { route(); refresh(); },

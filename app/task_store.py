@@ -229,16 +229,31 @@ class SQLiteTaskStore:
             )}
 
     def update_study(self, task: TaskRecord, version: str, *, save: dict[str, bytes] | None = None,
-                     remove: tuple[str, ...] = (), require: str | None = None) -> bool:
+                     remove: tuple[str, ...] = (), require: str | None = None,
+                     expected: tuple[str, bytes | None] | None = None) -> bool:
         """Update related artifacts together, checking ownership inside the write transaction."""
+        from app.study import study_document
+
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             owner = conn.execute(
-                "SELECT 1 FROM tasks WHERE task_id = ? AND client_id IS ? AND status = 'succeeded'",
+                "SELECT result_json FROM tasks WHERE task_id = ? AND client_id IS ? AND status = 'succeeded'",
                 (task.task_id, task.owner_id),
             ).fetchone()
-            if owner is None:
+            if owner is None or not owner['result_json']:
                 return False
+            current = AnalysisResult.model_validate_json(owner['result_json'])
+            if study_document(current).version != version:
+                return False
+            if expected is not None:
+                # Compare inside BEGIN IMMEDIATE so concurrent workers cannot lose a review.
+                feature, previous = expected
+                row = conn.execute(
+                    "SELECT content FROM task_study WHERE task_id = ? AND version = ? AND feature = ?",
+                    (task.task_id, version, feature),
+                ).fetchone()
+                if (row[0] if row else None) != previous:
+                    return False
             if require and not conn.execute(
                 "SELECT 1 FROM task_study WHERE task_id = ? AND version = ? AND feature = ?",
                 (task.task_id, version, require),

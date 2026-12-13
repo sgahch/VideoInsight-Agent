@@ -275,10 +275,19 @@ def test_app_only_suggests_interactive_douyin_retry_to_its_loopback_worker(monke
     from app import comments_api
 
     monkeypatch.setattr(comments_api, "settings", replace(comments_api.settings, comment_crawler_url=crawler_url))
-    monkeypatch.setattr(comments_api, "job", lambda *_: {"platform": "dy", "url": "https://www.douyin.com/video/123"})
     monkeypatch.setattr(comments_api, "prepare_account_cookies", lambda *_: None)
-    monkeypatch.setattr(comments_api, "service_request", lambda method, path, **kwargs: kwargs["params"])
+
+    def service_request(method, path, *, params):
+        assert params["owner"] == "browser"
+        if method == "GET":
+            assert path == "/jobs/" + "1" * 32
+            return {"platform": "dy", "url": "https://www.douyin.com/video/123"}
+        assert method == "POST" and path == "/jobs/" + "1" * 32 + "/retry"
+        return params
+
+    monkeypatch.setattr(comments_api, "service_request", service_request)
     request = Request({"type": "http", "scheme": "https", "path": "/", "client": (peer, 51003),
+                       "query_string": b"",
                        "headers": [(b"host", b"localhost:8000"), (b"x-client-id", b"browser")],
                        "server": ("::1", 8000)})
     params = comments_api.action("1" * 32, "retry", request)

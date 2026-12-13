@@ -41,7 +41,7 @@
     loginTab.tabIndex = mode === "login" ? 0 : -1;
     registerTab.tabIndex = register ? 0 : -1;
     document.getElementById("login-title").textContent = reset ? "重置密码" : register ? "创建账号" : "欢迎回来";
-    document.getElementById("accountNote").textContent = reset ? "验证安全邮箱，设置新的登录密码。" : register ? "验证邮箱，开启你的视频工作台。" : "登录账号，继续探索视频中的价值。";
+    document.getElementById("accountNote").textContent = reset ? "验证安全邮箱，设置新的登录密码。" : register ? "验证邮箱后即可使用工作台。" : "登录后继续整理你的视频资料。";
     document.title = `${reset ? "重置密码" : register ? "注册" : "登录"} · VideoInsight Agent`;
     history.replaceState(null, "", reset ? "/forgot-password" : register ? "/register" : "/login");
   }

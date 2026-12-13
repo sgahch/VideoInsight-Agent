@@ -1,0 +1,173 @@
+"""Read the selected work's own comment pages in the authorized Douyin tab."""
+from __future__ import annotations
+
+import asyncio
+import re
+from urllib.parse import parse_qs, urlsplit
+
+from crawler_service.credentials import LoginExpired
+from crawler_service.manual_verification import allowed, challenge
+
+DENIED = "抖音拒绝了评论请求，已停止采集。请在抖音确认该作品的评论是否可见。"
+LIMITED = "抖音限制了请求频率，已停止采集。请稍后再试。"
+VERIFY = "抖音要求人机验证，请在评论中心完成验证后继续。"
+EMPTY = "抖音评论响应为空，未确认分页。"
+WEB = "抖音评论请求返回网页，未确认分页。"
+INVALID = "抖音评论响应格式异常，未确认分页。"
+
+
+class PlatformVerificationRequired(Exception):
+    """The user must complete verification in the collection tab."""
+
+
+class PageIssue(ValueError):
+    """Only fixed messages may cross the worker boundary."""
+
+
+def fetch_issue(exc):
+    # MediaCrawler appends the entire response to the exception. Never log it.
+    text = str(exc).lower().strip()
+    if text == "account blocked,":
+        return PageIssue(EMPTY)
+    if text in {"blocked", "account blocked", "account blocked, blocked"}:
+        return PageIssue(DENIED)
+    if challenge(text) or "captcha" in text:
+        return PageIssue(VERIFY)
+    if "<html" in text or "<!doctype" in text:
+        return PageIssue(WEB)
+    return PageIssue(INVALID)
+
+
+def response_key(url, video):
+    """Accept only the exact work, stream and requested cursor. No URL replay."""
+    if not allowed(url):
+        return None
+    parts = urlsplit(url)
+    root = "/aweme/v1/web/comment/list/"
+    if parts.path not in (root, root + "reply/"):
+        return None
+    query = parse_qs(parts.query, keep_blank_values=True)
+    reply = parts.path != root
+    if query.get("item_id" if reply else "aweme_id") != [video]:
+        return None
+    cursor = query.get("cursor")
+    if not cursor or len(cursor) != 1 or not re.fullmatch(r"[0-9]{1,20}", cursor[0]):
+        return None
+    parent = query.get("comment_id", [])
+    if reply and (len(parent) != 1 or not re.fullmatch(r"[0-9]{1,30}", parent[0])):
+        return None
+    return (parent[0] if reply else "", int(cursor[0]))
+
+
+def check_status(status):
+    if status == 401:
+        raise LoginExpired()
+    if status == 429:
+        raise PageIssue(LIMITED)
+    if status in (403, 451):
+        raise PageIssue(DENIED)
+    if status >= 400:
+        raise PageIssue("抖音作品或评论暂时无法访问。")
+
+
+class WorkPage:
+    """Observe normal page loads. The existing pager owns writes and checkpoints."""
+
+    def __init__(self, client, video, verify):
+        if not re.fullmatch(r"[0-9]{1,30}", video):
+            raise PageIssue("抖音作品编号无效。")
+        self.client, self.video, self.verify = client, video, verify
+        self.page = client.playwright_page
+        self.responses = {}
+        self.first = asyncio.Event()
+
+    def capture(self, response):
+        key = response_key(response.url, self.video)
+        if key is not None and len(self.responses) < 64:
+            self.responses.setdefault(key, response)
+            if key == ("", 0):
+                self.first.set()
+
+    async def check_page(self):
+        if not allowed(self.page.url):
+            raise PageIssue("抖音作品跳转到了其他站点，已停止采集。")
+        await self.verify()
+        path = urlsplit(self.page.url).path.rstrip("/")
+        if not allowed(self.page.url) or path not in {
+            f"/{kind}/{self.video}" for kind in ("video", "note", "slides")
+        }:
+            raise PageIssue("抖音未打开指定作品，已停止采集。请检查原链接和访问权限。")
+
+    async def __aenter__(self):
+        self.page.on("response", self.capture)
+        try:
+            try:
+                response = await self.page.goto("https://www.douyin.com/video/" + self.video,
+                                                wait_until="domcontentloaded", timeout=20000)
+            except Exception:
+                raise PageIssue("抖音作品页加载失败，请稍后再试。") from None
+            if response is not None:
+                check_status(response.status)
+            await self.check_page()
+            if not self.first.is_set():
+                try:
+                    await asyncio.wait_for(self.first.wait(), 3)
+                except asyncio.TimeoutError:
+                    await self.check_page()
+                    tab = self.page.get_by_role("tab", name=re.compile(r"^评论(?:\s*[\d.万亿+()（）]+)?$")).first
+                    if await tab.is_visible() and await tab.get_attribute("aria-selected") != "true":
+                        try:
+                            await tab.click(timeout=2000)
+                        except Exception:
+                            pass
+                    try:
+                        await asyncio.wait_for(self.first.wait(), 4)
+                    except asyncio.TimeoutError:
+                        pass
+            await self.check_page()
+            await self.client.update_cookies(browser_context=self.page.context)
+            return self
+        except BaseException:
+            self.detach()
+            raise
+
+    def detach(self):
+        self.page.remove_listener("response", self.capture)
+        self.responses.clear()
+
+    async def __aexit__(self, *args):
+        self.detach()
+
+    async def get_aweme_comments(self, video, cursor):
+        return await self.read(("", cursor), self.client.get_aweme_comments, video, cursor)
+
+    async def get_sub_comments(self, video, root, cursor):
+        return await self.read((root, cursor), self.client.get_sub_comments, video, root, cursor)
+
+    async def read(self, key, method, *args):
+        if args[0] != self.video:
+            raise PageIssue("评论与目标作品不匹配，已停止采集。")
+        response = self.responses.get(key)
+        if response is not None:
+            check_status(response.status)
+            try:
+                data = await asyncio.wait_for(response.json(), 8)
+            except Exception:
+                try:
+                    body = await asyncio.wait_for(response.text(), 2)
+                except Exception:
+                    body = None
+                if body is None:
+                    raise PageIssue(INVALID) from None
+                raise fetch_issue(body if body.strip() else "account blocked,") from None
+        else:
+            # Use the regular client only for a page not present in the tab.
+            # Never retry a refusal or send captured requests a second time.
+            await self.check_page()
+            data = await method(*args)
+        if not isinstance(data, dict):
+            raise PageIssue(INVALID)
+        for item in data.get("comments") or []:
+            if isinstance(item, dict) and item.get("aweme_id") is not None and str(item["aweme_id"]) != self.video:
+                raise PageIssue("评论与目标作品不匹配，已停止采集。")
+        return data

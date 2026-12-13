@@ -70,10 +70,17 @@ class RegenerationStore:
             source_request = AnalyzeRequest.model_validate_json(row['request_json'])
             # Keep retries and execution settings for sources originally owned by a browser.
             scope = json.dumps(source_request.client_id)
-            prior = conn.execute('''SELECT r.*, t.status FROM regenerations r JOIN tasks t USING(task_id)
+            prior = conn.execute('''SELECT r.*, t.client_id AS task_owner FROM regenerations r JOIN tasks t USING(task_id)
                 WHERE r.owner=? AND r.source_task_id=? AND r.idem=?''',
                 (scope, source_id, options.idempotency_key)).fetchone()
             if prior:
+                if prior['task_owner'] != owner:
+                    browser_id = source_request.client_id
+                    if not browser_id or browser_id.startswith('account:') or prior['task_owner'] != browser_id:
+                        raise HTTPException(404, 'Task not found')
+                    # The source may have been adopted by a link retry before its
+                    # legacy children. Move only this child inside the transaction.
+                    conn.execute('UPDATE tasks SET client_id=? WHERE task_id=?', (owner, prior['task_id']))
                 if prior['fingerprint'] != fingerprint:
                     raise HTTPException(409, '同一请求标识不能用于不同的生成配置。')
                 return prior['task_id'], None

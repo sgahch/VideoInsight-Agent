@@ -240,8 +240,8 @@ class UnifiedTranscriber:
                 if reporter: reporter.mark_transcribe_started(self.last_duration, len(chunks))
                 output = []
                 for index, chunk in enumerate(chunks):
-                    if monotonic() >= deadline: raise ProviderError("timeout", "转写总时限已到")
-                    remaining = max(1, min(self.settings.asr_timeout_seconds, deadline-monotonic()))
+                    remaining = min(self.settings.asr_timeout_seconds, deadline-monotonic())
+                    if remaining <= 0: raise ProviderError("timeout", "转写总时限已到")
                     data = self._recognize(client, chunk, remaining, local_slot=local_slot)
                     if self.timestamps:
                         from app.adapters.groq_asr import _parse_segments

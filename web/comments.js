@@ -70,6 +70,7 @@
     return node;
   }
   const clientId = getClientId();
+  const verification = window.CommentVerification?.mount(api, refresh);
   async function api(path, options = {}) {
     const headers = {"X-Client-Id":clientId,...options.headers};
     let token = "";
@@ -128,6 +129,11 @@
     if(selected)await detail();
   }
   async function choose(id) {
+    if (id !== selected) {
+      verification?.close();
+      current = null;
+      $("detail").hidden = true;
+    }
     citedComment=null;linkedTaskId=null;$("commentReference").hidden=true;
     selected=id;offset=0;renderedPage="";
     history.replaceState(null,"",`/comments?job=${encodeURIComponent(id)}`);
@@ -137,18 +143,20 @@
     const id = selected, version=++detailVersion, params=filters(), pageOffset=offset, size=Number($("pageSize").value);
     const job=await api(`/jobs/${id}`);
     if(id!==selected||version!==detailVersion)return;
+    verification?.sync(job);
     const needsAuthorization = needsCookieAuthorization(job);
     current=job;$("empty").hidden=true;$("detail").hidden=false;
     $("jobAuthorization").hidden = !needsAuthorization;
     $("detailTitle").textContent=`${names[job.platform]}评论`;
     $("jobStatus").textContent=`${labels[job.status]||job.status} · ${engineLabel(job)}`;
     $("sourceUrl").href=job.url;$("sourceUrl").textContent=job.url;
+    $("jobMessage").hidden = !!job.verification_active && !!verification;
     $("jobMessage").textContent = needsAuthorization
       ? "更新对应平台的授权后，点击继续抓取。已采集的评论会保留。"
       : job.status === "needs_login" ? "此任务缺少平台登录态。已采集的评论会保留。" : job.message || "等待任务开始。";
     $("stats").replaceChildren(...[[job.total,"全部评论"],[job.roots,"一级评论"],[job.replies,"子评论"],[job.pages,"已保存分页"]].map(([n,label])=>{const node=el("div",undefined,"stat");node.append(el("strong",n.toLocaleString()),el("span",label));return node;}));
     $("retry").hidden=active(job)||job.status==="completed"||job.source==="local-browser";
-    $("retry").textContent=job.crawl_report?.roots_end&&job.crawl_report?.displayed_gap?"重新核对":"继续抓取";
+    $("retry").textContent=job.work_page_retry ? "从作品页继续" : job.can_verify ? "验证并继续" : job.crawl_report?.roots_end&&job.crawl_report?.displayed_gap?"重新核对":"继续抓取";
     $("cancel").hidden=!active(job);
     updateExportLinks();
     params.set("offset",String(pageOffset));params.set("limit",String(size));
@@ -177,7 +185,28 @@
       notice(job.message||"本机采集结果已导入。");$("browserSnapshot").value="";await choose(job.id);
     }catch(error){notice(error.message,true);}finally{button.disabled=false;}
   };
-  for(const action of ["retry","cancel"])$(action).onclick=async()=>{if(!current)return;$(action).disabled=true;try{await api(`/jobs/${current.id}/${action}`,{method:"POST"});await refresh();}catch(error){notice(error.message,true);}finally{$(action).disabled=false;}};
+  for (const action of ["retry","cancel"]) $(action).onclick = async () => {
+    if (!current || selected !== current.id) return;
+    if (action === "retry" && current.can_verify && !verification) {
+      notice("未加载验证窗口，请刷新评论中心后重试。", true);
+      return;
+    }
+    const id = current.id;
+    const command = action === "retry" && current.can_verify ? "verify" : action;
+    $(action).disabled = true;
+    try {
+      await api("/jobs/" + id + "/" + command, {method:"POST"});
+      if (id !== selected) return;
+      if (command === "verify") notice("正在加载抖音作品。若显示验证画面，请在此页手动完成。");
+      if (command === "cancel") verification?.close();
+      await detail();
+      await refresh();
+    } catch (error) {
+      notice(error.message, true);
+    } finally {
+      $(action).disabled = false;
+    }
+  };
   $("previous").onclick=async()=>{offset=Math.max(0,offset-Number($("pageSize").value));try{await detail();}catch(error){notice(error.message,true);}};
   $("next").onclick=async()=>{offset+=Number($("pageSize").value);try{await detail();}catch(error){notice(error.message,true);}};
   for(const id of ["commentSort","commentScope","pageSize"])$(id).onchange=async()=>{

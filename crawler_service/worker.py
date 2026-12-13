@@ -4,13 +4,16 @@ import asyncio
 import importlib
 import logging
 import os
+import socket
 import sqlite3
 import sys
 from copy import copy
 from functools import partial
 
 from app.cookies import netscape_cookie_header, netscape_cookie_objects, platform_cookie_host
+from crawler_service import manual_verification as mv
 from crawler_service.pagination import Pager
+from crawler_service.douyin_pages import PageIssue, WorkPage, PlatformVerificationRequired
 from crawler_service.runtime import browser_options, runtime_status, state_dir as runtime_state_dir, upstream_dir
 from crawler_service.store import PLATFORMS, Store
 from crawler_service.cookie_storage import cookie_path
@@ -25,29 +28,32 @@ COOKIE_ORIGINS = {
 }
 
 
-class PlatformVerificationRequired(Exception):
-    pass
-
-
 class PlatformAuthorizationUnconfirmed(Exception):
     pass
 
 
-async def wait_for_douyin_verification(client, store, job_id, *, interactive, page=None):
+async def wait_for_douyin_verification(client, store, job_id, *, interactive, page=None, verification=None):
     if page is None:
         page = getattr(client, "playwright_page", None)
     if page is None:
         return False
-    def challenge(title):
-        return any(word in title for word in ("验证码", "安全验证", "人机验证"))
-    if not challenge(await page.title()):
+    try:
+        title = await asyncio.wait_for(page.title(), 6) if verification is not None else await page.title()
+    except asyncio.TimeoutError:
+        raise PlatformVerificationRequired() from None
+    if not mv.challenge(title):
         return False
+    if verification is not None:
+        if await mv.serve(verification, page, store, job_id):
+            store.status(job_id, "running", "抖音验证页已关闭，正在继续原任务。", expected=WORKER_STATES)
+            return True
+        raise PlatformVerificationRequired()
     if not interactive:
         raise PlatformVerificationRequired()
     await page.bring_to_front()
     store.status(job_id, "running", "抖音要求人机验证，请在弹出的抓取浏览器中手动完成验证；授权已保留，最多等待 3 分钟。", expected=WORKER_STATES)
     deadline = asyncio.get_running_loop().time() + 180
-    while challenge(await page.title()):
+    while mv.challenge(await page.title()):
         if asyncio.get_running_loop().time() >= deadline:
             raise PlatformVerificationRequired()
         current = store.job(job_id)
@@ -57,7 +63,7 @@ async def wait_for_douyin_verification(client, store, job_id, *, interactive, pa
     return True
 
 
-async def check_douyin_account_page(browser_context, store, job_id, *, interactive):
+async def check_douyin_account_page(browser_context, store, job_id, *, interactive, verification=None):
     """Wait for Douyin's own account page to finish restoring the saved session."""
     page = await browser_context.new_page()
     try:
@@ -69,18 +75,24 @@ async def check_douyin_account_page(browser_context, store, job_id, *, interacti
             return False
         if response is not None and response.status == 401:
             raise LoginExpired()
-        await wait_for_douyin_verification(None, store, job_id, interactive=interactive, page=page)
+        await wait_for_douyin_verification(None, store, job_id, interactive=interactive, page=page, verification=verification)
         try:
             await page.wait_for_function("localStorage.getItem('HasUserLogin') === '1'", timeout=6000)
         except Exception:
-            await wait_for_douyin_verification(None, store, job_id, interactive=interactive, page=page)
-            return False
+            if not await wait_for_douyin_verification(
+                None, store, job_id, interactive=interactive, page=page, verification=verification
+            ):
+                return False
+            try:
+                await page.wait_for_function("localStorage.getItem('HasUserLogin') === '1'", timeout=6000)
+            except Exception:
+                return False
         return True
     finally:
         await page.close()
 
 
-async def run(job_id: str, *, interactive: bool = False):
+async def run(job_id: str, *, interactive: bool = False, verification=None):
     state_dir = runtime_state_dir()
     store = Store(state_dir / "comments.db")
     job = store.job(job_id)
@@ -185,18 +197,19 @@ async def run(job_id: str, *, interactive: bool = False):
         client_module = importlib.import_module(f"media_platform.{module_name}.client")
         client_class = getattr(client_module, client_name)
         login_expired = False
+        verification_required = False
         if platform == "dy" and credential_revision is not None:
             original_pong = client_class.pong
             async def authenticated_pong(client, *args, **kwargs):
                 if managed:
                     client.cookie_urls = [COOKIE_ORIGINS[platform]]
                 interactive = not config.HEADLESS
-                refresh_session = await wait_for_douyin_verification(client, store, job_id, interactive=interactive)
+                refresh_session = await wait_for_douyin_verification(client, store, job_id, interactive=interactive, verification=verification)
                 authenticated = await original_pong(client, *args, **kwargs)
                 context = kwargs.get("browser_context") or (args[0] if args else None)
                 if not authenticated and context is not None:
-                    authenticated = await check_douyin_account_page(context, store, job_id, interactive=interactive)
-                    refresh_session = refresh_session or authenticated
+                    authenticated = await check_douyin_account_page(context, store, job_id, interactive=interactive, verification=verification)
+                    refresh_session = refresh_session or authenticated or verification is not None
                 if refresh_session and context is not None:
                     await client.update_cookies(browser_context=context)
                 if not authenticated:
@@ -227,11 +240,27 @@ async def run(job_id: str, *, interactive: bool = False):
             client_class.resolve_short_url = resolve_public_short_url
 
         async def collect(client, *args, **kwargs):
-            nonlocal login_expired
+            nonlocal login_expired, verification_required
             video_id = args[0] if args else kwargs.get("aweme_id") or kwargs.get("photo_id") or kwargs.get("video_id") or kwargs.get("note_id")
             token = (args[1] if len(args) > 1 else kwargs.get("xsec_token", "")) if platform == "xhs" else ""
             try:
+                if platform == "dy" and (verification is not None or interactive):
+                    async def check_verification():
+                        if await wait_for_douyin_verification(
+                            client, store, job_id, interactive=not config.HEADLESS, verification=verification
+                        ):
+                            await client.update_cookies(browser_context=client.playwright_page.context)
+
+                    store.status(job_id, "running", "正在原采集窗口打开抖音作品，读取评论分页。", expected=WORKER_STATES)
+                    async with WorkPage(client, str(video_id), check_verification) as work:
+                        return await pager.run(work, str(video_id), token)
                 return await pager.run(client, str(video_id), token)
+            except PlatformVerificationRequired:
+                verification_required = True
+                return []
+            except PageIssue as exc:
+                pager.issues.insert(0, f"{exc} 授权和已有评论已保留。")
+                return []
             except LoginExpired:
                 # Upstream waits on child tasks without re-raising their exceptions.
                 login_expired = True
@@ -278,7 +307,7 @@ async def run(job_id: str, *, interactive: bool = False):
                     if name and sep:
                         entries.append({"name": name, "value": value, "domain": domain, "path": "/"})
             await context.add_cookies(entries)
-            if platform == "dy" and interactive:
+            if platform == "dy" and (interactive or verification is not None):
                 original_new_page = context.new_page
 
                 async def entry_page():
@@ -289,7 +318,8 @@ async def run(job_id: str, *, interactive: bool = False):
                     return page
 
                 context.new_page = entry_page
-                store.status(job_id, "running", "抖音抓取窗口已打开，正在加载抖音页面。", expected=WORKER_STATES)
+                message = "正在加载抖音验证页。" if verification is not None else "抖音抓取窗口已打开，正在加载抖音页面。"
+                store.status(job_id, "running", message, expected=WORKER_STATES)
             if platform == "bili":
                 from urllib.parse import urlsplit
                 if urlsplit(job["url"]).hostname == "b23.tv":
@@ -304,6 +334,8 @@ async def run(job_id: str, *, interactive: bool = False):
 
         crawler.launch_browser = launch
         await asyncio.wait_for(crawler.start(), timeout=24 * 60 * 60)
+        if verification_required:
+            raise PlatformVerificationRequired()
         if login_expired:
             raise LoginExpired()
         if pager.exhausted and not pager.issues:
@@ -318,12 +350,14 @@ async def run(job_id: str, *, interactive: bool = False):
             store.status(job_id, "partial" if current["total"] else "blocked", message, expected=WORKER_STATES)
     except PlatformVerificationRequired:
         current = store.job(job_id)
-        if not config.HEADLESS:
+        if verification is not None:
+            message = mv.STOPPED
+        elif not config.HEADLESS:
             message = "抖音人机验证未完成，评论采集已停止。授权已保留，可重试并在抓取窗口完成验证。"
         elif sys.platform == "win32":
             message = "抖音要求人机验证，评论采集已停止。请在本机评论中心点击“继续抓取”，并在采集窗口完成验证。授权已保留。"
         else:
-            message = "抖音要求人机验证，服务器的采集窗口无法交互。授权和已有评论已保留。可以在本机评论中心用可见窗口采集。"
+            message = "抖音要求人机验证，服务器的采集窗口已暂停。授权和已有评论已保留。"
         store.status(job_id, "partial" if current["total"] else "blocked",
                      message, expected=WORKER_STATES)
     except PlatformAuthorizationUnconfirmed:
@@ -341,7 +375,7 @@ async def run(job_id: str, *, interactive: bool = False):
         detail = str(exc)
         if "BrowserType.launch" in detail and "mkdtemp" in detail and any(code in detail for code in ("EPERM", "EACCES")):
             message = "因本机临时目录权限不足，抓取浏览器未能启动。请双击 restart.bat 修复环境后继续。已有登录授权保留。"
-        elif platform == "dy" and interactive and type(exc).__name__ == "TimeoutError":
+        elif platform == "dy" and (interactive or verification is not None) and type(exc).__name__ == "TimeoutError":
             if "BrowserType.launch" in detail:
                 stage = "启动"
             elif "Page.goto" in detail:
@@ -366,4 +400,10 @@ async def run(job_id: str, *, interactive: bool = False):
 
 
 if __name__ == "__main__":
-    asyncio.run(run(sys.argv[1], interactive="--interactive" in sys.argv[2:]))
+    fd = os.environ.pop("VI_COMMENT_VIEW_FD", None)
+    if fd is not None:
+        with socket.socket(fileno=int(fd)) as stream:
+            stream.set_inheritable(False)
+            asyncio.run(run(sys.argv[1], verification=stream))
+    else:
+        asyncio.run(run(sys.argv[1], interactive="--interactive" in sys.argv[2:]))

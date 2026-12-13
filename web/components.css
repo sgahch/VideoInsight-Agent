@@ -1,0 +1,39 @@
+/* Shared controls. Scope leaves native media controls and vendor SVGs alone. */
+body {font-family:var(--font-ui); color:var(--text); background-color:var(--bg); accent-color:var(--accent)}
+::selection {background:var(--accent-soft);color:var(--text)}
+:where(input,select,textarea,button) {font:inherit}
+:where(button,a,input,select,textarea,summary,[tabindex]):focus-visible {outline:2px solid var(--border-focus); outline-offset:3px}
+:where(button,a,input,select,textarea,summary) {transition:background-color var(--duration) var(--ease-out), color var(--duration), border-color var(--duration), box-shadow var(--duration)}
+:where(button,summary,select):not(:disabled) {cursor:pointer}
+:where(button,input,select,textarea):disabled {cursor:not-allowed;opacity:.58}
+:where(button,.btn)[aria-busy=true] {cursor:progress}
+:where(.btn,.mini-btn,.button):active:not(:disabled) {transform:translateY(1px)}
+:where(button,a,summary) {touch-action:manipulation}
+:where(input,textarea)::placeholder {color:var(--text-dim)}
+:where(time,progress,.study-stamp,.queue-page-label,.timing-value) {font-variant-numeric:tabular-nums}
+:where(dialog,[role=dialog],.prompt-chips) {background:var(--surface);color:var(--text);border:var(--hairline);box-shadow:var(--shadow-pop);border-radius:var(--radius)}
+dialog::backdrop {background:rgba(6,20,16,.42)}
+body :is(.btn-primary,.btn-agent,.login-submit,.security-submit,.study-primary):not(:disabled) {background:var(--accent);color:var(--on-accent);border-color:transparent}
+body :is(.btn-primary,.btn-agent,.login-submit,.security-submit,.study-primary):hover:not(:disabled) {background:var(--accent-hover);color:var(--on-accent)}
+body :is(.btn,.mini-btn,.form-input,.form-select,.form-textarea,.button) {border-radius:var(--radius-sm);box-shadow:none}
+body :is(.form-input,.form-select,.form-textarea):focus {border-color:var(--border-focus);box-shadow:0 0 0 3px var(--ring)}
+:where([role=tab][aria-selected=true]) {font-weight:600}
+body .badge {font-size:var(--type-caption);font-weight:500}
+body :is(.badge-error,.badge-danger) {color:var(--danger); background:var(--danger-soft)}
+body .badge-success {color:var(--success); background:var(--success-soft)}
+body .badge-warning {color:var(--warning); background:var(--warning-soft)}
+@media(forced-colors:active){
+  :focus-visible,[aria-current=page],[aria-selected=true] {outline:2px solid Highlight;outline-offset:-2px}
+  button,input,select,textarea {border:1px solid ButtonText}
+}
+
+@keyframes vi-enter {from {opacity:0;transform:translateY(6px)} to {opacity:1;transform:none}}
+@keyframes vi-reveal {from {opacity:.35} to {opacity:1}}
+@keyframes vi-tab {from {transform:scaleX(.25)} to {transform:scaleX(1)}}
+@media(prefers-reduced-motion:no-preference) {
+  .workspace-intake,.account-main,.login-form,main>.intro {animation:vi-enter var(--motion-page) var(--ease-out)}
+  .queue-notice:not([hidden]),.prompt-chips,.status-changed .queue-task-stage-label {animation:vi-enter var(--duration) var(--ease-out)}
+  .is-thinking::after {content:"";display:inline-block;background:var(--accent);width:6px;height:6px;border-radius:50%;animation:vi-reveal .7s ease-in-out infinite alternate}
+  dialog[open] {animation:vi-enter var(--motion-panel) var(--ease-out)}
+  .dragover {outline:2px dashed var(--accent);outline-offset:-4px;animation:vi-reveal var(--motion-micro)}
+}

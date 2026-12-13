@@ -564,6 +564,26 @@
       const map = element("markmap-view", null, "study-markmap");
       map.setAttribute("toolbar", "");
       map.setAttribute("theme", "cards");
+      map.setAttribute("color-scheme", document.documentElement.dataset.theme || "light");
+      map.setAttribute("aria-label", "思维导图 · " + name);
+      const names = new Map(chapters.map(item => ["#study-source-" + item.anchor.id, item.text]));
+      const tools = {"Zoom in":"放大", "Zoom out":"缩小", "Fit to view":"适应画布", "Expand all":"展开全部"};
+      // Markmap renders the clickable area as an empty SVG rectangle.
+      map.addEventListener("render", () => {
+        const root = map.shadowRoot;
+        if (!root) return;
+        for (const link of root.querySelectorAll("a[href]")) {
+          const label = names.get(link.getAttribute("href"));
+          if (label) link.setAttribute("aria-label", "定位原文 · " + label);
+        }
+        for (const button of root.querySelectorAll("button[title]")) {
+          const label = tools[button.title];
+          if (label) {
+            button.title = label;
+            button.setAttribute("aria-label", label);
+          }
+        }
+      });
       const sourceLinks = source === "chapters";
       if (sourceLinks) {
         map.tabIndex = 0;
@@ -647,6 +667,10 @@
         return;
       }
       const { translated, total, next_page: nextPage, timed } = batch.progress;
+      if (translated) toolbar.append(action("已译片段制卡", () => {
+        active = "cards";
+        void changeCards({ source: "translation", language: batch.language });
+      }, busy || current.busy.has("cards")));
       heading("双语字幕", "全篇已译 " + translated + " / " + total + " 段" + (timed ? "" : " · 无时间戳"),
         ...(batch.download_ready ? [translationDownload(current, batch)] : []));
       const progress = element("progress", null, "study-translation-progress");
@@ -804,7 +828,135 @@
       deck.append(list);
     }
 
-    const views = { chapters: renderChapters, frames: renderFrames, map: renderMap,
+    function changeCards(body, id) {
+      const removing = id && !body;
+      const path = "/cards" + (id ? "/" + id : "");
+      const message = id ? "正在保存…" : body ? "正在制卡…" : "正在读取卡片…";
+      return run("cards", message, current => api(current, path, body, removing ? "DELETE" : undefined),
+        (current, result) => {
+          if (result.review) {
+            const card = current.cards.find(item => item.id === result.review.id);
+            Object.assign(card, result.review, { due: false });
+          } else {
+            current.cards = result.cards;
+            current.cardLimit = result.limit;
+          }
+          current.revealed = current.confirmRemove = null;
+          current.cardIndex = 0;
+          if (removing) return "卡片已移除。";
+          current.browseCards = false;
+          if (result.review) return "下次复习在 " + result.review.days + " 天后。";
+          if (!body) return "";
+          if (body.source === "keyword") current.keyword = "";
+          return "新增 " + result.added + " 张" + (result.skipped ? "，跳过重复 " + result.skipped + " 张" : "")
+            + (result.full ? "。已达上限，剩余片段未导入。" : "。");
+        });
+    }
+
+    function renderCardTools(current, disabled) {
+      const form = element("form", null, "study-controls");
+      const keyword = element("input", null, "form-input");
+      keyword.placeholder = "输入原文中的词，如「文件指纹」";
+      keyword.setAttribute("aria-label", "挖空关键词");
+      keyword.value = current.keyword || "";
+      keyword.required = true;
+      keyword.maxLength = 80;
+      keyword.disabled = disabled;
+      keyword.addEventListener("input", () => { current.keyword = keyword.value; });
+      const submit = element("button", "关键词挖空", "mini-btn study-primary");
+      submit.type = "submit";
+      submit.disabled = disabled;
+      form.addEventListener("submit", event => {
+        event.preventDefault();
+        void changeCards({ source: "keyword", keyword: keyword.value });
+      });
+      const ai = action(current.data.mock ? "生成示例题" : "AI 出题",
+        () => changeCards({ source: "ai" }), disabled);
+      form.append(keyword, submit, ai, action("去双语字幕制卡",
+        () => tabs.find(tab => tab.dataset.studyView === "translation").click(), disabled));
+      const note = current.cards.length >= current.cardLimit ? "已达卡片上限，移除后可继续制卡。"
+        : current.data.mock ? "示例题使用原文片段，不调用模型。"
+        : "挖空和导入已译片段不调用模型。AI 出题会将原文节选发给当前模型，最多生成 10 道题。";
+      deck.append(form, element("p", note, "study-note"));
+    }
+
+    function renderCards(current) {
+      const { cards, browseCards } = current;
+      const busy = current.busy.has("cards");
+      const refresh = action("刷新卡片", () => changeCards(), busy);
+      if (!cards) {
+        heading("复习卡片", "", refresh);
+        return;
+      }
+      const due = cards.filter(card => card.due).sort((a, b) => a.next_review - b.next_review);
+      const actions = [refresh];
+      if (cards.length) {
+        const download = element("a", "导出 Anki", "download-link");
+        download.download = "";
+        download.href = current.url + "/cards/download";
+        actions.push(action(browseCards ? "回到复习" : "浏览全部", () => {
+          current.browseCards = !browseCards;
+          current.cardIndex = 0;
+          current.revealed = current.confirmRemove = null;
+          render();
+        }, busy), download);
+      }
+      heading("复习卡片", "待复习 " + due.length + " 张 · 共 " + cards.length + " / " + current.cardLimit + " 张", ...actions);
+      if (!current.data.has_text) {
+        deck.append(element("p", "这份任务没有可制卡的原文。", "study-note"));
+        return;
+      }
+      renderCardTools(current, busy || cards.length >= current.cardLimit);
+      const queue = browseCards ? cards : due;
+      const card = queue[current.cardIndex];
+      const date = seconds => new Date(seconds * 1000).toLocaleString("zh-CN", { dateStyle: "medium", timeStyle: "short" });
+      if (!card) {
+        if (cards.length) deck.append(element("p", "本轮已完成。下次复习时间为 " +
+          date(Math.min(...cards.map(item => item.next_review))) + "。", "study-review"));
+        return;
+      }
+      const box = element("article", null, "study-review");
+      const source = { keyword: "关键词挖空", translation: "双语字幕", ai: current.data.mock ? "示例题" : "AI 问答" }[card.source];
+      box.append(element("span", source + (browseCards ? " · " + (current.cardIndex + 1) + " / " + cards.length : "")
+        + (card.due ? "" : " · 下次复习 " + date(card.next_review)), "study-note"),
+        element("p", card.front, "study-review-question"));
+      const row = controls();
+      if (current.revealed === card.id) {
+        box.append(element("p", card.back, "study-review-answer"));
+        const origin = element("div", null, "study-review-source");
+        origin.append(timelineLink(card.block));
+        if (card.block.text !== card.front && card.block.text !== card.back) origin.append("  " + card.block.text);
+        box.append(origin);
+        if (!browseCards) {
+          for (const [grade, label] of [["again", "忘了"], ["hard", "吃力"], ["good", "记得"], ["easy", "轻松"]]) {
+            row.append(action(label, () => changeCards({ grade }, card.id), busy));
+          }
+        }
+      } else {
+        const reveal = action("显示答案", () => { current.revealed = card.id; render(); }, busy);
+        reveal.classList.add("study-primary");
+        row.append(reveal);
+      }
+      if (browseCards) {
+        const move = delta => {
+          current.cardIndex += delta;
+          current.revealed = current.confirmRemove = null;
+          render();
+        };
+        row.append(action("上一张", () => move(-1), busy || !current.cardIndex),
+          action("下一张", () => move(1), busy || current.cardIndex === cards.length - 1));
+      }
+      if (current.confirmRemove === card.id) {
+        row.append(action("确认移除", () => changeCards(undefined, card.id), busy),
+          action("取消", () => { current.confirmRemove = null; render(); }, busy));
+      } else {
+        row.append(action("移除", () => { current.confirmRemove = card.id; render(); }, busy));
+      }
+      box.append(row);
+      deck.append(box);
+    }
+
+    const views = { chapters: renderChapters, frames: renderFrames, map: renderMap, cards: renderCards,
       translation: renderTranslation, comments: renderComments };
 
     function render() {
@@ -840,6 +992,7 @@
     }
 
     function loadActiveView() {
+      if (active === "cards" && scope?.data) void changeCards();
       if (active === "translation" && !scope?.translation) void loadTranslation();
       if (active === "comments" && !scope?.data?.comment_report && !scope?.commentSource) void loadCommentSource();
     }

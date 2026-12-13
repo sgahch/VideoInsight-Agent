@@ -52,11 +52,13 @@
     const actions = element("div", "", "comments-actions");
     const refresh = button("刷新评论");
     const retry = button("继续抓取");
+    const verify = element("a", "前往评论中心验证", "btn btn-secondary");
+    verify.hidden = true;
     retry.hidden = true;
     const authorize = element("a", "更新平台授权", "btn btn-secondary");
     authorize.href = "/#cookies";
     authorize.hidden = true;
-    actions.append(refresh, authorize, retry, exportAll, exportFiltered);
+    actions.append(refresh, authorize, verify, retry, exportAll, exportFiltered);
     const list = element("ul", "", "comment-list");
     const navigation = element("div", "", "comments-actions");
     const previous = button("上一页");
@@ -129,7 +131,10 @@
           needsAuthorization ? "更新授权后可继续抓取。" :
             job.status === "needs_login" ? "此任务缺少平台登录态。" : job.message,
         ].filter(Boolean).join(" · ");
-        retry.hidden = shouldPoll || job.status === "completed" || job.source === "local-browser";
+        verify.hidden = !job.can_verify && !job.verification_active;
+        verify.textContent = job.work_page_retry ? "前往评论中心继续" : "前往评论中心验证";
+        if (!verify.hidden) verify.href = scoped("/comments?job=" + encodeURIComponent(jobId));
+        retry.hidden = !verify.hidden || shouldPoll || job.status === "completed" || job.source === "local-browser";
         exportAll.hidden = exportFiltered.hidden = !job.total;
         updateExport();
         problem.hidden = true;
