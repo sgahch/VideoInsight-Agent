@@ -170,3 +170,48 @@ def test_page_timeout_does_not_claim_captcha(tmp_path, monkeypatch):
     assert mv.needs_work_page(result)
     assert "超时" in result["message"] and "人机验证" not in result["message"]
     assert api.store.job(key)["message"] == previous
+
+
+def test_visible_pages_are_saved_before_incomplete_replies_and_can_resume(tmp_path):
+    from crawler_service.pagination import Pager
+    from crawler_service.douyin_pages import PageIssue, EMPTY
+    store = Store(tmp_path/"db")
+    key = store.create("owner","https://www.douyin.com/video/123")["id"]
+    calls = []
+
+    class Browser:
+        visible_listing = True
+        unavailable = True
+        async def get_aweme_comments(self, video, cursor):
+            calls.append(cursor)
+            item = {"cid":str(101+cursor), "text":"body", "reply_comment_total":1 if cursor==0 else 0}
+            return dict(status_code=0,comments=[item],has_more=int(cursor<2),cursor=cursor+1)
+        async def get_sub_comments(self, video, root, cursor):
+            assert root=="101"
+            if self.unavailable:
+                raise PageIssue(EMPTY)
+            return dict(status_code=0,comments=[{"cid":"12345","text":"reply"}],has_more=0,cursor=1)
+    browser = Browser()
+    first = Pager(store,key,"dy",0)
+    asyncio.run(first.run(browser,"123"))
+    assert calls == [0,1,2]
+    assert store.job(key)["roots"] == 3
+    assert store.checkpoint(key,"dy:list:2")["done"]
+    assert not store.checkpoint(key,"roots")["done"]
+    assert first.issues and not first.exhausted
+    browser.unavailable=False
+    second=Pager(store,key,"dy",0)
+    asyncio.run(second.run(browser,"123"))
+    assert second.exhausted and store.job(key)["total"] == 4
+    assert store.checkpoint(key,"roots")["done"]
+
+
+def test_wrong_reply_parent_never_enters_thread():
+    from crawler_service.douyin_pages import PageIssue
+    async def response():
+        return {"comments":[{"cid":"33","aweme_id":"123","reply_id":"999"}]}
+    client=SimpleNamespace(playwright_page=None,get_sub_comments=None)
+    work=WorkPage(client,"123",None)
+    work.responses["222",0]=SimpleNamespace(status=200,json=response)
+    with pytest.raises(PageIssue):
+        asyncio.run(work.get_sub_comments("123","222",0))

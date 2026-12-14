@@ -86,6 +86,7 @@ class WorkPage:
         self.client, self.video, self.verify = client, video, verify
         self.page = client.playwright_page
         self.responses = {}
+        self.positions = {}
         self.first = asyncio.Event()
 
     def capture(self, response):
@@ -159,6 +160,36 @@ class WorkPage:
     async def get_sub_comments(self, video, root, cursor):
         return await self.read((root, cursor), self.client.get_sub_comments, video, root, cursor)
 
+    @property
+    def visible_listing(self):
+        # Only a scrollable DOM client can advance the root feed independently.
+        # Response-only clients retain the per-page reply checkpoint contract.
+        return self.first.is_set() and callable(getattr(self.page, "locator", None))
+
+    async def expand_replies(self, key):
+        # Only use the normal expand button, never a synthetic request.
+        # A returned page is still keyed by both work ID and thread ID.
+        await self.check_page()
+        index = self.positions.get(key[0])
+        if index is None or not hasattr(self.page, "locator"):
+            return
+        rows = self.page.locator('[data-e2e="comment-list"] > div > [data-e2e="comment-item"]')
+        row = rows.nth(index)
+        button = row.get_by_role("button", name=re.compile(r"^(?:展开|查看更多|更多).*回复"))
+        if await button.count() != 1:
+            return
+        try:
+            await button.evaluate("el => el.scrollIntoView({block:'center'})", timeout=2500)
+            await button.click(timeout=4000)
+        except Exception:
+            await self.check_page()
+            raise PageIssue("抖音作品页加载失败，回复按钮不可用。") from None
+        for _ in range(28):
+            if key in self.responses:
+                break
+            await asyncio.sleep(.25)
+        await self.check_page()
+
     async def request_next(self, key):
         # Let the visible list load its next page. Consume only the exact
         # work and cursor. Never replay a captured URL or a refused request.
@@ -183,6 +214,8 @@ class WorkPage:
         if (not key[0] and key[1] and self.first.is_set() and key not in self.responses
                 and hasattr(self.page, "locator")):
             await self.request_next(key)
+        if key[0] and self.first.is_set() and key not in self.responses:
+            await self.expand_replies(key)
         response = self.responses.pop(key, None)
         if response is not None:
             check_status(response.status)
@@ -218,6 +251,11 @@ class WorkPage:
         if not isinstance(data, dict):
             raise PageIssue(INVALID)
         for item in data.get("comments") or []:
+            if isinstance(item, dict) and key[0] and item.get("reply_id") is not None:
+                if str(item["reply_id"]) != str(key[0]):
+                    raise PageIssue("评论回复与目标评论不匹配，已停止采集。")
+            if not key[0] and isinstance(item, dict) and item.get("cid"):
+                self.positions.setdefault(str(item["cid"]), len(self.positions))
             if isinstance(item, dict) and item.get("aweme_id") is not None and str(item["aweme_id"]) != self.video:
                 raise PageIssue("评论与目标作品不匹配，已停止采集。")
         return data
