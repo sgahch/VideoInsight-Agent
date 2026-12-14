@@ -8,7 +8,7 @@
       title: "评论中心",
       async load() {
         await import("/static/comment-verification.js?v=20261213-panels");
-        await import("/static/comments.js?v=20261213-panels");
+        await import("/static/comments.js?v=20261214-work");
         return window.mountComments;
       }
     },

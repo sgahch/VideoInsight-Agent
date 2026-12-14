@@ -77,3 +77,49 @@ def test_watchdog_does_not_interrupt_verification_or_recent_progress(tmp_path, m
             return 0
     assert api.wait_douyin(Process(),key)==0
     assert db.job(key)["pages"] == 1
+
+
+def test_alternate_host_only_for_real_comment_responses():
+    from crawler_service.douyin_pages import response_key
+    url = "https://www-hj.douyin.com/aweme/v1/web/comment/list/?aweme_id=123&cursor=0"
+    assert response_key(url,"123")==("",0)
+    assert not mv.allowed(url)
+    assert response_key(url,"456") is None
+    for modified in ("http://www-hj.douyin.com","https://www-hj.douyin.com.fake.net",
+                     "https://www-hj.douyin.com:444","https://user@www-hj.douyin.com",
+                     "https://unverified.douyin.com", "https://www-hj.douyin.com:abc"):
+        assert response_key(url.replace("https://www-hj.douyin.com",modified),"123") is None
+
+
+def test_scroll_accepts_only_same_work_next_page():
+    from crawler_service.douyin_pages import WorkPage
+
+    class List:
+        @property
+        def last(self):
+            return self
+
+        async def is_visible(self):
+            return True
+
+        async def evaluate(self, js, timeout):
+            assert "scrollIntoView" in js
+            for video in ("999", "123"):
+                url = f"https://www-hj.douyin.com/aweme/v1/web/comment/list/?aweme_id={video}&cursor=5"
+                async def json():
+                    return {"status_code":0,"comments":[{"aweme_id":"123","cid":"row"}],"cursor":6,"has_more":0}
+                work.capture(SimpleNamespace(url=url, status=200, json=json))
+
+    async def verify():
+        pass
+
+    async def unexpected(*args):
+        pytest.fail("should use normal page response")
+
+    page = SimpleNamespace(url="https://www.douyin.com/video/123", locator=lambda selector: List())
+    client = SimpleNamespace(playwright_page=page,get_aweme_comments=unexpected)
+    work = WorkPage(client, "123", verify)
+    work.first.set()
+    result = asyncio.run(work.get_aweme_comments("123",5))
+    assert result["comments"][0]["cid"]=="row"
+    assert not work.responses

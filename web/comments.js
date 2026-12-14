@@ -200,7 +200,7 @@ function mountComments(root, {search = location.search, signal, onJob} = {}) {
     try {
       await api("/jobs/" + id + "/" + command, {method:"POST"});
       if (id !== selected) return;
-      if (command === "verify") notice("正在加载抖音作品。若显示验证画面，请在此页手动完成。");
+      $("notice").hidden = true;
       if (command === "cancel") verification?.close();
       await detail();
       await refresh();

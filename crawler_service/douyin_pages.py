@@ -40,9 +40,16 @@ def fetch_issue(exc):
 
 def response_key(url, video):
     """Accept only the exact work, stream and requested cursor. No URL replay."""
-    if not allowed(url):
+    # The web player also serves comments from this exact sibling host.
+    # This allowlist never grants navigation or verification access.
+    try:
+        parts = urlsplit(url)
+        if (parts.scheme != "https" or parts.hostname not in
+                {"www.douyin.com", "douyin.com", "www-hj.douyin.com"}
+                or parts.port not in (None, 443) or "@" in parts.netloc):
+            return None
+    except ValueError:
         return None
-    parts = urlsplit(url)
     root = "/aweme/v1/web/comment/list/"
     if parts.path not in (root, root + "reply/"):
         return None
@@ -105,8 +112,10 @@ class WorkPage:
         try:
             try:
                 response = await self.page.goto("https://www.douyin.com/video/" + self.video,
-                                                wait_until="domcontentloaded", timeout=20000)
-            except Exception:
+                                                wait_until="domcontentloaded", timeout=35000)
+            except Exception as exc:
+                if type(exc).__name__ == "TimeoutError":
+                    raise PageIssue("抖音作品页加载失败，等待页面就绪超时。") from None
                 raise PageIssue("抖音作品页加载失败，请稍后再试。") from None
             if response is not None:
                 check_status(response.status)
@@ -150,10 +159,31 @@ class WorkPage:
     async def get_sub_comments(self, video, root, cursor):
         return await self.read((root, cursor), self.client.get_sub_comments, video, root, cursor)
 
+    async def request_next(self, key):
+        # Let the visible list load its next page. Consume only the exact
+        # work and cursor. Never replay a captured URL or a refused request.
+        await self.check_page()
+        item = self.page.locator('[data-e2e="comment-list"] [data-e2e="comment-item"]').last
+        if not await item.is_visible():
+            return
+        try:
+            await item.evaluate("el => el.scrollIntoView({block:'center'})", timeout=2500)
+        except Exception:
+            await self.check_page()
+            return
+        for _ in range(24):
+            if key in self.responses:
+                break
+            await asyncio.sleep(.25)
+        await self.check_page()
+
     async def read(self, key, method, *args):
         if args[0] != self.video:
             raise PageIssue("评论与目标作品不匹配，已停止采集。")
-        response = self.responses.get(key)
+        if (not key[0] and key[1] and self.first.is_set() and key not in self.responses
+                and hasattr(self.page, "locator")):
+            await self.request_next(key)
+        response = self.responses.pop(key, None)
         if response is not None:
             check_status(response.status)
             try:
