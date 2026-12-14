@@ -166,10 +166,19 @@ class WorkPage:
         # Response-only clients retain the per-page reply checkpoint contract.
         return self.first.is_set() and callable(getattr(self.page, "locator", None))
 
+    async def check_login_dialog(self):
+        # An explicit login prompt is not evidence that saved credentials
+        # expired. Leave them untouched and do not request behind the dialog.
+        text = getattr(self.page, "get_by_text", None)
+        if (text and await text("扫码登录", exact=True).first.is_visible()
+                and await text("密码登录", exact=True).first.is_visible()):
+            raise PageIssue("抖音评论响应为空，作品页显示登录窗口。请在「平台授权」重新验证抖音登录后继续。")
+
     async def expand_replies(self, key):
         # Only use the normal expand button, never a synthetic request.
         # A returned page is still keyed by both work ID and thread ID.
         await self.check_page()
+        await self.check_login_dialog()
         index = self.positions.get(key[0])
         if index is None or not hasattr(self.page, "locator"):
             return
@@ -194,6 +203,7 @@ class WorkPage:
         # Let the visible list load its next page. Consume only the exact
         # work and cursor. Never replay a captured URL or a refused request.
         await self.check_page()
+        await self.check_login_dialog()
         item = self.page.locator('[data-e2e="comment-list"] [data-e2e="comment-item"]').last
         if not await item.is_visible():
             return
@@ -230,12 +240,14 @@ class WorkPage:
                     raise PageIssue(INVALID) from None
                 if not body.strip():
                     await self.check_page()
+                    await self.check_login_dialog()
                     raise PageIssue(EMPTY + " 作品页返回了空白内容。") from None
                 raise fetch_issue(body) from None
         else:
             # Use the regular client only for a page not present in the tab.
             # Never retry a refusal or send captured requests a second time.
             await self.check_page()
+            await self.check_login_dialog()
             try:
                 data = await asyncio.wait_for(method(*args), 25)
             except asyncio.TimeoutError:
@@ -246,6 +258,7 @@ class WorkPage:
                 issue = fetch_issue(exc)
                 if str(issue) == EMPTY:
                     await self.check_page()
+                    await self.check_login_dialog()
                     raise PageIssue(EMPTY + " 作品页未加载目标分页，接口也没有返回内容。") from None
                 raise issue from None
         if not isinstance(data, dict):

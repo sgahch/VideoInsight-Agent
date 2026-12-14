@@ -215,3 +215,26 @@ def test_wrong_reply_parent_never_enters_thread():
     work.responses["222",0]=SimpleNamespace(status=200,json=response)
     with pytest.raises(PageIssue):
         asyncio.run(work.get_sub_comments("123","222",0))
+
+
+def test_login_prompt_stops_empty_page_fallback_without_expiring_credentials():
+    from crawler_service.douyin_pages import PageIssue
+    class Banner:
+        async def is_visible(self):
+            return True
+        @property
+        def first(self):
+            return self
+    class Page:
+        url = "https://www.douyin.com/video/123"
+        def get_by_text(self, name, exact):
+            assert exact and name in ("扫码登录", "密码登录")
+            return Banner()
+    async def unexpected(*args):
+        pytest.fail("no extra request behind a login dialog")
+    async def verify():
+        pass
+    client = SimpleNamespace(playwright_page=Page(), get_aweme_comments=unexpected)
+    work = WorkPage(client,"123",verify)
+    with pytest.raises(PageIssue, match="登录"):
+        asyncio.run(work.get_aweme_comments("123",15))
