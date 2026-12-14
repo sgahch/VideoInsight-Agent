@@ -380,6 +380,9 @@ def import_browser(payload: BrowserImport):
 @app.get("/jobs/{job_id}")
 def get_job(job_id: str, owner: str):
     job = owned(job_id, owner)
+    if (job["platform"] == "dy" and job["status"] in {"blocked", "partial"}
+            and job["message"].startswith("抖音人机验证窗口加载抖音页面超时")):
+        job["message"] = "抖音作品页加载失败，页面响应超时。授权和已有评论已保留。"
     if mv.eligible(job):
         job["verification_supported"] = verification_supported()
     if job_id in views and job["status"] == "running" and job["message"] == mv.WAITING:

@@ -117,6 +117,21 @@ async def check_douyin_account_page(browser_context, store, job_id, *, interacti
         await page.close()
 
 
+async def run_work_tab(crawler, playwright, *, headless):
+    """Remote continuation owns one tab, from opening the work to the final page."""
+    context = await crawler.launch_browser(playwright.chromium, None, user_agent=None, headless=headless)
+    crawler.browser_context = context
+    try:
+        # The launch hook has restored the account's existing managed session.
+        # WorkPage attaches its response listener before the first navigation.
+        crawler.context_page = await context.new_page()
+        crawler.dy_client = await crawler.create_douyin_client(None)
+        await crawler.get_specified_awemes()
+    finally:
+        await context.close()
+        crawler.browser_context = None
+
+
 def bind_douyin_work(crawler, target_url, collect):
     """A validated work ID is enough. Video metadata is not a comment dependency."""
     from app.media_urls import _canonical_shape
@@ -377,7 +392,13 @@ async def run(job_id: str, *, interactive: bool = False, verification=None):
         crawler.launch_browser = launch
         if platform == "dy":
             bind_douyin_work(crawler, target_url, collect)
-        await asyncio.wait_for(crawler.start(), timeout=24 * 60 * 60)
+        if platform == "dy" and verification is not None:
+            from playwright.async_api import async_playwright
+            async with async_playwright() as browser:
+                await asyncio.wait_for(run_work_tab(crawler, browser, headless=config.HEADLESS),
+                                       timeout=24 * 60 * 60)
+        else:
+            await asyncio.wait_for(crawler.start(), timeout=24 * 60 * 60)
         if verification_required:
             raise PlatformVerificationRequired()
         if login_expired:
@@ -430,7 +451,7 @@ async def run(job_id: str, *, interactive: bool = False, verification=None):
                 stage = "加载抖音页面"
             else:
                 stage = "等待页面响应"
-            message = f"抖音人机验证窗口{stage}超时。授权已保留，可点「继续抓取」重试。"
+            message = f"抖音作品页加载失败，{stage}超时。授权和已有评论已保留。"
         else:
             message = capture_failure(exc, platform, current["total"])
         store.status(job_id, "partial" if current["total"] else "blocked", message, expected=WORKER_STATES)

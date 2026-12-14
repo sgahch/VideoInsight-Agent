@@ -123,3 +123,50 @@ def test_scroll_accepts_only_same_work_next_page():
     result = asyncio.run(work.get_aweme_comments("123",5))
     assert result["comments"][0]["cid"]=="row"
     assert not work.responses
+
+
+def test_remote_retry_uses_one_tab_for_verification_and_collection():
+    from crawler_service.worker import bind_douyin_work, run_work_tab
+    log = []
+    tab = object()
+
+    class Context:
+        async def new_page(self):
+            log.append("new")
+            return tab
+
+        async def close(self):
+            log.append("closed")
+
+    class Crawler:
+        async def launch_browser(self, browser, proxy, *, user_agent, headless):
+            assert browser == "chromium" and headless and not proxy
+            return Context()
+
+        async def create_douyin_client(self, proxy):
+            assert self.context_page is tab
+            return SimpleNamespace(playwright_page=tab)
+
+        async def start(self):
+            pytest.fail("the home page must not be a prerequisite for retry")
+
+    async def collect(client, video):
+        assert client.playwright_page is tab
+        log.append(video)
+
+    crawler = Crawler()
+    bind_douyin_work(crawler, "https://www.douyin.com/video/123", collect)
+    asyncio.run(run_work_tab(crawler, SimpleNamespace(chromium="chromium"), headless=True))
+    assert log == ["new", "123", "closed"]
+
+
+def test_page_timeout_does_not_claim_captcha(tmp_path, monkeypatch):
+    from crawler_service import api
+    monkeypatch.setattr(api, "store", Store(tmp_path/"comments.db"))
+    key = api.store.create("owner", "https://www.douyin.com/video/123")["id"]
+    previous = "抖音人机验证窗口加载抖音页面超时。授权已保留，可点「继续抓取」重试。"
+    api.store.status(key,"blocked",previous)
+    result = api.get_job(key,"owner")
+    assert mv.needs_work_page(result)
+    assert "超时" in result["message"] and "人机验证" not in result["message"]
+    assert api.store.job(key)["message"] == previous
