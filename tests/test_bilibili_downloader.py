@@ -126,7 +126,7 @@ def test_subtitle_prefers_manual_track_for_the_requested_page(monkeypatch):
     assert subtitle.media.source_url.endswith("?p=2")
     assert subtitle.language == "zh-CN"
     assert [cue.model_dump() for cue in subtitle.segments] == [
-        {"start": 1.234, "end": 3.456, "text": "第二集的原文。"},
+        {"start": 1.234, "end": 3.456, "text": "第二集的原文。", "speaker": None, "cue_voices": []},
     ]
     assert requests[1].url.params["cid"] == "456"
     assert not any(req.url.path.endswith("/playurl") for req in requests)

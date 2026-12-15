@@ -26,6 +26,7 @@ from typing import Callable
 from app.config import Settings
 from app.account_auth import task_account_scope
 from app.schemas import AnalyzeRequest, TaskStatus
+from app.task_control import execution_registry
 from app.task_store import SQLiteTaskStore
 
 LOGGER = logging.getLogger(__name__)
@@ -49,6 +50,7 @@ class _Work:
     store: SQLiteTaskStore
     target: Callable[..., None]
     args: tuple[object, ...]
+    generation: int = 0
 
 
 class TaskQueue:
@@ -66,7 +68,7 @@ class TaskQueue:
         )
         self._condition = Condition(RLock())
         self._pending: deque[_Work] = deque()
-        self._active: set[str] = set()
+        self._active: dict[str, _Work] = {}
         self._closed = False
         self._drain = False
         self._accepted = 0
@@ -79,6 +81,7 @@ class TaskQueue:
         store: SQLiteTaskStore,
         target: Callable[..., None],
         *args: object,
+        generation: int | None = None,
     ) -> None:
         """非阻塞入队；容量耗尽时抛出 TaskQueueFull，由入口回滚本次提交。
 
@@ -86,35 +89,54 @@ class TaskQueue:
         会被替换。持有旧引用会让"入队失败"的兜底写到错误的库上，任务就此停在
         queued 再也不动 —— 这正是这个参数存在的原因。
         """
-        work = _Work(task_id, store, target, args)
         with self._condition:
             if self._closed:
-                store.set_failed(task_id, "服务正在关闭，任务未执行。")
+                store.set_failed(task_id, "服务正在关闭，任务未执行。", generation=generation)
                 return
-            if store.get(task_id) is None:
+            existing = store.get(task_id)
+            if existing is None:
                 return
-            if task_id in self._active or any(item.task_id == task_id for item in self._pending):
+            work_gen = existing.run_generation if generation is None else generation
+            work = _Work(task_id, store, target, args, generation=work_gen)
+            if any(item.task_id == task_id for item in self._pending):
                 raise ValueError("Task is already in the queue")
-            if len(self._active) < self.core_workers:
+            active_work = self._active.get(task_id)
+            if active_work is not None and work_gen <= active_work.generation:
+                raise ValueError("Task is already in the queue")
+            # Never dispatch a new generation while an old worker for the same task_id is still unwinding.
+            if active_work is not None:
+                if len(self._pending) >= self.queue_capacity:
+                    self._rejected += 1
+                    raise TaskQueueFull("处理队列已满，请稍后重试。")
+                self._pending.append(work)
+            elif len(self._active) < self.core_workers:
                 self._dispatch(work)
             elif len(self._pending) < self.queue_capacity:
                 self._pending.append(work)
             elif len(self._active) < self.max_workers:
                 # Keep FIFO order when opening an overflow execution slot.
                 self._pending.append(work)
-                self._dispatch(self._pending.popleft())
+                self._dispatch_next_eligible()
             else:
                 self._rejected += 1
                 raise TaskQueueFull("处理队列已满，请稍后重试。")
             self._accepted += 1
 
+    def _dispatch_next_eligible(self) -> None:
+        for index, item in enumerate(self._pending):
+            if item.task_id not in self._active:
+                del self._pending[index]
+                self._dispatch(item)
+                return
+
     def _dispatch(self, work: _Work) -> None:
-        self._active.add(work.task_id)
+        self._active[work.task_id] = work
         try:
             future = self._executor.submit(self._execute, work)
         except RuntimeError as exc:
-            self._active.discard(work.task_id)
-            work.store.set_failed(work.task_id, f"任务入队失败：{exc}")
+            if self._active.get(work.task_id) is work:
+                self._active.pop(work.task_id, None)
+            work.store.set_failed(work.task_id, f"任务入队失败：{exc}", generation=work.generation)
             return
         future.add_done_callback(lambda done: self._finished(work, done))
 
@@ -123,21 +145,26 @@ class TaskQueue:
         with self._condition:
             pass
         task = work.store.get(work.task_id)
-        if task is None:
+        if task is None or task.status == TaskStatus.paused or task.run_generation != work.generation:
             return
-        with task_account_scope(task.request.client_id):
-            work.target(*work.args)
+        handle = execution_registry.begin(work.task_id, work.generation)
+        try:
+            with task_account_scope(task.request.client_id):
+                work.target(*work.args)
+        finally:
+            execution_registry.end(handle)
 
     def _finished(self, work: _Work, future: Future) -> None:
         try:
             if not future.cancelled():
-                self._on_done(work.store, work.task_id, future)
+                self._on_done(work.store, work.task_id, work.generation, future)
         finally:
             with self._condition:
-                self._active.discard(work.task_id)
+                if self._active.get(work.task_id) is work:
+                    self._active.pop(work.task_id, None)
                 self._completed += 1
                 if self._pending and (not self._closed or self._drain):
-                    self._dispatch(self._pending.popleft())
+                    self._dispatch_next_eligible()
                 self._condition.notify_all()
 
     def snapshot(self) -> dict[str, object]:
@@ -171,25 +198,73 @@ class TaskQueue:
             self._condition.notify_all()
             return removed
 
+    def pause_task(self, task_id: str, store: SQLiteTaskStore, *, generation: int | None = None) -> bool:
+        """Pause a queued or running task, preserving any downloaded/transcribed checkpoints."""
+        with self._condition:
+            removed_gen: int | None = None
+            for item in list(self._pending):
+                if item.task_id == task_id and (generation is None or item.generation <= generation):
+                    self._pending.remove(item)
+                    removed_gen = item.generation
+                    break
+            active_work = self._active.get(task_id)
+            if generation is not None:
+                target_gen: int | None = generation
+            elif removed_gen is not None:
+                target_gen = removed_gen
+            elif active_work is not None:
+                target_gen = active_work.generation
+            else:
+                snap = store.get(task_id)
+                target_gen = snap.run_generation if snap is not None else None
+        if active_work is not None and (target_gen is None or active_work.generation <= target_gen):
+            execution_registry.request_stop(task_id, "paused", generation=target_gen)
+        updated = store.set_paused(
+            task_id, "任务已暂停，已完成进度已保留，点击继续即可恢复。", generation=target_gen,
+        )
+        with self._condition:
+            self._condition.notify_all()
+        return updated
+
+    def delete_task(self, task_id: str, store: SQLiteTaskStore) -> bool:
+        """Cancel (if queued or running) and delete a task cleanly without raising TaskRunning."""
+        with self._condition:
+            for item in list(self._pending):
+                if item.task_id == task_id:
+                    self._pending.remove(item)
+                    break
+            active_work = self._active.get(task_id)
+        if active_work is not None:
+            execution_registry.request_stop(task_id, "deleted")
+        deleted = store.delete(task_id)
+        with self._condition:
+            self._condition.notify_all()
+        return deleted
+
+    def clear_stop(self, task_id: str) -> None:
+        execution_registry.clear_pre_stop(task_id)
+
     def is_active(self, task_id: str) -> bool:
         with self._condition:
             return task_id in self._active
 
-    def _on_done(self, store: SQLiteTaskStore, task_id: str, future: Future) -> None:
-        """兜底：执行体自己会捕获业务异常，这里只接住它没接住的那些。
-
-        没有这层的话，`set_running` 之类的早期失败会让任务永远停在 queued，
-        而 Future 里的异常没有人读，会被静默吞掉。
-        """
+    def _on_done(self, store: SQLiteTaskStore, task_id: str, generation: int, future: Future) -> None:
         exc = future.exception()
         if exc is None:
             return
         LOGGER.error("任务 %s 的执行体抛出未捕获异常：%s", task_id, exc, exc_info=exc)
         try:
+            current = store.get(task_id)
+            if current is None or current.run_generation != generation or current.status not in (
+                TaskStatus.queued,
+                TaskStatus.running,
+            ):
+                return
             store.set_failed(
                 task_id,
                 f"任务执行异常（{type(exc).__name__}）：{exc} · "
                 + " | ".join(traceback.format_exception_only(type(exc), exc)).strip()[:300],
+                generation=generation,
             )
         except Exception:  # noqa: BLE001 - 已经是最后一道兜底
             LOGGER.exception("标记任务 %s 失败时再次失败", task_id)

@@ -1,7 +1,7 @@
 body:not([data-view="detail"]) [data-task-detail],
-body:not([data-view="detail"]) #agent,
+body:not([data-view="detail"]) #agent { display: none !important; }
 body[data-detail-loading="true"] [data-task-detail],
-body[data-detail-loading="true"] #agent { display: none !important; }
+body[data-detail-loading="true"] #agent { opacity: 0.45; pointer-events: none; transition: opacity 0.18s ease; }
 body[data-view="detail"] #queueDashboard,
 body[data-view="detail"] #workspace { display: none; }
 #queueDashboard { min-width: 0; }
@@ -42,7 +42,7 @@ body[data-view="detail"] #workspace { display: none; }
 .queue-buffer progress { width: 84px; height: 5px; accent-color: var(--accent); }
 .queue-toolbar { padding-top: 16px; gap: 16px; }
 .queue-filters { display: flex; overflow-x: auto; flex: 1; min-width: 0; gap: 16px; }
-.queue-filters button { padding: 8px 0; border-bottom: 2px solid transparent; flex: 0 0 auto; color: var(--text-muted); font-size: 12px; white-space: nowrap; transition: none; }
+.queue-filters button { padding: 8px 0; border-bottom: 2px solid transparent; flex: 0 0 auto; color: var(--text-muted); font-size: 12px; white-space: nowrap; transition: color 0.16s ease, border-color 0.16s ease; }
 .queue-filters button[aria-selected="true"] { color: var(--text); border-color: var(--accent); }
 .queue-search-form { display: flex; flex: 0 1 205px; margin: 0; min-width: 120px; }
 .queue-search { width: 100%; flex: 1; font-size: 12px; padding: 7px 10px; min-width: 120px; }

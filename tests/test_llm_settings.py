@@ -11,10 +11,44 @@ import app.account_auth as accounts
 import app.main as main
 import app.security as security
 from app.config import Settings
+from app.llm_settings import LlmSettingsStore
 from app.schemas import AnalyzeRequest, AnalysisMode
 
 KEY = 'synthetic-account-model-key'
 PROFILE = {'provider':'custom','base_url':'https://models.example/v1','model':'actual-model-id','protocol':'chat_completions','api_key':KEY}
+
+
+def test_groq_default_is_publicly_configured_without_exposing_its_key(tmp_path):
+    config = Settings(db_path=tmp_path / "tasks.db", llm_provider="groq",
+                      llm_base_url="https://api.groq.com/openai/v1", llm_model="qwen/qwen3.8-27b",
+                      groq_api_key=KEY, openai_api_key=None, deepseek_api_key=None)
+    profile = LlmSettingsStore(config).public(None)
+    assert profile["configured"] is True
+    assert profile["source"] == "server"
+    assert KEY not in str(profile)
+
+
+def test_account_can_use_server_model_and_restore_saved_profile(env, monkeypatch):
+    cfg, ((alice, _), (bob, _)) = env
+    cfg = replace(cfg, llm_provider="groq", llm_base_url="https://api.groq.com/openai/v1",
+                  llm_model="server-model", groq_api_key="synthetic-groq-key")
+    monkeypatch.setattr(main, "settings", cfg)
+    assert alice.put("/llm/settings", json=PROFILE).status_code == 200
+    assert bob.put("/llm/settings", json=PROFILE).status_code == 200
+
+    default = alice.put("/llm/source", json={"source": "server"}).json()
+    assert default["source"] == "server" and default["account_profile_saved"] is True
+    assert default["model"] == "server-model" and KEY not in str(default)
+    assert alice.get("/config").json()["llm"]["source"] == "server"
+    assert bob.get("/config").json()["llm"]["source"] == "account"
+    store = LlmSettingsStore(cfg)
+    owner = alice.get("/auth/me").json()["account_id"]
+    assert store.load(owner) is None
+
+    restored = alice.put("/llm/source", json={"source": "account"}).json()
+    assert restored["source"] == "account"
+    assert restored["model"] == PROFILE["model"] and KEY not in str(restored)
+    assert store.load(owner)["api_key"] == KEY
 
 @pytest.fixture
 def env(monkeypatch,tmp_path):

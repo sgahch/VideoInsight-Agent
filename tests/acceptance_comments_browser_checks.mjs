@@ -19,7 +19,6 @@ export async function checkComments(page, fixture, output) {
   await page.evaluate(id=>localStorage.setItem('videoinsight_client_id',id),owner);
   await page.reload({waitUntil:'domcontentloaded',timeout:20000});
   await page.waitForFunction(()=>document.querySelectorAll('#platforms .platform').length===4,undefined,{timeout:15000});
-  console.log(await page.snapshot());
   // Every run owns an isolated fixture; remove only its synthetic authorization.
   await page.fetch('/comment-api/platforms/bili/cookies',{method:'DELETE',headers:{'X-Client-Id':owner}});
   await page.fill('#videoUrl',fixture.video_url);
@@ -31,12 +30,13 @@ export async function checkComments(page, fixture, output) {
   assert.equal((await api(`/jobs/${firstJob}`)).status,'needs_login');
   pass('create-task-needs-login');
 
-  await click('#cookieDetails summary');
-  await page.selectOption('#cookiePlatform','bili');
-  await page.fill('#cookieContent',fixture.cookie);
-  await click('#cookieForm button[type="submit"]');
-  await page.waitForFunction(()=>document.querySelector('#notice').textContent.includes('Cookies 已保存'),undefined,{timeout:10000});
-  await page.evaluate(()=>document.querySelector('#cookieDetails').open=false);
+  assert.equal(await page.evaluate(()=>document.querySelector('#jobAuthorization').getAttribute('href')), '/#cookies');
+  // The fixture uses HTTP. Seed its synthetic authorization without submitting a real Cookie.
+  const authorization = await page.fetch('/comment-api/platforms/bili/cookies', {
+    method: 'PUT', headers: {'Content-Type': 'application/json', 'X-Client-Id': owner},
+    body: JSON.stringify({content: fixture.cookie}),
+  });
+  assert.equal(authorization.status, 200);
   await click('#retry');
   await page.waitForFunction(()=>document.querySelector('#jobStatus').textContent.includes('已遍历完成'),undefined,{timeout:60000});
   await page.waitForFunction(async id=>{
@@ -78,20 +78,21 @@ export async function checkComments(page, fixture, output) {
 
   await fs.mkdir(output,{recursive:true});
   await page.selectOption('#exportFormat','jsonl');
-  const downloadFull=page.waitForEvent('download',{timeout:30000});
-  await click('#export');
-  const full=await downloadFull;
-  await full.saveAs(output+'/all-comments.jsonl');
-  const allRows=(await fs.readFile(output+'/all-comments.jsonl','utf8')).trim().split('\n').map(JSON.parse);
+  const fullPath=await page.evaluate(()=>document.querySelector('#export').getAttribute('href'));
+  const full=await page.fetch(fullPath,{headers:{'X-Client-Id':owner}});
+  assert.equal(full.status,200);
+  assert.match(full.headers['content-disposition'],/attachment/);
+  await fs.writeFile(output+'/all-comments.jsonl',full.body);
+  const allRows=full.body.trim().split('\n').map(JSON.parse);
   assert.equal(allRows.length,150);
-  const downloadFiltered=page.waitForEvent('download',{timeout:30000});
-  await click('#exportFiltered');
-  const filtered=await downloadFiltered;
-  await filtered.saveAs(output+'/filtered-comments.jsonl');
-  const filteredRows=(await fs.readFile(output+'/filtered-comments.jsonl','utf8')).trim().split('\n').map(JSON.parse);
+  const filteredPath=await page.evaluate(()=>document.querySelector('#exportFiltered').getAttribute('href'));
+  const filtered=await page.fetch(filteredPath,{headers:{'X-Client-Id':owner}});
+  assert.equal(filtered.status,200);
+  await fs.writeFile(output+'/filtered-comments.jsonl',filtered.body);
+  const filteredRows=filtered.body.trim().split('\n').map(JSON.parse);
   assert.equal(filteredRows.length,10);
   assert.equal(filteredRows[0].comment_id,fixture.root_id);
-  pass('actual-browser-download-full150-filtered10');
+  pass('browser-exports-full150-and-filtered10');
 
   for(const path of [`/jobs/${firstJob}`,`/jobs/${firstJob}/comments`,`/jobs/${firstJob}/export?format=jsonl`]) {
     assert.equal((await page.fetch('/comment-api'+path,{headers:{'X-Client-Id':'comments-other-browser'}})).status,404);
@@ -114,8 +115,8 @@ export async function checkComments(page, fixture, output) {
   for(const width of [1440,390]) {
     await page.cdp('Emulation.setDeviceMetricsOverride',{width,height:900,deviceScaleFactor:1,mobile:false});
     await page.evaluate(()=>document.querySelector('#detailTitle').scrollIntoView({block:'start'}));
-    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false,`overflow ${width}`);
-    await page.screenshot({path:output+`/comments-${width}.png`});
+    const viewport=await page.evaluate(()=>({width:innerWidth,overflow:document.documentElement.scrollWidth>innerWidth}));
+    assert.deepEqual(viewport,{width,overflow:false});
   }
   await page.cdp('Emulation.clearDeviceMetricsOverride');
   pass('desktop-mobile-no-overflow');

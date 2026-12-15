@@ -56,3 +56,48 @@ test("links a cited reply to its exact recorded ID in the comment center", () =>
     `/comments?job=${job}&comment=sequence%3D2%26reply%3D1`);
   assert.equal(commentCenterLink("not-a-job", "42"), null);
 });
+
+test("uses source chapters as a browsable mind map even for transcript-only tasks", () => {
+  const { chapterMap } = require("../web/study.js");
+  const location = { id: 4, paragraph: 3, offset: 40, anchor_text: "缓存原文", start: null,
+    title: "缓存", summary: "讨论缓存何时失效。", excerpt: "缓存原文句子。" };
+  assert.deepEqual(chapterMap([location]), [
+    { text: "缓存", anchor: location, children: [{ text: "讨论缓存何时失效。", children: [] }] },
+  ]);
+  assert.equal(chapterMap([{ ...location, summary: "" }])[0].children[0].text, "缓存原文句子。");
+});
+
+test("interactive mind map gives only verified chapter IDs an in-page source link", () => {
+  const { mapMarkdown } = require("../web/study.js");
+  const nodes = [
+    { text: "缓存", anchor: { id: 4 }, children: [] },
+    { text: "外部内容", anchor: { id: "javascript:bad()" }, children: [] },
+  ];
+  assert.equal(mapMarkdown("目录", nodes, { sourceLinks: true }),
+    "# 目录\n- [缓存](#study-source-4)\n- 外部内容");
+  assert.equal(mapMarkdown("目录", nodes), "# 目录\n- 缓存\n- 外部内容");
+});
+
+test("mindMapTree strips inline emphasis safely and preserves code identifiers", () => {
+  const { mindMapTree, hasStructuredTree } = require("../web/study.js");
+  const markdown = [
+    "## **核心原理**",
+    "- __主要结论__",
+    "- 使用 `Redis` 缓存 user_id 和 __init__",
+    "- 计算 2 * 3 与 [文档](https://example.com/docs)",
+  ].join("\n");
+  const tree = mindMapTree(markdown);
+  assert.deepEqual(tree, [
+    {
+      text: "核心原理",
+      children: [
+        { text: "主要结论", children: [] },
+        { text: "使用 Redis 缓存 user_id 和 __init__", children: [] },
+        { text: "计算 2 * 3 与 文档", children: [] },
+      ],
+    },
+  ]);
+  assert.equal(hasStructuredTree(tree), true);
+  assert.equal(hasStructuredTree([{ text: "孤立标题", children: [] }]), false);
+  assert.equal(hasStructuredTree([{ text: "一", children: [] }, { text: "二", children: [] }]), true);
+});

@@ -80,10 +80,23 @@ def read_subtitles(path: Path) -> list[TranscriptSegment]:
         for line_no, line in body:
             if _TIMING.fullmatch(line.strip()):
                 raise WorkflowError(f"字幕第 {line_no} 行前缺少分隔片段的空行。")
-        caption = _cue_text("\n".join(line for _, line in body))
+        raw_caption = "\n".join(line for _, line in body)
+        voices = re.findall(r"<v\s+([^>\n]+)>", raw_caption, re.I) if vtt else []
+        speaker = unescape(voices[0]).strip() if voices and len(set(voices)) == 1 else None
+        cue_voices = list(dict.fromkeys(unescape(v).strip() for v in voices)) if not speaker else []
+        if cue_voices:
+            raw_caption = re.sub(r"(?<!^)(?<!\n)(?=<v\s)", "\n", raw_caption, flags=re.I)
+        caption = _cue_text(raw_caption)
+        # SRT has no voice element; a conventional "Name: " prefix survives export.
+        if not voices:
+            names = list(dict.fromkeys(v.strip() for v in re.findall(r"^([^\n:<>{}]{1,32}):[ \t]+", caption, re.M)))
+            if len(names) == 1:
+                speaker = names[0]
+            elif names:
+                cue_voices = names
         if not caption:
             raise WorkflowError(f"字幕第 {number} 行的时间轴缺少正文。")
-        segments.append(TranscriptSegment(start=start, end=end, text=caption))
+        segments.append(TranscriptSegment(start=start, end=end, text=caption, speaker=speaker, cue_voices=cue_voices))
     if not segments:
         raise WorkflowError("文件中没有可读取的字幕片段，请检查字幕内容。")
     return segments
@@ -96,6 +109,24 @@ def render_subtitles(segments, format):
     lines=['WEBVTT\n'] if format=='vtt' else []
     for index,s in enumerate(segments,1):
         if not math.isfinite(s.start) or not math.isfinite(s.end) or not 0<=s.start<s.end: raise ValueError('Invalid timestamps')
-        body = escape(s.text.strip(), quote=False)
+        text = s.text.strip()
+        if s.speaker:
+            prefix = s.speaker + ": "
+            speech = text.removeprefix(prefix)
+            if format == "vtt":
+                body = f"<v {escape(s.speaker)}>{escape(speech, quote=False)}</v>"
+            else:
+                body = escape(prefix + speech, quote=False)
+        elif s.cue_voices and format == "vtt":
+            voice_lines = []
+            for line in text.splitlines():
+                name, separator, speech = line.partition(": ")
+                if separator and name in s.cue_voices:
+                    voice_lines.append(f"<v {escape(name)}>{escape(speech, quote=False)}</v>")
+                else:
+                    voice_lines.append(escape(line, quote=False))
+            body = "\n".join(voice_lines)
+        else:
+            body = escape(text, quote=False)
         lines.append(f'{index}\n{stamp(s.start)} --> {stamp(s.end)}\n{body}\n')
     return '\n'.join(lines)

@@ -2,12 +2,44 @@
 from __future__ import annotations
 
 import time
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
 TERMINAL_STATUSES = {"succeeded", "failed"}
+
+
+def pytest_configure(config):
+    """Set runtime defaults before test modules import the application."""
+    overrides = pytest.MonkeyPatch()
+    directory = TemporaryDirectory(prefix="videoinsight-tests-", ignore_cleanup_errors=True)
+    root = Path(directory.name)
+    config.add_cleanup(directory.cleanup)
+    config.add_cleanup(overrides.undo)
+
+    runtime_prefixes = (
+        "VIDEOINSIGHT_", "COMMENT_CRAWLER_", "COOKIE_LOGIN_", "COOKIE_QR_", "MEDIACRAWLER_",
+        "MEDIA_CRAWLER_", "YTDLP_", "LLM_", "ASR_", "DASHSCOPE_", "DEEPSEEK_", "OPENAI_",
+        "SILICONFLOW_", "QWEN_", "CLOUDFLARE_", "GROQ_", "FASTER_WHISPER_", "IMAGE_OCR_",
+    )
+    for name in tuple(os.environ):
+        if name.startswith(runtime_prefixes):
+            overrides.delenv(name)
+
+    env = {
+        "PYTHON_DOTENV_DISABLED": "1",
+        "VIDEOINSIGHT_DB_PATH": root / "tasks.db",
+        "VIDEOINSIGHT_TMP_DIR": root / "tmp",
+        "VIDEOINSIGHT_MEDIA_DIR": root / "media",
+        "VIDEOINSIGHT_RESULTS_DIR": root / "results",
+        "COMMENT_CRAWLER_STATE": root / "comments",
+    }
+    for name, value in env.items():
+        overrides.setenv(name, str(value))
 
 
 @pytest.fixture(autouse=True)

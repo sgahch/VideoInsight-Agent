@@ -143,11 +143,12 @@ def test_queue_api_is_scoped_and_full_submissions_leave_no_orphans(monkeypatch, 
         assert other["tasks"] == []
         assert sum(other["counts"].values()) == 0
         assert "Owner-only title" not in str(other)
-        assert client.delete(f"/tasks/{ids[0]}", headers=headers).status_code == 409
+        assert client.delete(f"/tasks/{ids[0]}", headers=headers).status_code == 204
+        assert client.get(f"/tasks/{ids[0]}", headers=headers).status_code == 404
         assert client.delete(f"/tasks/{ids[2]}", headers=headers).status_code == 204
         assert queue.snapshot()["queued"] == 0
-        assert client.get(f"/tasks/{ids[0]}", headers={"X-Client-Id": "someone-else"}).status_code == 404
-        assert client.get(f"/view/{ids[0]}").status_code == 200
+        assert client.get(f"/tasks/{ids[1]}", headers={"X-Client-Id": "someone-else"}).status_code == 404
+        assert client.get(f"/view/{ids[1]}").status_code == 200
     finally:
         release.set()
         queue.shutdown(wait=True)

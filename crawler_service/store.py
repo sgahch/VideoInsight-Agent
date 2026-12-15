@@ -1,38 +1,21 @@
 from __future__ import annotations
 
 import json
-import math
 import sqlite3
 import time
 from contextlib import contextmanager
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 from crawler_service.engines import ENGINES
+from crawler_service.exports import comment_timestamp
 
 PLATFORMS = {"dy": "抖音", "ks": "快手", "bili": "B站", "xhs": "小红书"}
 DOMAINS = {"dy": {"douyin.com", "www.douyin.com", "v.douyin.com", "m.douyin.com"}, "ks": {"kuaishou.com", "www.kuaishou.com", "v.kuaishou.com", "v.gifshow.com"}, "bili": {"bilibili.com", "www.bilibili.com", "m.bilibili.com", "b23.tv"}, "xhs": {"xiaohongshu.com", "www.xiaohongshu.com", "xhslink.com", "www.xhslink.com"}}
 CommentSort = Literal["collected", "likes", "newest"]
 CommentScope = Literal["all", "roots", "replies"]
-
-
-def comment_timestamp(value) -> float | None:
-    if value in (None, "", 0, "0"):
-        return None
-    try:
-        stamp = float(value)
-        if stamp >= 100_000_000_000:
-            stamp /= 1000
-        return stamp if math.isfinite(stamp) and stamp > 0 else None
-    except (ValueError, TypeError):
-        try:
-            date = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-            return (date if date.tzinfo else date.replace(tzinfo=timezone.utc)).timestamp()
-        except (ValueError, OverflowError, OSError):
-            return None
 
 
 def platform_for_url(url: str) -> str:

@@ -20,7 +20,9 @@ from app.media_urls import media_platform
 from app.prompts import render_comments_block
 from app.schemas import AnalysisMode, AnalysisResult, AnalyzeRequest, CommentItem, MediaInfo, TranscriptSegment
 from app.progress import ProgressReporter, drop_tracker, invalidate_calibration
+from app.source_reuse import cache_canonical_url, resolve_reuse
 from app.subtitles import is_subtitle_file, read_subtitles
+from app.task_control import TaskInterrupted, execution_registry, task_io_lock
 from app.task_store import SQLiteTaskStore
 
 LOGGER = logging.getLogger(__name__)
@@ -218,20 +220,42 @@ def generate_result_title(output: str, mode: AnalysisMode, fallback: str | None 
 
 
 def run_analysis_task(task_id: str, request: AnalyzeRequest, store: SQLiteTaskStore) -> None:
-    store.set_running(task_id)
+    pinned = execution_registry.current_generation(task_id)
+    current = store.get(task_id)
+    if current is None or current.status.value == "paused":
+        drop_tracker(task_id)
+        return
+    gen = pinned if pinned is not None else current.run_generation
+    if current.run_generation != gen:
+        drop_tracker(task_id)
+        return
+    if not store.set_running(task_id, generation=gen):
+        drop_tracker(task_id)
+        return
+
+    def guarded_update(partial: AnalysisResult) -> None:
+        execution_registry.raise_if_stopped(task_id)
+        if not store.set_partial_result(task_id, partial, generation=gen):
+            raise TaskInterrupted("deleted" if store.get(task_id) is None else "paused")
+
     try:
         result = analyze(
             request, task_id, settings,
-            on_update=lambda result: store.set_partial_result(task_id, result),
+            on_update=guarded_update,
+            store=store,
+            owner_id=current.owner_id,
+            current_task=current,
+            write_result_file=False,
         )
+        execution_registry.raise_if_stopped(task_id)
+    except TaskInterrupted as exc:
+        if exc.reason == "paused":
+            store.set_paused(task_id, "任务已暂停，已完成进度已保留，点击继续即可恢复。", generation=gen)
     except VideoInsightError as exc:
-        store.set_failed(task_id, str(exc))
+        store.set_failed(task_id, str(exc), generation=gen)
     except Exception as exc:  # Keep background task failures visible to API clients.
-        store.set_failed(task_id, f"未预期错误：{exc}")
+        store.set_failed(task_id, f"未预期错误：{exc}", generation=gen)
     except BaseException as exc:  # noqa: BLE001
-        # SystemExit 不属于 Exception（如某些解释器把文件操作拦截成 SystemExit），
-        # 若不加这层会从 worker 逃逸，用户只会看到晦涩的 "任务执行异常：1"。
-        # worker 线程吞下它是对的：记录失败后线程自然结束，不能让它打断整个池。
         LOGGER.error(
             "任务 %s 被非 Exception 异常击穿（不应到达这里）：%s", task_id, exc, exc_info=exc
         )
@@ -239,10 +263,17 @@ def run_analysis_task(task_id: str, request: AnalyzeRequest, store: SQLiteTaskSt
             task_id,
             f"任务中断（{type(exc).__name__}）：{exc} · "
             + " | ".join(traceback.format_exception_only(type(exc), exc)).strip()[:300],
+            generation=gen,
         )
     else:
-        store.set_succeeded(task_id, result)
+        with task_io_lock(task_id):
+            if store.set_succeeded(task_id, result, generation=gen):
+                _write_result_json(settings.results_dir, task_id, result)
     finally:
+        with task_io_lock(task_id):
+            if store.get(task_id) is None:
+                from app.cleanup import remove_task_artifacts
+                remove_task_artifacts(settings, task_id)
         drop_tracker(task_id)
 
 
@@ -252,16 +283,39 @@ def run_file_analysis_task(
     media_path: Path,
     store: SQLiteTaskStore,
 ) -> None:
-    store.set_running(task_id)
+    pinned = execution_registry.current_generation(task_id)
+    current = store.get(task_id)
+    if current is None or current.status.value == "paused":
+        drop_tracker(task_id)
+        return
+    gen = pinned if pinned is not None else current.run_generation
+    if current.run_generation != gen:
+        drop_tracker(task_id)
+        return
+    if not store.set_running(task_id, generation=gen):
+        drop_tracker(task_id)
+        return
+
+    def guarded_update(partial: AnalysisResult) -> None:
+        execution_registry.raise_if_stopped(task_id)
+        if not store.set_partial_result(task_id, partial, generation=gen):
+            raise TaskInterrupted("deleted" if store.get(task_id) is None else "paused")
+
     try:
         result = analyze_media_file(
             request, task_id, media_path, settings,
-            on_update=lambda result: store.set_partial_result(task_id, result),
+            on_update=guarded_update,
+            current_task=current,
+            write_result_file=False,
         )
+        execution_registry.raise_if_stopped(task_id)
+    except TaskInterrupted as exc:
+        if exc.reason == "paused":
+            store.set_paused(task_id, "任务已暂停，已完成进度已保留，点击继续即可恢复。", generation=gen)
     except VideoInsightError as exc:
-        store.set_failed(task_id, str(exc))
+        store.set_failed(task_id, str(exc), generation=gen)
     except Exception as exc:
-        store.set_failed(task_id, f"未预期错误：{exc}")
+        store.set_failed(task_id, f"未预期错误：{exc}", generation=gen)
     except BaseException as exc:  # noqa: BLE001
         LOGGER.error(
             "任务 %s 被非 Exception 异常击穿（不应到达这里）：%s", task_id, exc, exc_info=exc
@@ -270,10 +324,17 @@ def run_file_analysis_task(
             task_id,
             f"任务中断（{type(exc).__name__}）：{exc} · "
             + " | ".join(traceback.format_exception_only(type(exc), exc)).strip()[:300],
+            generation=gen,
         )
     else:
-        store.set_succeeded(task_id, result)
+        with task_io_lock(task_id):
+            if store.set_succeeded(task_id, result, generation=gen):
+                _write_result_json(settings.results_dir, task_id, result)
     finally:
+        with task_io_lock(task_id):
+            if store.get(task_id) is None:
+                from app.cleanup import remove_task_artifacts
+                remove_task_artifacts(settings, task_id)
         drop_tracker(task_id)
 
 
@@ -284,19 +345,23 @@ def _generate_live_output(
     metadata: dict[str, str],
     on_update: Callable[[AnalysisResult], None] | None,
     comments_text: str | None = None,
+    task_id: str | None = None,
 ) -> None:
     last_saved = perf_counter()
     generation_started = last_saved
     first_output = False
+    if task_id:
+        execution_registry.raise_if_stopped(task_id)
     if on_update:
         on_update(result)
 
     def publish(output: str) -> None:
-        nonlocal first_output
+        nonlocal first_output, last_saved
+        if task_id:
+            execution_registry.raise_if_stopped(task_id)
         if output and not first_output:
             result.diagnostics["generation_first_content_seconds"] = round(perf_counter() - generation_started, 4)
             first_output = True
-        nonlocal last_saved
         result.output = output
         # Persist checkpoints, not individual tokens; reconnects can resume from SQLite.
         if on_update and perf_counter() - last_saved >= 0.4:
@@ -310,8 +375,11 @@ def _generate_live_output(
         )
     finally:
         result.diagnostics["generation_seconds"] = round(perf_counter() - generation_started, 4)
-        if on_update:
-            on_update(result)
+        if on_update and not (task_id and execution_registry.is_stopped(task_id)):
+            try:
+                on_update(result)
+            except TaskInterrupted:
+                pass
 
 
 def analyze(
@@ -320,24 +388,22 @@ def analyze(
     runtime_settings: Settings = settings,
     *,
     on_update: Callable[[AnalysisResult], None] | None = None,
+    store: SQLiteTaskStore | None = None,
+    owner_id: str | None = None,
+    current_task: object | None = None,
+    write_result_file: bool = True,
 ) -> AnalysisResult:
     from app.asr_settings import task_settings
     runtime_settings = task_settings(runtime_settings, request)
     runtime_settings.ensure_dirs()
     use_mock = runtime_settings.mock_mode if request.use_mock is None else request.use_mock
     t0 = perf_counter()
-    # 真实模式才建追踪器：进度条用真实分片进度；Mock 模式不追踪（前端回退装饰性动画）。
+    execution_registry.raise_if_stopped(task_id)
     reporter = ProgressReporter(task_id, request.mode.value, bool(use_mock)) if not use_mock else None
+    canonical_url = cache_canonical_url(str(request.url))
 
     downloader = select_downloader(str(request.url), runtime_settings.tmp_dir, use_mock)
-    llm = _select_llm(request, use_mock, runtime_settings)
 
-    # 观众评论抓取（可选、可降级）：不阻断主链路。
-    # 刻意排在下载/转写**之前**：评论区只是一次轻量 HTTP 请求（约 1 秒），
-    # 先拿到就不会被后面动辄十几分钟的下载+ASR 拖着；即使视频侧后续失败，
-    # 也已尽力拿到评论数据。
-    # 逐字稿模式同样抓取——虽然它不调 LLM（_generate_output 直接返回原文），
-    # 但前端「观众评论」面板要展示，不能让用户对着空白发懵。
     comments: list[CommentItem] = []
     comments_source: str | None = None
     comment_job_id: str | None = None
@@ -352,7 +418,81 @@ def analyze(
         comments, comments_source = fetch_comments_for_url(str(request.url), runtime_settings)
     comments_text = render_comments_block(comments) if comments else None
 
-    if isinstance(downloader, YtDlpDownloader) and is_bilibili_video_url(request.url):
+    # 1) Same-owner reuse lookup (own checkpoint -> historical transcript -> own/historical audio)
+    require_ts = bool(runtime_settings.asr_require_timestamps)
+    reuse_candidates = (
+        store.find_reusable_tasks(owner_id, canonical_url, exclude_task_id=task_id)
+        if (store is not None and owner_id and canonical_url)
+        else []
+    )
+    reused_transcript, reused_media = resolve_reuse(
+        reuse_candidates,
+        current_task=current_task,  # type: ignore[arg-type]
+        target_task_id=task_id,
+        runtime_settings=runtime_settings,
+        require_timestamps=require_ts,
+        allow_mock=bool(use_mock),
+        allow_transcript_reuse=not request.skip_transcript_reuse,
+    )
+
+    if reused_transcript is not None:
+        execution_registry.raise_if_stopped(task_id)
+        if reporter:
+            reporter.mark_download_done(reused_transcript.media_duration)
+            reporter.mark_transcribe_done(0, reused_transcript.media_duration)
+            reporter.mark_analyzing()
+        transcript_plain = (
+            format_transcript(reused_transcript.segments, include_timestamps=False)
+            if reused_transcript.segments
+            else reused_transcript.transcript
+        )
+        metadata = _build_metadata(
+            title=reused_transcript.media.title,
+            author=reused_transcript.media.author,
+            duration=reused_transcript.media.duration,
+            url=reused_transcript.media.source_url,
+            source_kind=reused_transcript.media.source_kind,
+            image_count=reused_transcript.media.image_count,
+        )
+        result = AnalysisResult(
+            mode=request.mode,
+            transcript=reused_transcript.transcript,
+            segments=reused_transcript.segments if reused_transcript.asr_timestamps else [],
+            output="",
+            media=reused_transcript.media,
+            comments=comments or None,
+            diagnostics={
+                "transcript_complete": True,
+                "canonical_url": canonical_url,
+                "reused_transcript_from": reused_transcript.source_task_id,
+                "skipped_stages": ["download", "transcode", "asr"],
+                "download_seconds": 0.0,
+                "transcribe_seconds": 0.0,
+                "mock_mode": use_mock,
+                "asr_provider": reused_transcript.asr_provider or ("mock" if use_mock else runtime_settings.asr_provider),
+                "asr_model": reused_transcript.asr_model or ("mock" if use_mock else runtime_settings.asr_model),
+                "asr_timestamps": reused_transcript.asr_timestamps,
+                "comments_source": comments_source,
+                "comment_job_id": comment_job_id,
+                "comment_count": len(comments),
+                "media_duration_seconds": reused_transcript.media_duration,
+            },
+        )
+        if on_update:
+            on_update(result)
+        llm = _select_llm(request, use_mock, runtime_settings)
+        _generate_live_output(
+            result, llm, transcript_plain, metadata, on_update,
+            None if reused_transcript.media.source_kind == "image_post" else comments_text,
+            task_id=task_id,
+        )
+        _finalize_result(runtime_settings.results_dir, task_id, result, t0, write_file=write_result_file)
+        if reporter:
+            reporter.mark_done()
+        return result
+
+    if reused_media is None and isinstance(downloader, YtDlpDownloader) and is_bilibili_video_url(request.url):
+        execution_registry.raise_if_stopped(task_id)
         captions = downloader.get_bilibili_subtitle(request.url, task_id)
         if captions:
             if reporter:
@@ -362,37 +502,90 @@ def analyze(
             result = _subtitle_result(request.mode, captions.segments, captions.media, use_mock=use_mock)
             result.comments = comments or None
             result.diagnostics.update(
+                canonical_url=canonical_url,
                 transcript_source="bilibili_subtitle", subtitle_language=captions.language,
                 comments_source=comments_source, comment_job_id=comment_job_id, comment_count=len(comments),
                 media_duration_seconds=captions.media.duration,
             )
+            if on_update:
+                on_update(result)
+            llm = _select_llm(request, use_mock, runtime_settings)
             metadata = _build_metadata(title=captions.media.title, author=captions.media.author,
                                        duration=captions.media.duration, url=captions.media.source_url,
                                        source_kind=captions.media.source_kind)
             _generate_live_output(result, llm, "\n".join(s.text for s in result.segments),
-                                  metadata, on_update, comments_text)
-            _save_completed_result(runtime_settings.results_dir, task_id, result, t0)
+                                  metadata, on_update, comments_text, task_id=task_id)
+            _finalize_result(runtime_settings.results_dir, task_id, result, t0, write_file=write_result_file)
             if reporter:
                 reporter.mark_done()
             return result
 
+    execution_registry.raise_if_stopped(task_id)
     download_started = perf_counter()
-    media = downloader.download_audio(str(request.url), task_id)
+    reused_media_from: str | None = None
+    if reused_media is not None:
+        from app.adapters.downloader import DownloadedMedia
+        media = DownloadedMedia(
+            audio_path=reused_media.audio_path,
+            title=reused_media.media.title,
+            author=reused_media.media.author,
+            duration=reused_media.media.duration,
+            source_url=reused_media.media.source_url,
+            source_kind=reused_media.media.source_kind,
+        )
+        reused_media_from = reused_media.source_task_id
+        download_seconds = 0.0
+    else:
+        media = downloader.download_audio(str(request.url), task_id)
+        download_seconds = perf_counter() - download_started
+    execution_registry.raise_if_stopped(task_id)
+
+    safe_source_url = (
+        media.source_url
+        if media.source_url.startswith("upload://")
+        else (cache_canonical_url(media.source_url) or media.source_url)
+    )
     image_paths = []
     if getattr(media, 'image_sources', ()):
         from app.adapters.image_ocr import ImagePostTranscriber, download_post_images
         image_paths = download_post_images(media.image_sources, runtime_settings.tmp_dir / task_id / 'images')
         transcriber = ImagePostTranscriber(runtime_settings, image_paths, caption=media.title or '')
     else:
+        # Persist download checkpoint BEFORE select_transcriber so ASR config/cost errors never lose downloaded audio.
+        if on_update and media.audio_path is not None:
+            download_checkpoint = AnalysisResult(
+                mode=request.mode,
+                transcript="",
+                segments=[],
+                output="",
+                media=MediaInfo(
+                    audio_path=str(media.audio_path),
+                    title=media.title,
+                    author=media.author,
+                    duration=media.duration,
+                    source_url=safe_source_url,
+                    source_kind="video",
+                ),
+                comments=comments or None,
+                diagnostics={
+                    "download_complete": True,
+                    "transcript_complete": False,
+                    "canonical_url": canonical_url,
+                    "mock_mode": use_mock,
+                    "reused_media_from": reused_media_from,
+                    "download_seconds": round(download_seconds, 4),
+                },
+            )
+            on_update(download_checkpoint)
         transcriber = select_transcriber(runtime_settings, bool(use_mock))
-    download_seconds = perf_counter() - download_started
+
     if reporter is not None:
         reporter.mark_download_done(None if image_paths else media.duration)
+    execution_registry.raise_if_stopped(task_id)
     asr_start = perf_counter()
     segments = transcriber.transcribe(media.audio_path, task_id, reporter=reporter)
     transcribe_seconds = perf_counter() - asr_start
-    # 视频总时长优先用转写器实测值（ffprobe）：比平台下发的 media.duration 更可靠，
-    # 快手等平台 media.duration 常为 None。
+    execution_registry.raise_if_stopped(task_id)
     media_duration = None if image_paths else (transcriber.last_duration if transcriber.last_duration is not None else media.duration)
     if reporter is not None:
         reporter.mark_transcribe_done(transcribe_seconds, media_duration)
@@ -418,11 +611,12 @@ def analyze(
         title=media.title,
         author=media.author,
         duration=media.duration,
-        source_url=media.source_url,
+        source_url=safe_source_url,
         source_kind='image_post' if image_paths else 'video',
         image_count=len(image_paths),
         image_paths=[str(p) for p in image_paths],
     )
+    extra_diag = getattr(transcriber, "diagnostics", {}) or {}
     result = AnalysisResult(
         mode=request.mode,
         transcript=transcript,
@@ -431,14 +625,18 @@ def analyze(
         media=media_info,
         comments=comments or None,
         diagnostics={
+            "download_complete": True,
             "transcript_complete": True,
+            "canonical_url": canonical_url,
+            "reused_media_from": reused_media_from,
+            "skipped_stages": ["download"] if reused_media_from else [],
             "download_seconds": round(download_seconds, 4),
             "transcode_seconds": None,
             "mock_mode": use_mock,
             "asr_provider": "mock" if use_mock else runtime_settings.asr_provider,
             "asr_model": "mock" if use_mock else runtime_settings.asr_model,
             "asr_timestamps": getattr(transcriber, "timestamps", True),
-            **getattr(transcriber, "diagnostics", {}),
+            **extra_diag,
             "comments_source": comments_source,
             "comment_job_id": comment_job_id,
             "comment_count": len(comments),
@@ -453,8 +651,12 @@ def analyze(
             ),
         },
     )
-    _generate_live_output(result, llm, transcript_plain, metadata, on_update, None if image_paths else comments_text)
-    _save_completed_result(runtime_settings.results_dir, task_id, result, t0)
+    # Persist completed transcript BEFORE initializing LLM so quota/key failures preserve transcript!
+    if on_update:
+        on_update(result)
+    llm = _select_llm(request, use_mock, runtime_settings)
+    _generate_live_output(result, llm, transcript_plain, metadata, on_update, None if image_paths else comments_text, task_id=task_id)
+    _finalize_result(runtime_settings.results_dir, task_id, result, t0, write_file=write_result_file)
 
     if reporter is not None:
         reporter.mark_done()
@@ -479,7 +681,7 @@ def _subtitle_result(
 
 def _analyze_subtitle_file(
     request: AnalyzeRequest, task_id: str, path: Path, runtime_settings: Settings,
-    on_update: Callable[[AnalysisResult], None] | None,
+    on_update: Callable[[AnalysisResult], None] | None, *, write_result_file: bool = True,
 ) -> AnalysisResult:
     started = perf_counter()
     segments = read_subtitles(path)
@@ -495,8 +697,8 @@ def _analyze_subtitle_file(
         raise
     metadata = _build_metadata(title=path.name, author=None, duration=None,
                                url=request.url, source_kind="subtitle")
-    _generate_live_output(result, llm, "\n".join(s.text for s in segments), metadata, on_update)
-    _save_completed_result(runtime_settings.results_dir, task_id, result, started)
+    _generate_live_output(result, llm, "\n".join(s.text for s in segments), metadata, on_update, task_id=task_id)
+    _finalize_result(runtime_settings.results_dir, task_id, result, started, write_file=write_result_file)
     return result
 
 
@@ -507,16 +709,18 @@ def analyze_media_file(
     runtime_settings: Settings = settings,
     *,
     on_update: Callable[[AnalysisResult], None] | None = None,
+    current_task: object | None = None,
+    write_result_file: bool = True,
 ) -> AnalysisResult:
     if is_subtitle_file(media_path):
-        return _analyze_subtitle_file(request, task_id, media_path, runtime_settings, on_update)
+        return _analyze_subtitle_file(request, task_id, media_path, runtime_settings, on_update, write_result_file=write_result_file)
 
     from app.asr_settings import task_settings
     runtime_settings = task_settings(runtime_settings, request)
     runtime_settings.ensure_dirs()
     use_mock = runtime_settings.mock_mode if request.use_mock is None else request.use_mock
     t0 = perf_counter()
-    # 真实模式才建追踪器：进度条用真实分片进度；Mock 模式不追踪（前端回退装饰性动画）。
+    execution_registry.raise_if_stopped(task_id)
     reporter = (
         ProgressReporter(
             task_id,
@@ -528,15 +732,45 @@ def analyze_media_file(
         else None
     )
     if reporter is not None:
-        # 上传文件已经在请求阶段落盘，不应把固定的“下载耗时”算进 ETA。
         reporter.mark_download_done(None)
 
+    # Reuse own transcript checkpoint if resuming a paused uploaded-file task.
+    own_result = getattr(current_task, "result", None) if current_task is not None else None
+    require_ts = bool(runtime_settings.asr_require_timestamps)
+    own_has_ts = bool(
+        own_result
+        and own_result.diagnostics.get("asr_timestamps") is True
+        and own_result.segments
+        and all(s.end > s.start for s in own_result.segments)
+    )
+    if (own_result is not None and own_result.diagnostics.get("transcript_complete") is True
+            and own_result.transcript.strip() and not request.skip_transcript_reuse
+            and (not require_ts or own_has_ts)):
+        if reporter is not None:
+            reporter.mark_transcribe_done(0, own_result.diagnostics.get("media_duration_seconds"))
+            reporter.mark_analyzing()
+        transcript_plain = (
+            format_transcript(own_result.segments, include_timestamps=False)
+            if own_result.segments
+            else own_result.transcript
+        )
+        metadata = _build_metadata(title=media_path.name, author=None, duration=None, url=str(request.url))
+        result = own_result.model_copy(update={"mode": request.mode, "output": ""})
+        if on_update:
+            on_update(result)
+        llm = _select_llm(request, use_mock, runtime_settings)
+        _generate_live_output(result, llm, transcript_plain, metadata, on_update, task_id=task_id)
+        _finalize_result(runtime_settings.results_dir, task_id, result, t0, write_file=write_result_file)
+        if reporter is not None:
+            reporter.mark_done()
+        return result
+
     transcriber = select_transcriber(runtime_settings, bool(use_mock))
-    llm = _select_llm(request, use_mock, runtime_settings)
 
     asr_start = perf_counter()
     segments = transcriber.transcribe(media_path, task_id, reporter=reporter)
     transcribe_seconds = perf_counter() - asr_start
+    execution_registry.raise_if_stopped(task_id)
     media_duration = transcriber.last_duration
     if reporter is not None:
         reporter.mark_transcribe_done(transcribe_seconds, media_duration)
@@ -584,8 +818,11 @@ def analyze_media_file(
             ),
         },
     )
-    _generate_live_output(result, llm, transcript_plain, metadata, on_update)
-    _save_completed_result(runtime_settings.results_dir, task_id, result, t0)
+    if on_update:
+        on_update(result)
+    llm = _select_llm(request, use_mock, runtime_settings)
+    _generate_live_output(result, llm, transcript_plain, metadata, on_update, task_id=task_id)
+    _finalize_result(runtime_settings.results_dir, task_id, result, t0, write_file=write_result_file)
 
     if reporter is not None:
         reporter.mark_done()
@@ -593,9 +830,14 @@ def analyze_media_file(
     return result
 
 
-def _save_completed_result(results_dir: Path, task_id: str, result: AnalysisResult, started: float) -> None:
+def _finalize_result(results_dir: Path, task_id: str, result: AnalysisResult, started: float, *, write_file: bool = True) -> None:
     result.diagnostics["total_seconds"] = round(perf_counter() - started, 2)
     result.title = generate_result_title(result.output, result.mode, fallback=result.media.title)
+    if write_file:
+        _write_result_json(results_dir, task_id, result)
+
+
+def _write_result_json(results_dir: Path, task_id: str, result: AnalysisResult) -> None:
     results_dir.mkdir(parents=True, exist_ok=True)
     result_path = results_dir / f"{task_id}.json"
     result.artifacts["result_json"] = str(result_path)
@@ -604,6 +846,10 @@ def _save_completed_result(results_dir: Path, task_id: str, result: AnalysisResu
         encoding="utf-8",
     )
     invalidate_calibration(results_dir)
+
+
+def _save_completed_result(results_dir: Path, task_id: str, result: AnalysisResult, started: float) -> None:
+    _finalize_result(results_dir, task_id, result, started, write_file=True)
 
 
 def _log_timing(

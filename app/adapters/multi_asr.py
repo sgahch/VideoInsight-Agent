@@ -22,13 +22,14 @@ from app.adapters.asr import _best_effort_unlink, _split_wav, _wav_duration
 from app.config import Settings
 from app.errors import WorkflowError
 from app.schemas import TranscriptSegment
+from app.task_control import execution_registry
 
 SF_MODEL = "FunAudioLLM/SenseVoiceSmall"
 CF_MODEL = "@cf/openai/whisper-large-v3-turbo"
 _LOCAL_GATE = threading.BoundedSemaphore(1)
 
 
-def _run_local_worker(args, *, env, timeout):
+def _run_local_worker(args, *, env, timeout, task_id: str | None = None):
     """Kill the interpreter launcher and its child on timeout, then drain pipes."""
     job = None
     if os.name == 'nt':
@@ -38,7 +39,7 @@ def _run_local_worker(args, *, env, timeout):
         kernel = ctypes.WinDLL('kernel32', use_last_error=True)
         kernel.CreateJobObjectW.restype = wintypes.HANDLE
         kernel.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
-        kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, ctypes.wintypes.HANDLE] if hasattr(ctypes, 'wintypes') else [wintypes.HANDLE, wintypes.HANDLE]
         kernel.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
         kernel.CloseHandle.argtypes = [wintypes.HANDLE]
         job = kernel.CreateJobObjectW(None, None)
@@ -50,19 +51,21 @@ def _run_local_worker(args, *, env, timeout):
             kernel.CloseHandle(job)
             raise ctypes.WinError(ctypes.get_last_error())
     try:
-        return _communicate_local_worker(args, env, timeout, job, kernel if job else None)
+        return _communicate_local_worker(args, env, timeout, job, kernel if job else None, task_id=task_id)
     finally:
         if job:
             kernel.CloseHandle(job)
 
 
-def _communicate_local_worker(args, env, timeout, job, kernel):
+def _communicate_local_worker(args, env, timeout, job, kernel, *, task_id: str | None = None):
     with subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           start_new_session=os.name != 'nt',
                           creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0) as process:
         if job and not kernel.AssignProcessToJobObject(job, int(process._handle)):
             process.kill()
             raise OSError('Cannot own the offline ASR process tree')
+        if task_id:
+            execution_registry.register_process(task_id, process)
         try:
             stdout, stderr = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -73,6 +76,11 @@ def _communicate_local_worker(args, env, timeout, job, kernel):
             process.kill()
             process.communicate(timeout=5)
             raise
+        finally:
+            if task_id:
+                execution_registry.unregister_process(task_id, process)
+        if task_id:
+            execution_registry.raise_if_stopped(task_id)
         return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
 
 
@@ -82,8 +90,9 @@ class Transcriber(Protocol):
 
 
 class ProviderError(WorkflowError):
-    def __init__(self, category: str, message: str):
+    def __init__(self, category: str, message: str, *, status_code: int | None = None):
         self.category = category
+        self.status_code = status_code
         super().__init__(f"ASR [{category}] {message}；未自动重传或切换服务商。")
 
 
@@ -183,7 +192,7 @@ class UnifiedTranscriber:
             raise ProviderError("network", "无法连接所选 ASR 服务") from None
         if not response.is_success:
             category = {401:"authentication",403:"access",402:"cost_policy",429:"quota",413:"size"}.get(response.status_code,"upstream")
-            raise ProviderError(category, f"{self.provider} HTTP {response.status_code}")
+            raise ProviderError(category, f"{self.provider} HTTP {response.status_code}", status_code=response.status_code)
         return response
 
     def _preflight(self, client):
@@ -233,16 +242,20 @@ class UnifiedTranscriber:
                 if self.provider == "faster_whisper":
                     if reporter and hasattr(reporter, "mark_transcribe_waiting"):
                         reporter.mark_transcribe_waiting(self.last_duration, len(chunks))
-                    # Queueing is bounded by the task deadline, not one inference request.
-                    local_slot = _LOCAL_GATE.acquire(timeout=max(0, deadline - monotonic()))
-                    if not local_slot:
-                        raise ProviderError("capacity", "等待离线转写名额超时")
+                    # Queueing is bounded by the task deadline and cooperative stop checks.
+                    while not local_slot:
+                        execution_registry.raise_if_stopped(task_id)
+                        wait_slice = min(0.5, max(0.0, deadline - monotonic()))
+                        if wait_slice <= 0:
+                            raise ProviderError("capacity", "等待离线转写名额超时")
+                        local_slot = _LOCAL_GATE.acquire(timeout=wait_slice)
                 if reporter: reporter.mark_transcribe_started(self.last_duration, len(chunks))
                 output = []
                 for index, chunk in enumerate(chunks):
-                    if monotonic() >= deadline: raise ProviderError("timeout", "转写总时限已到")
-                    remaining = max(1, min(self.settings.asr_timeout_seconds, deadline-monotonic()))
-                    data = self._recognize(client, chunk, remaining, local_slot=local_slot)
+                    execution_registry.raise_if_stopped(task_id)
+                    remaining = min(self.settings.asr_timeout_seconds, deadline-monotonic())
+                    if remaining <= 0: raise ProviderError("timeout", "转写总时限已到")
+                    data = self._recognize(client, chunk, remaining, local_slot=local_slot, task_id=task_id)
                     if self.timestamps:
                         from app.adapters.groq_asr import _parse_segments
                         try: segments = _parse_segments(data, _wav_duration(chunk) or 0)
@@ -253,6 +266,8 @@ class UnifiedTranscriber:
                         output.append(TranscriptSegment(text=data["text"].strip()))
                     if reporter: reporter.on_transcribe_chunk(index+1, len(chunks))
                 if not output or not any(s.text for s in output): raise ProviderError("empty", "未识别到有效语音")
+                if self.provider == "faster_whisper" and self.settings.speaker_model_dir:
+                    self._label_speakers(wav, output, deadline, task_id=task_id)
                 return output
         finally:
             if local_slot:
@@ -261,7 +276,34 @@ class UnifiedTranscriber:
                 if path != wav: _best_effort_unlink(path)
             _best_effort_unlink(wav)
 
-    def _recognize(self, client, chunk, timeout, *, local_slot=False):
+    def _label_speakers(self, wav, segments, deadline, *, task_id: str | None = None):
+        from app.adapters.speaker_worker import assign_turns
+
+        timeout = min(600, deadline - monotonic())
+        # Whole-recording clustering keeps labels consistent across ASR chunks.
+        # Bound the waveform and clustering memory separately from transcription.
+        if timeout < 1 or self.last_duration > 3600:
+            self.diagnostics["speaker_diarization"] = "budget_exceeded"
+            return
+        try:
+            worker = _run_local_worker(
+                [sys.executable, "-m", "app.adapters.speaker_worker", self.settings.speaker_model_dir, str(wav)],
+                env=dict(os.environ, OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1"),
+                timeout=timeout,
+                task_id=task_id,
+            )
+            if worker.returncode:
+                self.diagnostics["speaker_diarization"] = "unavailable"
+                return
+            labeled = [segment.model_copy() for segment in segments]
+            assign_turns(labeled, json.loads(worker.stdout))
+            for segment, label in zip(segments, labeled):
+                segment.speaker = label.speaker
+            self.diagnostics["speaker_diarization"] = "completed"
+        except (OSError, ValueError, TypeError, KeyError, IndexError, subprocess.TimeoutExpired):
+            self.diagnostics["speaker_diarization"] = "unavailable"
+
+    def _recognize(self, client, chunk, timeout, *, local_slot=False, task_id: str | None = None):
         if self.provider == "faster_whisper":
             started = monotonic()
             if not local_slot and not _LOCAL_GATE.acquire(timeout=timeout):
@@ -274,7 +316,7 @@ class UnifiedTranscriber:
                            FASTER_WHISPER_CUDA_LIBRARY_PATH=self.settings.offline_asr_cuda_library_path)
                 try:
                     result = _run_local_worker([sys.executable, "-m", "app.adapters.whisper_worker", self.settings.faster_whisper_model_path, str(chunk)],
-                        env=env, timeout=timeout)
+                        env=env, timeout=timeout, task_id=task_id)
                 except subprocess.TimeoutExpired: raise ProviderError("timeout", "离线识别超时，子进程已终止") from None
                 if result.returncode: raise ProviderError("local_runtime", "离线识别进程失败，请检查模型与内存")
                 try:

@@ -9,14 +9,15 @@ from typing import Callable
 from dotenv import load_dotenv
 
 
-load_dotenv()
-
-
 def _bool_env(name: str, default: bool) -> bool:
     value = os.getenv(name)
     if value is None:
         return default
     return value.strip().lower() in {"1", "true", "yes", "y", "on"}
+
+
+if not _bool_env("PYTHON_DOTENV_DISABLED", False):
+    load_dotenv()
 
 
 @dataclass(frozen=True)
@@ -43,6 +44,7 @@ class Settings:
     cloudflare_account_id: str = os.getenv("CLOUDFLARE_ACCOUNT_ID", "")
     cloudflare_api_token: str | None = field(default=os.getenv("CLOUDFLARE_API_TOKEN") or None, repr=False)
     faster_whisper_model_path: str = os.getenv("FASTER_WHISPER_MODEL_PATH", "")
+    speaker_model_dir: str = os.getenv("VIDEOINSIGHT_SPEAKER_MODEL_DIR", "")
     offline_asr_device: str = os.getenv("FASTER_WHISPER_DEVICE", "auto")
     offline_asr_cuda_library_path: str = os.getenv("FASTER_WHISPER_CUDA_LIBRARY_PATH", "")
     image_ocr_python: str = os.getenv('IMAGE_OCR_PYTHON', '')

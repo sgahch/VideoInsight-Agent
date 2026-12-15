@@ -1,7 +1,7 @@
-(() => {
-  "use strict";
+function mountAccount(root, {signal} = {}) {
+  if (root !== document) AccountAuth.bindPasswords(root);
   const { post, message, clearLegacyToken, codeSender } = AccountAuth;
-  const $ = id => document.getElementById(id);
+  const $ = id => root.getElementById(id);
   let account = null;
 
   function render() {
@@ -18,12 +18,14 @@
   }
 
   codeSender({
+    signal,
     button: $("sendBindingCode"), endpoint: "/auth/email/bind/code", email: $("bindingEmail"),
     validate: () => account?.password_reset_available && $("bindingCurrentPassword").reportValidity() && $("bindingEmail").reportValidity(),
     payload: () => ({ email: $("bindingEmail").value.trim(), current_password: $("bindingCurrentPassword").value }),
     status: $("bindingCodeStatus"), error: $("bindingError"), code: $("bindingCode"),
   });
   codeSender({
+    signal,
     button: $("sendChangeCode"), endpoint: "/auth/password/change/code", key: () => account?.email || "",
     validate: () => account?.password_reset_available && $("changeCurrentPassword").reportValidity(),
     payload: () => ({ current_password: $("changeCurrentPassword").value }),
@@ -76,7 +78,7 @@
       $("passwordSuccess").hidden = false;
       $("accountStatus").textContent = data.message;
       $("passwordSuccess").scrollIntoView({ block: "nearest" });
-      $("passwordSuccess a").focus();
+      $("passwordSuccess").querySelector("a").focus();
     } catch (failure) {
       $("changeError").textContent = message(failure);
       if (failure.status === 401) window.location.replace("/login");
@@ -88,11 +90,13 @@
 
   async function load() {
     const controller = new AbortController();
+    signal?.addEventListener("abort", () => controller.abort(), {once:true});
     const timeout = setTimeout(() => controller.abort(), 10000);
     try {
       const response = await fetch("/auth/me", { cache: "no-store", signal: controller.signal });
       if (!response.ok) throw new Error("无法读取账号，请刷新页面重试。");
       account = await response.json();
+      if (signal?.aborted) return;
       if (!account.authenticated) {
         window.location.replace("/login");
         return;
@@ -106,4 +110,6 @@
     }
   }
   void load();
-})();
+}
+window.mountAccount = mountAccount;
+if (document.getElementById("accountPanel")) mountAccount(document);

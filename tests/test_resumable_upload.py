@@ -4,6 +4,7 @@ import hashlib
 import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -66,6 +67,35 @@ def send_all(client, session, data=b"abcdefghij"):
 
 def finish(client, session, **options):
     return client.post(f"/uploads/{session['upload_id']}/complete", json={"use_mock": True, **options})
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["new-upload", "retry-legacy-upload"])
+def test_admin_completed_upload_appears_in_another_browser(upload_env, monkeypatch, legacy):
+    original, settings, _, _ = upload_env
+    if legacy:
+        session = new_upload(original)
+        send_all(original, session)
+        completed = finish(original, session, mode="summary")
+        assert completed.status_code == 202
+        assert wait_for_task(original, session["upload_id"])["status"] == "succeeded"
+
+    config = replace(settings, auth_username="fixture-admin", auth_password_hash=account_auth.hash_password("local-password"))
+    for module in (main, workflow, security, account_auth):
+        monkeypatch.setattr(module, "settings", config)
+    alternate = TestClient(main.app, headers={"X-Client-Id": "second-browser"})
+    credentials = {"username": "fixture-admin", "password": "local-password"}
+    assert original.post("/auth/login", json=credentials).status_code == 200
+    assert alternate.post("/auth/login", json=credentials).status_code == 200
+
+    if not legacy:
+        session = new_upload(original)
+        send_all(original, session)
+    response = finish(original, session, mode="summary")
+    assert response.status_code == 202, response.text
+    task_id = response.json()["task_id"]
+    assert task_id == session["upload_id"]
+    assert wait_for_task(alternate, task_id)["status"] == "succeeded"
+    assert [task["task_id"] for task in alternate.get("/queue").json()["tasks"]] == [task_id]
 
 
 def test_link_submission_key_prevents_double_enqueuing_and_is_scoped(upload_env, monkeypatch):
@@ -133,7 +163,8 @@ def test_subtitle_upload_skips_asr_and_reuses_timestamped_evidence(upload_env, m
     assert result["media"]["audio_path"] is None
     assert result["output"] and result["diagnostics"]["transcript_complete"]
     assert result["diagnostics"]["skipped_stages"] == ["download", "transcode", "asr"]
-    assert result["segments"] == [{"start": 1.234, "end": 3.456, "text": "文件指纹用于校验分片。"}]
+    assert result["segments"] == [{"start": 1.234, "end": 3.456, "text": "文件指纹用于校验分片。",
+                                   "speaker": None, "cue_voices": []}]
     assert client.get(f"/tasks/{task_id}/media").status_code == 404
     assert "00:01.234 --> 00:00:03.456" in client.get(f"/tasks/{task_id}/subtitles?format=vtt").text
     assert client.get(f"/tasks/{task_id}/subtitles", headers={"X-Client-Id": "bob"}).status_code == 404

@@ -118,7 +118,7 @@ class PaidQwenTranscriber(UnifiedTranscriber):
                             reason = error.category  # No more paid requests after the first failure.
                     if reason is not None and not self._authorization()[1]:
                         raise ProviderError('cost_policy', '本账号已撤销自动兜底授权')
-                    output.append(TranscriptSegment(start=segment.start, end=segment.end, text=text))
+                    output.append(segment.model_copy(update={"text": text}))
                     if reporter: reporter.on_transcribe_chunk(len(baseline)+index+1, len(baseline)*2)
             return self._result(output,paid,reason)
         finally:

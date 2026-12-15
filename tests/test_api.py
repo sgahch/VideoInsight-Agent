@@ -327,3 +327,13 @@ def test_owned_media_uses_client_session_cookie(monkeypatch, tmp_path) -> None:
     assert inline.content == media_file.read_bytes()
     assert download.status_code == 200
     assert "attachment" in download.headers.get("content-disposition", "")
+def test_pytest_does_not_use_the_developer_runtime_paths():
+    from pathlib import Path
+    from app.config import settings
+    from crawler_service.runtime import state_dir
+
+    project = Path(__file__).resolve().parents[1]
+    for path in (settings.db_path, settings.tmp_dir, settings.media_dir, settings.results_dir, state_dir()):
+        assert path.is_absolute() and not path.resolve().is_relative_to(project)
+    assert settings.asr_shared_siliconflow_enabled is False
+    assert settings.comment_crawler_url is None

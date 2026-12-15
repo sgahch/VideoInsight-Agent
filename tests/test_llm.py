@@ -5,7 +5,7 @@ import pytest
 
 from app.adapters.llm import OpenAICompatibleAnalyzer
 from app.config import Settings
-from app.errors import WorkflowError
+from app.errors import ExternalDependencyError, WorkflowError
 from app.schemas import AnalysisMode, AnalyzeRequest
 from app.workflow import _generate_output, _select_llm
 
@@ -131,6 +131,44 @@ def test_empty_probe_does_not_report_success(monkeypatch):
     monkeypatch.setattr(OpenAICompatibleAnalyzer, "_complete", lambda *args, **kwargs: " ")
     with pytest.raises(WorkflowError, match="空内容"):
         _analyzer().probe()
+
+
+def test_groq_default_uses_the_existing_groq_key_for_the_official_endpoint(monkeypatch):
+    def post(url, **kwargs):
+        assert url == "https://api.groq.com/openai/v1/chat/completions"
+        assert kwargs["headers"]["Authorization"] == "Bearer groq-fixture-key"
+        return httpx.Response(200, request=httpx.Request("POST", url), json={
+            "choices": [{"message": {"content": "正常"}}],
+        })
+
+    monkeypatch.setattr(httpx, "post", post)
+    config = Settings(llm_provider="groq", llm_base_url="https://api.groq.com/openai/v1",
+                      llm_model="qwen/qwen3.8-27b", groq_api_key="groq-fixture-key",
+                      deepseek_api_key="deepseek-fixture-key", openai_api_key=None)
+    assert OpenAICompatibleAnalyzer(config).probe()["ok"] is True
+
+
+@pytest.mark.parametrize("url", ["https://other.example/v1", "http://api.groq.com/openai/v1"])
+def test_groq_default_key_is_not_available_for_other_origins(url, monkeypatch):
+    monkeypatch.setattr(httpx, "post", lambda *args, **kwargs: pytest.fail("unexpected outbound request"))
+    config = Settings(llm_provider="groq", llm_base_url=url,
+                      groq_api_key="groq-fixture-key", deepseek_api_key="deepseek-fixture-key")
+    with pytest.raises(ExternalDependencyError):
+        OpenAICompatibleAnalyzer(config).probe()
+
+
+def test_groq_gpt_oss_probe_reserves_tokens_for_its_short_answer(monkeypatch):
+    def post(url, **kwargs):
+        payload = kwargs['json']
+        answer = '正常' if payload['max_tokens'] >= 160 and payload.get('reasoning_effort') == 'low' else ''
+        return httpx.Response(200, request=httpx.Request('POST', url), json={
+            'choices': [{'message': {'content': answer}}],
+        })
+
+    monkeypatch.setattr(httpx, 'post', post)
+    config = Settings(llm_provider='groq', llm_base_url='https://api.groq.com/openai/v1',
+                      llm_model='openai/gpt-oss-20b', groq_api_key='groq-fixture-key')
+    assert OpenAICompatibleAnalyzer(config).probe()['sample'] == '正常'
 
 
 def test_llm_400_suggests_model_id_without_exposing_response(monkeypatch):

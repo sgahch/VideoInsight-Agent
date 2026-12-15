@@ -22,3 +22,11 @@
   .account-main { padding: 28px 20px 48px; }
   .security-submit { width: 100%; min-width: 0; }
 }
+
+.account-header .account-brand {display:flex;align-items:center;gap:8px;font-size:17px}
+.account-main {max-width:680px}
+.account-details {background:var(--surface-muted);padding:12px 20px;border-radius:var(--radius-sm)}
+.account-page #accountPanel {background:var(--surface);border:var(--hairline);border-radius:var(--radius);padding:clamp(16px,4vw,32px);margin-top:16px}
+.account-page .account-details {margin-top:0}
+.account-page .security-section {border:0;padding-top:0}
+.account-main .security-note {line-height:1.7}

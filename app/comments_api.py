@@ -8,13 +8,15 @@ from urllib.parse import urlsplit
 
 import httpx
 from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.config import Settings, settings
 from app.account_auth import _check_origin, account_owner, task_account_scope
 from app.media_urls import canonical_media_url
+from app.security import admin_task_owner
 from app.url_safety import UnsafeURL
+from crawler_service import manual_verification as mv
 from crawler_service.exports import ExportFormat, MEDIA_TYPES
 
 CommentSort = Literal["collected", "likes", "newest"]
@@ -203,20 +205,92 @@ def checked_id(job_id: str):
     return job_id
 
 
+def _job_owner(job_id: str, request: Request) -> str:
+    task_id = request.query_params.get("task_id")
+    admin_owner = admin_task_owner()
+    if not task_id or not admin_owner:
+        return owner(request)
+    from app.main import _owned_task
+
+    task = _owned_task(task_id, admin_owner)
+    if not task or not task.result or task.result.diagnostics.get("comment_job_id") != job_id:
+        raise HTTPException(404, "评论任务不存在。")
+    return task.request.client_id or ""
+
+
+def _viewer_allowed(request: Request, job_owner: str) -> bool:
+    from app.account_auth import login_required
+    if request.url.scheme != "https" or not login_required():
+        return False
+    # Middleware binds user-owned jobs to the signed-in account. Legacy
+    # browser IDs only work inside an authenticated administrator session.
+    if account_owner():
+        return job_owner == account_owner()
+    return bool(admin_task_owner() and job_owner and not job_owner.startswith("account:"))
+
+
+def _require_viewer(request: Request, job_owner: str):
+    if not request.headers.get("origin") or not _viewer_allowed(request, job_owner):
+        raise HTTPException(403, "请在本站登录任务所属账号后验证。")
+    _check_origin(request)
+
+
+def _public_job(data: dict, request: Request) -> dict:
+    if mv.eligible(data) or data.get("verification_active"):
+        if _viewer_allowed(request, data.get("owner", "")):
+            if mv.eligible(data) and data.get("verification_supported") is True:
+                data["can_verify"] = True
+                if mv.needs_work_page(data):
+                    data["work_page_retry"] = True
+                    if data.get("message", "").startswith(mv.LEGACY_BROWSER_ERRORS):
+                        data["message"] = ("上次采集意外中断。" + mv.saved_count(data.get("total", 0))
+                                           + "可从作品页继续，如出现验证画面请手动完成。")
+                    elif "DataFetchError" in data.get("message", ""):
+                        data["message"] = "上次请求未取得评论分页。可从原作品页继续，授权和已有评论会保留。"
+                else:
+                    data["message"] = mv.STOPPED if data.get("message") == mv.STOPPED else mv.REQUIRED
+        else:
+            data.pop("verification_active", None)
+    if admin_task_owner() and request.query_params.get("task_id"):
+        data.pop("owner", None)
+    return data
+
+
 @router.get("/comment-api/jobs/{job_id}")
 def job(job_id: str, request: Request):
-    return service_request("GET", f"/jobs/{checked_id(job_id)}", params={"owner": owner(request)})
+    path = f"/jobs/{checked_id(job_id)}"
+    return _public_job(service_request("GET", path, params={"owner": _job_owner(job_id, request)}), request)
+
+
+@router.post("/comment-api/jobs/{job_id}/verification/view")
+def verification_view(job_id: str, request: Request, payload: mv.ViewRequest):
+    path = f"/jobs/{checked_id(job_id)}/verification/view"
+    identity = _job_owner(job_id, request)
+    _require_viewer(request, identity)
+    try:
+        reply = service_request("POST", path, params={"owner": identity}, json=payload.model_dump(exclude_none=True))
+    except HTTPException as exc:
+        # A final poll can race the worker resuming after the user verifies.
+        if exc.status_code != 409:
+            raise
+        reply = {"ended": True}
+    return JSONResponse(reply, headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
 
 
 @router.post("/comment-api/jobs/{job_id}/{action}")
 def action(job_id: str, action: str, request: Request):
-    if action not in {"retry", "cancel"}:
+    if action not in {"retry", "cancel", "verify"}:
         raise HTTPException(404)
-    params = {"owner": owner(request)}
-    if action == "retry":
+    if admin_task_owner() and request.query_params.get("task_id"):
+        _check_origin(request)
+    path = f"/jobs/{checked_id(job_id)}"
+    params = {"owner": _job_owner(job_id, request)}
+    if action == "verify":
+        _require_viewer(request, params["owner"])
+    if action in {"retry", "verify"}:
         from app.comment_login_api import local_request
         from app.cookies import cookie_platform_for_media
-        existing = job(job_id, request)
+        existing = service_request("GET", path, params=params.copy())
         if account_owner():
             try:
                 safe_url = canonical_media_url(existing.get("url", ""), resolve_short=True)
@@ -226,11 +300,16 @@ def action(job_id: str, action: str, request: Request):
                 raise HTTPException(400, "旧评论任务的链接需要更新，请使用作品的官方完整链接重新创建任务。")
         platform = existing.get("platform") or cookie_platform_for_media(existing.get("url", ""))
         worker_host = urlsplit(settings.comment_crawler_url or "").hostname
-        if platform == "dy" and worker_host in {"127.0.0.1", "::1", "localhost"} and local_request(request):
+        if action == "verify":
+            if not mv.eligible(existing) or existing.get("verification_supported") is not True:
+                raise HTTPException(409, "当前任务没有可打开的抖音验证页，请刷新后重试。")
+            params["verify"] = True
+            action = "retry"
+        elif platform == "dy" and worker_host in {"127.0.0.1", "::1", "localhost"} and local_request(request):
             _check_origin(request)
             params["interactive"] = True
         prepare_account_cookies(settings, platform)
-    return service_request("POST", f"/jobs/{checked_id(job_id)}/{action}", params=params)
+    return _public_job(service_request("POST", f"{path}/{action}", params=params), request)
 
 
 @router.get("/comment-api/jobs/{job_id}/comments")
@@ -239,7 +318,8 @@ def comments(job_id: str, request: Request, offset: int = 0, limit: int = 100,
              root_id: str | None = Query(default=None, min_length=1, max_length=200),
              top: int | None = Query(default=None, ge=1, le=1000),
              comment_id: str | None = Query(default=None, min_length=1, max_length=200)):
-    params = {"owner": owner(request), "offset": max(0, offset), "limit": max(1, min(limit, 200)),
+    path = f"/jobs/{checked_id(job_id)}/comments"
+    params = {"owner": _job_owner(job_id, request), "offset": max(0, offset), "limit": max(1, min(limit, 200)),
               "sort": sort, "scope": scope}
     if root_id is not None:
         params["root_id"] = root_id
@@ -247,7 +327,7 @@ def comments(job_id: str, request: Request, offset: int = 0, limit: int = 100,
         params["top"] = top
     if comment_id is not None:
         params["comment_id"] = comment_id
-    return service_request("GET", f"/jobs/{checked_id(job_id)}/comments", params=params)
+    return service_request("GET", path, params=params)
 
 
 @router.get("/comment-api/jobs/{job_id}/export")
@@ -257,9 +337,9 @@ def export(job_id: str, request: Request, sort: CommentSort = "collected", scope
     checked_id(job_id)
     if not settings.comment_crawler_url or not settings.comment_crawler_token:
         raise HTTPException(503, "评论服务尚未配置。")
+    params = {"owner": _job_owner(job_id, request), "sort": sort, "scope": scope}
     client = httpx.Client(timeout=60, trust_env=False, verify=service_tls_context())
     try:
-        params = {"owner": owner(request), "sort": sort, "scope": scope}
         if root_id is not None:
             params["root_id"] = root_id
         if top is not None:

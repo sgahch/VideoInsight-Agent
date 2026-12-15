@@ -1,18 +1,23 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>评论中心 · VideoInsight</title>
-  <link rel="stylesheet" href="/static/comments.css?v=20261203-reference">
-  <script defer src="/static/comment-utils.js?v=20261202-platform-cookies"></script>
+  <script src="/static/theme.js?v=20261213-editorial"></script>
+  <link rel="stylesheet" href="/static/tokens.css?v=20261213-editorial">
+  <link rel="stylesheet" href="/static/comments.css?v=20261213-editorial">
+  <script defer src="/static/comment-utils.js?v=20261211-history"></script>
   <script defer src="/static/client-identity.js?v=20261127"></script>
-  <script defer src="/static/comments.js?v=20261203-reference"></script>
+  <script defer src="/static/comment-verification.js?v=20261213-panels"></script>
+  <script defer src="/static/comments.js?v=20261214-work"></script>
+  <link rel="icon" type="image/svg+xml" href="/static/assets/insight.svg" />
+  <link rel="stylesheet" href="/static/components.css?v=20261213-editorial" />
 </head>
 <body>
-  <header class="topbar"><a class="brand" href="/">V<span>VideoInsight</span></a><a href="/">← 返回视频分析</a></header>
+  <header class="topbar"><a class="brand" href="/"><img src="/static/assets/insight.svg" width="34" height="34" alt="" /><span>VideoInsight</span></a><a href="/">← 返回工作台</a></header>
   <main>
-    <div class="intro"><p class="eyebrow">COMMENTS / 评论中心</p><h1>把讨论，也看完整。</h1><p>抖音、快手、B站、小红书 · 一级评论与子评论逐页采集</p></div>
+    <div class="intro"><h1>评论中心</h1><p>收集抖音、快手、B 站和小红书的评论与回复</p></div>
     <p id="notice" role="status" aria-live="polite" hidden></p>
     <p id="storageNotice" role="status" aria-live="polite" hidden></p>
     <section class="panel" aria-labelledby="authorizationTitle">
@@ -47,6 +52,16 @@
             <div id="referenceContents"></div>
           </section>
           <div id="stats" class="stats"></div><p id="jobMessage" class="scope"></p>
+          <section id="verificationPanel" aria-labelledby="verificationTitle" hidden>
+            <div class="section-head">
+              <h3 id="verificationTitle">抖音安全验证</h3>
+              <button class="secondary" type="button" id="verificationZoom" hidden>放大画面</button>
+            </div>
+            <p id="verificationHint" role="status"></p>
+            <div class="verification-screen">
+              <img id="verificationImage" alt="当前采集任务的抖音验证画面，可手动点击或拖动" draggable="false" hidden>
+            </div>
+          </section>
           <div class="row actions"><a id="jobAuthorization" class="button secondary" href="/#cookies" hidden>更新平台授权</a><button id="retry" type="button">继续抓取</button><button id="cancel" class="secondary" type="button">停止抓取</button><label class="export-format" for="exportFormat">导出格式<select id="exportFormat"><option value="xlsx">Excel（.xlsx）</option><option value="csv">CSV 表格（.csv）</option><option value="txt">纯文本（.txt）</option><option value="json">JSON（.json）</option><option value="jsonl">JSONL（.jsonl）</option></select></label><a id="export" class="button secondary">导出全部 XLSX</a><a id="exportFiltered" class="button secondary">导出当前筛选</a></div>
           <div class="comment-filters">
             <label for="commentSort">排序<select id="commentSort"><option value="likes">最热 · 点赞数</option><option value="newest">最新 · 发布时间</option><option value="top10">热评前 10</option><option value="collected">采集顺序</option></select></label>

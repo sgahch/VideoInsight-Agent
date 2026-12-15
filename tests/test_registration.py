@@ -221,6 +221,9 @@ def test_account_bound_tasks_ignore_body_header_and_cookie_ids(setup):
     stored = main.task_store.get(task_id)
     assert stored.request.client_id.startswith("account:")
     assert alice.get(f"/tasks/{task_id}", headers={"X-Client-ID": "different-device"}).status_code == 200
+    second_browser = TestClient(main.app)
+    assert second_browser.post("/auth/login", json={"username": "alice@example.com", "password": PASSWORD}).status_code == 200
+    assert [record["task_id"] for record in second_browser.get("/tasks").json()] == [task_id]
     bob = TestClient(main.app)
     signup(bob, sent, "bob@example.com")
     forged = {"X-Client-ID": stored.request.client_id}

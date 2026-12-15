@@ -1,32 +1,33 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>登录 · VideoInsight Agent</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261023-login" />
-  <link rel="stylesheet" href="/static/login.css?v=20261113-password" />
+  <script src="/static/theme.js?v=20261213-editorial"></script>
+  <link rel="stylesheet" href="/static/tokens.css?v=20261213-editorial" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261213-editorial" />
+  <link rel="stylesheet" href="/static/login.css?v=20261214-ui2" />
+  <link rel="icon" type="image/svg+xml" href="/static/assets/insight.svg" />
+  <link rel="stylesheet" href="/static/components.css?v=20261214-ui2" />
 </head>
 <body class="login-page">
   <main class="login-shell">
     <section class="login-intro" aria-label="VideoInsight">
-      <a class="login-brand" href="/"><span class="brand-logo">V</span> VideoInsight<span class="login-brand-sub">AGENT</span></a>
+      <a class="login-brand" href="/"><img src="/static/assets/insight.svg" alt="" width="40" height="40" />VideoInsight</a>
       <div class="login-story">
-        <p class="login-eyebrow">让每一次观看，都有所收获</p>
-        <h1>从一段视频，<br />到你的<span>知识洞察。</span></h1>
-        <p class="login-description">提取逐字稿、梳理核心观点，和 AI 一起深入理解。<br />你的视频分析工作台，随时就绪。</p>
-        <div class="login-features"><span>逐字稿提取</span><span>智能总结</span><span>AI 深度追问</span></div>
+        <h1>把视频，读成笔记。</h1>
+        <p>提取逐字稿，整理要点，回到原片找答案。</p>
       </div>
-      <p class="login-footnote">VIDEO → INSIGHT → KNOWLEDGE</p>
+      <div class="login-landscape" aria-hidden="true"></div>
     </section>
     <section class="login-card" aria-labelledby="login-title">
-      <span class="login-card-label">你的专属工作台</span>
       <div class="account-tabs" role="tablist" aria-label="账号">
         <button id="loginTab" type="button" role="tab" aria-selected="true" aria-controls="loginForm">登录</button>
         <button id="registerTab" type="button" role="tab" aria-selected="false" aria-controls="registerForm" hidden>邮箱注册</button>
       </div>
       <h2 id="login-title">欢迎回来</h2>
-      <p id="accountNote" class="login-card-note">登录账号，继续探索视频中的价值。</p>
+      <p id="accountNote" class="login-card-note">登录后继续整理你的视频资料。</p>
       <p id="authSuccess" class="verification-status" role="status" aria-live="polite"></p>
       <form id="loginForm" role="tabpanel" aria-labelledby="loginTab">
         <div class="login-field"><label for="username">账号 / 邮箱</label><input class="form-input" id="username" name="username" autocomplete="username" placeholder="请输入账号或邮箱" required maxlength="254" autofocus /></div>
@@ -60,6 +61,6 @@
     </section>
   </main>
   <script src="/static/auth-common.js?v=20261113-password" defer></script>
-  <script src="/static/login.js?v=20261113-password" defer></script>
+  <script src="/static/login.js?v=20261213-studio" defer></script>
 </body>
 </html>

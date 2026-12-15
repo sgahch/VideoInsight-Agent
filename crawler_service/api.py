@@ -4,10 +4,12 @@ import json
 import os
 import secrets
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from typing import Literal
@@ -18,6 +20,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+from crawler_service import manual_verification as mv
 from crawler_service.runtime import PROJECT_ROOT, runtime_status, state_dir
 from crawler_service.store import CommentScope, CommentSort, PLATFORMS, Store
 from crawler_service.cookie_storage import cookie_path
@@ -35,6 +38,12 @@ scheduled: set[str] = set()
 executing: set[str] = set()
 retry_requested: set[str] = set()
 interactive_retries: set[str] = set()
+verify_retries: set[str] = set()
+views: dict[str, mv.Channel] = {}
+
+
+def verification_supported():
+    return sys.platform.startswith("linux")
 processes: dict[str, subprocess.Popen] = {}
 
 
@@ -60,7 +69,7 @@ async def authorize(request: Request, call_next):
         if not token or not secrets.compare_digest(given.encode(), f"Bearer {token}".encode()):
             return Response(status_code=401)
     response = await call_next(request)
-    if request.url.path == "/platforms" or request.url.path.startswith("/platforms/"):
+    if request.url.path == "/platforms" or request.url.path.startswith("/platforms/") or request.url.path.endswith("/verification/view"):
         response.headers["Cache-Control"] = "private, no-store"
     return response
 
@@ -95,10 +104,46 @@ def stop_process(process):
         process.terminate()
 
 
+DY_IDLE_SECONDS = 120
+
+
+def wait_douyin(process, job_id):
+    """A hung browser must not monopolize the single queue worker."""
+    while True:
+        try:
+            return process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        with lock:
+            job = store.job(job_id)
+            if job and job["status"] == "running":
+                # The human-only viewer has its own three-minute timeout.
+                limit = 200 if job["message"] == mv.WAITING else DY_IDLE_SECONDS
+                if time.time() - job["updated"] < limit:
+                    continue
+                message = (mv.STOPPED if job["message"] == mv.WAITING else
+                           f"{mv.PAGE_FAILED}，连续 {limit} 秒未取得新进度，已释放队列。"
+                           "授权和已保存的评论均已保留，可从作品页继续。")
+                if not store.status(job_id, "partial" if job["total"] else "blocked",
+                                    message, expected=("running",)):
+                    continue
+            stop_process(process)
+        try:
+            return process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            return process.wait(timeout=5)
+
+
 def execute(job_id: str):
     try:
         with lock:
             executing.add(job_id)
+            verify = job_id in verify_retries
+            verify_retries.discard(job_id)
             interactive = job_id in interactive_retries
             interactive_retries.discard(job_id)
             job = store.job(job_id)
@@ -113,11 +158,25 @@ def execute(job_id: str):
             command = [sys.executable, "-m", "crawler_service.worker", job_id]
             if interactive:
                 command.append("--interactive")
-            process = subprocess.Popen(command,
-                                       cwd=PROJECT_ROOT, env=env, stdout=subprocess.DEVNULL,
-                                       stderr=subprocess.DEVNULL, **options)
+            if verify and verification_supported() and job["platform"] == "dy":
+                parent, child = socket.socketpair()
+                views[job_id] = mv.Channel(parent)
+                env["VI_COMMENT_VIEW_FD"] = str(child.fileno())
+                options["pass_fds"] = (child.fileno(),)
+            else:
+                child = None
+            try:
+                process = subprocess.Popen(command,
+                                           cwd=PROJECT_ROOT, env=env, stdout=subprocess.DEVNULL,
+                                           stderr=subprocess.DEVNULL, **options)
+            finally:
+                if child is not None:
+                    child.close()
             processes[job_id] = process
-        code = process.wait()
+        if job["platform"] == "dy" and sys.platform.startswith("linux"):
+            code = wait_douyin(process, job_id)
+        else:
+            code = process.wait()
         job = store.job(job_id)
         if job["status"] == "running":
             store.status(job_id, "partial" if job["total"] else "failed", f"抓取进程已中断（退出码 {code}），可点击继续。", expected=("running",))
@@ -128,6 +187,9 @@ def execute(job_id: str):
                          f"无法启动抓取进程（{type(exc).__name__}），请检查该任务引擎的运行环境后继续。", expected=("running",))
     finally:
         with lock:
+            channel = views.pop(job_id, None)
+            if channel:
+                channel.sock.close()
             processes.pop(job_id, None)
             scheduled.discard(job_id)
             executing.discard(job_id)
@@ -138,6 +200,7 @@ def execute(job_id: str):
                     schedule(job_id)
                 else:
                     interactive_retries.discard(job_id)
+                    verify_retries.discard(job_id)
 
 
 def queue_retry(job: dict) -> bool:
@@ -316,21 +379,44 @@ def import_browser(payload: BrowserImport):
 
 @app.get("/jobs/{job_id}")
 def get_job(job_id: str, owner: str):
-    return owned(job_id, owner)
+    job = owned(job_id, owner)
+    if (job["platform"] == "dy" and job["status"] in {"blocked", "partial"}
+            and job["message"].startswith("抖音人机验证窗口加载抖音页面超时")):
+        job["message"] = "抖音作品页加载失败，页面响应超时。授权和已有评论已保留。"
+    if mv.eligible(job):
+        job["verification_supported"] = verification_supported()
+    if job_id in views and job["status"] == "running" and job["message"] == mv.WAITING:
+        job["verification_active"] = True
+    return job
+
+
+@app.post("/jobs/{job_id}/verification/view")
+def verification_view(job_id: str, owner: str, payload: mv.ViewRequest):
+    with lock:
+        job = owned(job_id, owner)
+        channel = views.get(job_id)
+        if (not channel or job["platform"] != "dy" or job["status"] != "running"
+                or job["message"] != mv.WAITING):
+            raise HTTPException(409, "验证页未打开或已关闭。")
+    return channel.call(payload.model_dump(exclude_none=True))
 
 
 @app.post("/jobs/{job_id}/retry", status_code=202)
-def retry(job_id: str, owner: str, interactive: bool = False):
+def retry(job_id: str, owner: str, interactive: bool = False, verify: bool = False):
     with lock:
         job = owned(job_id, owner)
         if job.get("source") == "local-browser":
             raise HTTPException(400, "本机采集任务请在本机续抓后重新导入 snapshot.json。")
+        if verify:
+            if not verification_supported() or interactive or not mv.eligible(job):
+                raise HTTPException(409, "此任务当前无法打开抖音验证页，请刷新任务。")
+            verify_retries.add(job_id)
         if job["status"] in {"queued", "running", "completed"}:
             return job
         if (interactive and sys.platform == "win32" and job["platform"] == "dy"
                 and job["status"] in {"blocked", "partial"}
                 and (job["message"] or "").startswith(("抖音要求人机验证", "抖音人机验证未完成",
-                                                        "抖音人机验证窗口", "抓取未完成（TimeoutError）"))):
+                                                        "抖音人机验证窗口", *mv.LEGACY_BROWSER_ERRORS, mv.PAGE_FAILED))):
             interactive_retries.add(job_id)
         if job_id in executing:
             retry_requested.add(job_id)
@@ -340,6 +426,7 @@ def retry(job_id: str, owner: str, interactive: bool = False):
                 schedule(job_id)
         else:
             interactive_retries.discard(job_id)
+            verify_retries.discard(job_id)
     return owned(job_id, owner)
 
 
@@ -349,6 +436,7 @@ def cancel(job_id: str, owner: str):
         owned(job_id, owner)
         retry_requested.discard(job_id)
         interactive_retries.discard(job_id)
+        verify_retries.discard(job_id)
         store.status(job_id, "cancelled", "已停止，已保存的评论仍可浏览和导出。")
         process = processes.get(job_id)
         if process and process.poll() is None:

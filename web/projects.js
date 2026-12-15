@@ -1,0 +1,432 @@
+(function (root) {
+  "use strict";
+
+  const QUICK_PROMPTS = [
+    { label: "跨视频综合总结", text: "请综合该项目下所有视频的逐字稿，提炼核心主线与关键结论，并按 [视频 N] 标注出处。" },
+    { label: "观点异同对比", text: "请对比这些视频在核心观点、方法或立场上的共识与分歧，列出各自依据。" },
+    { label: "整理可落地行动清单", text: "请结合所有视频内容，整理一份按优先级排序的可执行步骤或学习清单。" },
+  ];
+
+  function mount({ document, fetchJson, streamSse, renderMarkdown, openTask, onProjectChanged, getAllTasks }) {
+    const sidebarList = document.getElementById("projectList");
+    const newBtn = document.getElementById("newProjectBtn");
+    const workspace = document.getElementById("projectWorkspace");
+    const detailSelect = document.getElementById("taskProjectSelect");
+    const linkProjectSelect = document.getElementById("linkProjectSelect");
+    if (!sidebarList || !workspace) return null;
+
+    let projects = [];
+    let activeProjectId = null;
+    let activeDetail = null;
+    let selectedTaskIds = null; // null => all ready tasks
+    let streaming = false;
+    let streamController = null;
+
+    const el = (tag, className, text) => {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (text !== undefined) node.textContent = text;
+      return node;
+    };
+
+    function syncProjectSelects(currentTaskProjectId) {
+      const fill = (select, value, placeholder) => {
+        if (!select) return;
+        select.replaceChildren();
+        const none = el("option", null, placeholder);
+        none.value = "";
+        select.append(none);
+        for (const p of projects) {
+          const opt = el("option", null, p.name);
+          opt.value = p.project_id;
+          select.append(opt);
+        }
+        select.value = value || "";
+      };
+      fill(detailSelect, currentTaskProjectId !== undefined ? currentTaskProjectId : (detailSelect?.value || ""), "未分组");
+      fill(linkProjectSelect, linkProjectSelect?.value || activeProjectId || "", "不加入项目");
+    }
+
+    function renderSidebar() {
+      sidebarList.replaceChildren();
+      if (!projects.length) {
+        sidebarList.append(el("div", "project-sidebar-empty", "点击 + 新建项目，给视频归类并多视频问答"));
+        return;
+      }
+      for (const proj of projects) {
+        const btn = el("button", "project-sidebar-item" + (proj.project_id === activeProjectId && document.body.dataset.view === "project" ? " active" : ""));
+        btn.type = "button";
+        btn.dataset.projectId = proj.project_id;
+        const name = el("span", "project-sidebar-name", proj.name);
+        name.title = proj.name;
+        const count = el("span", "project-sidebar-count", String(proj.total_tasks || 0));
+        btn.append(name, count);
+        btn.addEventListener("click", () => { void openProject(proj.project_id); });
+        sidebarList.append(btn);
+      }
+    }
+
+    async function refreshList() {
+      try {
+        const data = await fetchJson("/projects");
+        projects = Array.isArray(data?.items) ? data.items : [];
+        renderSidebar();
+        syncProjectSelects();
+      } catch (error) {
+        // Silent when unauthenticated before login.
+      }
+    }
+
+    async function createProjectFlow() {
+      const name = window.prompt("输入新项目名称（例如：RAG 面试复习、大模型实战）：");
+      if (!name || !name.trim()) return;
+      try {
+        const created = await fetchJson("/projects", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name: name.trim() }),
+        });
+        await refreshList();
+        await openProject(created.project_id);
+      } catch (error) {
+        window.alert(error.message || "创建项目失败");
+      }
+    }
+
+    newBtn?.addEventListener("click", () => { void createProjectFlow(); });
+
+    async function openProject(projectId) {
+      streamController?.abort();
+      activeProjectId = projectId;
+      selectedTaskIds = null;
+      document.body.dataset.view = "project";
+      delete document.body.dataset.panel;
+      workspace.hidden = false;
+      renderSidebar();
+      workspace.replaceChildren(el("p", "project-loading", "正在加载项目空间…"));
+      try {
+        activeDetail = await fetchJson(`/projects/${encodeURIComponent(projectId)}`);
+        renderWorkspace();
+      } catch (error) {
+        workspace.replaceChildren(el("p", "queue-notice is-error", error.message || "无法加载项目"));
+      }
+    }
+
+    function hideWorkspace() {
+      streamController?.abort();
+      workspace.hidden = true;
+      renderSidebar();
+    }
+
+    window.addEventListener("hashchange", () => {
+      if (document.body.dataset.view === "project" && location.hash) {
+        hideWorkspace();
+        document.body.dataset.view = "queue";
+      }
+    });
+    window.addEventListener("workspace:navigate", () => {
+      if (document.body.dataset.view === "project" && (document.body.dataset.panel || location.pathname !== "/")) {
+        hideWorkspace();
+      }
+    });
+
+    function renderWorkspace() {
+      if (!activeDetail) return;
+      workspace.replaceChildren();
+      const proj = activeDetail;
+      const tasks = proj.tasks || [];
+      const readyTasks = tasks.filter((t) => t.status === "succeeded");
+      const stats = proj.context_stats || { video_count: 0, included_chars: 0, truncated: false };
+
+      // Header
+      const header = el("header", "project-header");
+      const left = el("div", "project-header-copy");
+      const titleRow = el("div", "project-title-row");
+      titleRow.append(el("h1", null, proj.name));
+      const badge = el("span", "badge badge-accent", `${readyTasks.length} / ${tasks.length} 个已完成视频 · ${(stats.included_chars || 0).toLocaleString()} 字逐字稿`);
+      titleRow.append(badge);
+      left.append(titleRow);
+      if (proj.description) left.append(el("p", "project-desc", proj.description));
+
+      const actions = el("div", "project-header-actions");
+      const renameBtn = el("button", "mini-btn", "重命名");
+      renameBtn.type = "button";
+      renameBtn.addEventListener("click", async () => {
+        const next = window.prompt("修改项目名称：", proj.name);
+        if (!next || !next.trim() || next.trim() === proj.name) return;
+        await fetchJson(`/projects/${encodeURIComponent(proj.project_id)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name: next.trim() }),
+        });
+        await refreshList();
+        await openProject(proj.project_id);
+      });
+      const delBtn = el("button", "mini-btn project-danger-btn", "删除项目");
+      delBtn.type = "button";
+      delBtn.addEventListener("click", async () => {
+        if (!window.confirm(`删除项目「${proj.name}」？（项目内的视频会保留在资料库中，不会被删除）`)) return;
+        await fetchJson(`/projects/${encodeURIComponent(proj.project_id)}`, { method: "DELETE" });
+        activeProjectId = null;
+        activeDetail = null;
+        hideWorkspace();
+        await refreshList();
+        onProjectChanged?.();
+      });
+      const backBtn = el("button", "mini-btn", "← 返回资料库");
+      backBtn.type = "button";
+      backBtn.addEventListener("click", () => {
+        hideWorkspace();
+        onProjectChanged?.();
+      });
+      actions.append(backBtn, renameBtn, delBtn);
+      header.append(left, actions);
+      workspace.append(header);
+
+      // Main 2-column grid: left = videos in project + add video picker; right = full-transcript multi-video AI chat
+      const grid = el("div", "project-grid");
+
+      // Column 1: Videos
+      const videosCard = el("section", "card-panel project-videos-card");
+      const vHead = el("div", "project-card-head");
+      vHead.append(el("h2", null, "项目视频"));
+
+      // Add existing task selector
+      const allTasks = (getAllTasks ? getAllTasks() : []).filter((t) => t.project_id !== proj.project_id);
+      if (allTasks.length) {
+        const addWrap = el("div", "project-add-row");
+        const picker = el("select", "form-select");
+        picker.setAttribute("aria-label", "从资料库添加视频到此项目");
+        picker.append(el("option", null, "+ 从资料库添加视频…"));
+        picker.firstChild.value = "";
+        for (const t of allTasks) {
+          const opt = el("option", null, (t.title || t.media_title || t.request?.label || t.task_id.slice(0, 8)).slice(0, 40));
+          opt.value = t.task_id;
+          picker.append(opt);
+        }
+        picker.addEventListener("change", async () => {
+          const tid = picker.value;
+          if (!tid) return;
+          try {
+            await fetchJson(`/tasks/${encodeURIComponent(tid)}/project`, {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ project_id: proj.project_id }),
+            });
+            await refreshList();
+            onProjectChanged?.(true);
+            await openProject(proj.project_id);
+          } catch (error) {
+            window.alert(error.message);
+          }
+        });
+        addWrap.append(picker);
+        vHead.append(addWrap);
+      }
+      videosCard.append(vHead);
+
+      if (!tasks.length) {
+        videosCard.append(el("p", "project-empty-hint", "项目里还没有视频。可从上方下拉添加资料库中的视频，或在视频详情页归类到此项目。"));
+      } else {
+        const list = el("ul", "project-task-list");
+        for (const task of tasks) {
+          const li = el("li", "project-task-item");
+          const ready = task.status === "succeeded";
+          const check = document.createElement("input");
+          check.type = "checkbox";
+          check.disabled = !ready;
+          check.checked = ready && (selectedTaskIds === null || selectedTaskIds.has(task.task_id));
+          check.title = ready ? "勾选参与项目 AI 问答" : "仅已完成视频可参与问答";
+          check.addEventListener("change", () => {
+            if (selectedTaskIds === null) {
+              selectedTaskIds = new Set(readyTasks.map((t) => t.task_id));
+            }
+            if (check.checked) selectedTaskIds.add(task.task_id);
+            else selectedTaskIds.delete(task.task_id);
+          });
+          const titleBtn = el("button", "project-task-title", task.title || task.media_title || task.request?.label || task.task_id.slice(0, 8));
+          titleBtn.type = "button";
+          titleBtn.addEventListener("click", () => {
+            hideWorkspace();
+            openTask(task.task_id);
+          });
+          const removeBtn = el("button", "mini-btn", "移出");
+          removeBtn.type = "button";
+          removeBtn.addEventListener("click", async () => {
+            await fetchJson(`/tasks/${encodeURIComponent(task.task_id)}/project`, {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ project_id: null }),
+            });
+            await refreshList();
+            onProjectChanged?.(true);
+            await openProject(proj.project_id);
+          });
+          li.append(check, titleBtn, removeBtn);
+          list.append(li);
+        }
+        videosCard.append(list);
+      }
+
+      // Column 2: Full-Transcript Multi-Video AI Chat
+      const chatCard = el("section", "card-panel project-chat-card");
+      const cHead = el("div", "project-card-head");
+      cHead.append(el("h2", null, "项目 AI 综合问答（全量逐字稿）"));
+      const clearBtn = el("button", "mini-btn", "清空对话");
+      clearBtn.type = "button";
+      clearBtn.disabled = !(proj.messages && proj.messages.length);
+      clearBtn.addEventListener("click", async () => {
+        if (!window.confirm("清空该项目的全部问答历史？")) return;
+        await fetchJson(`/projects/${encodeURIComponent(proj.project_id)}/messages`, { method: "DELETE" });
+        await openProject(proj.project_id);
+      });
+      cHead.append(clearBtn);
+      chatCard.append(cHead);
+
+      if (stats.truncated) {
+        chatCard.append(el("p", "queue-notice", `当前项目总逐字稿 ${(stats.total_chars || 0).toLocaleString()} 字，已按各视频公平截断至 ${(stats.included_chars || 0).toLocaleString()} 字送入模型。`));
+      }
+
+      const log = el("div", "project-chat-log");
+      log.setAttribute("role", "log");
+      log.setAttribute("aria-live", "polite");
+      if (!proj.messages || !proj.messages.length) {
+        const welcome = el("div", "project-chat-welcome");
+        welcome.append(
+          el("strong", null, "直接基于项目内所有视频的全量逐字稿提问"),
+          el("p", null, "无需向量分块，系统会将勾选视频的完整逐字稿直接送入当前模型，适合跨视频总结、对比和追问。"),
+        );
+        const chips = el("div", "project-quick-chips");
+        for (const item of QUICK_PROMPTS) {
+          const chip = el("button", "mini-btn", item.label);
+          chip.type = "button";
+          chip.disabled = !readyTasks.length;
+          chip.addEventListener("click", () => { void sendQuestion(item.text, log, input, sendBtn); });
+          chips.append(chip);
+        }
+        welcome.append(chips);
+        log.append(welcome);
+      } else {
+        for (const msg of proj.messages) {
+          const bubble = el("div", "project-msg project-msg-" + msg.role);
+          if (msg.role === "assistant") bubble.innerHTML = renderMarkdown(msg.content);
+          else bubble.textContent = msg.content;
+          log.append(bubble);
+        }
+      }
+      chatCard.append(log);
+
+      const form = el("form", "project-chat-form");
+      const input = document.createElement("textarea");
+      input.className = "form-textarea project-chat-input";
+      input.rows = 2;
+      input.placeholder = readyTasks.length ? "针对项目内所有视频提问，例如：综合对比这几个视频的核心观点…（Enter 发送）" : "请先向项目添加至少 1 个已完成分析的视频";
+      input.disabled = !readyTasks.length;
+      const sendBtn = el("button", "btn", "发送");
+      sendBtn.type = "submit";
+      sendBtn.disabled = !readyTasks.length;
+      input.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" && !event.shiftKey) {
+          event.preventDefault();
+          form.requestSubmit();
+        }
+      });
+      form.addEventListener("submit", (event) => {
+        event.preventDefault();
+        const q = input.value.trim();
+        if (q) void sendQuestion(q, log, input, sendBtn);
+      });
+      form.append(input, sendBtn);
+      chatCard.append(form);
+
+      grid.append(videosCard, chatCard);
+      workspace.append(grid);
+      log.scrollTop = log.scrollHeight;
+    }
+
+    async function sendQuestion(question, log, input, sendBtn) {
+      if (streaming || !activeDetail) return;
+      const projectId = activeDetail.project_id;
+      const payload = { question };
+      if (selectedTaskIds !== null) {
+        if (!selectedTaskIds.size) {
+          window.alert("请至少勾选 1 个已完成的视频。");
+          return;
+        }
+        payload.task_ids = Array.from(selectedTaskIds);
+      }
+      streaming = true;
+      input.value = "";
+      input.disabled = sendBtn.disabled = true;
+      log.querySelector(".project-chat-welcome")?.remove();
+      log.append(el("div", "project-msg project-msg-user", question));
+      const reply = el("div", "project-msg project-msg-assistant", "正在读取项目全量逐字稿并思考…");
+      log.append(reply);
+      log.scrollTop = log.scrollHeight;
+
+      streamController?.abort();
+      streamController = new AbortController();
+      let answer = "";
+      let doneData = null;
+      try {
+        await streamSse(`/projects/${encodeURIComponent(projectId)}/chat/stream`, payload, streamController.signal, (event, data) => {
+          if (event === "delta" && data?.text) {
+            answer += data.text;
+            reply.innerHTML = renderMarkdown(answer);
+            log.scrollTop = log.scrollHeight;
+          } else if (event === "done") {
+            doneData = data || null;
+          } else if (event === "error") {
+            throw new Error(data?.detail || "项目问答失败");
+          }
+        });
+        if (answer && doneData?.diagnostics?.persisted !== false) {
+          activeDetail.messages = [...(activeDetail.messages || []), { role: "user", content: question }, { role: "assistant", content: answer }];
+          const clearBtn = workspace.querySelector(".project-chat-card .project-card-head button");
+          if (clearBtn) clearBtn.disabled = false;
+        }
+      } catch (error) {
+        if (error?.name !== "AbortError") {
+          reply.innerHTML = renderMarkdown(answer ? `${answer}\n\n**中断**：${error.message}` : `提问失败：${error.message}`);
+        }
+      } finally {
+        streaming = false;
+        input.disabled = sendBtn.disabled = false;
+        input.focus();
+      }
+    }
+
+    detailSelect?.addEventListener("change", async () => {
+      const taskId = detailSelect.dataset.taskId;
+      if (!taskId) return;
+      const projectId = detailSelect.value || null;
+      try {
+        await fetchJson(`/tasks/${encodeURIComponent(taskId)}/project`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ project_id: projectId }),
+        });
+        await refreshList();
+        onProjectChanged?.(true);
+      } catch (error) {
+        window.alert(error.message || "更新项目归属失败");
+      }
+    });
+
+    return {
+      refresh: refreshList,
+      openProject,
+      hideWorkspace,
+      syncTask(task) {
+        if (!detailSelect) return;
+        detailSelect.dataset.taskId = task?.task_id || "";
+        syncProjectSelects(task?.project_id || "");
+      },
+      getNewTaskProjectId() {
+        return linkProjectSelect?.value || null;
+      },
+    };
+  }
+
+  root.VideoProjects = { mount };
+})(typeof window !== "undefined" ? window : globalThis);

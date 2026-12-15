@@ -14,6 +14,7 @@ from app.adapters.audio import FfmpegAudioPreprocessor
 from app.config import Settings
 from app.errors import ExternalDependencyError, WorkflowError
 from app.schemas import TranscriptSegment
+from app.task_control import TaskInterrupted, execution_registry
 
 
 _TRANSCRIPTION_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
@@ -22,14 +23,29 @@ _REQUEST_TIMES: deque[float] = deque()
 _RATE_LOCK = threading.Lock()
 
 
+class _GroqError(WorkflowError):
+    def __init__(self, message: str, *, category: str | None = None, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.category = category
+        self.status_code = status_code
+
+
 class GroqTranscriber:
-    def __init__(self, settings: Settings, preprocessor: FfmpegAudioPreprocessor | None = None) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        preprocessor: FfmpegAudioPreprocessor | None = None,
+        *,
+        max_attempts: int = 3,
+    ) -> None:
         self.settings = settings
         self.preprocessor = preprocessor or FfmpegAudioPreprocessor()
+        self.max_attempts = max(1, int(max_attempts))
         self.last_duration: float | None = None
         self._stopped = threading.Event()
         self._error_lock = threading.Lock()
         self._error: WorkflowError | None = None
+        self._task_id: str | None = None
 
     def transcribe(
         self, audio_path: Path | None, task_id: str, reporter: object | None = None,
@@ -43,7 +59,9 @@ class GroqTranscriber:
         self._validate_proxy()
         self._stopped.clear()
         self._error = None
+        self._task_id = task_id
         self.last_duration = None
+        execution_registry.raise_if_stopped(task_id)
         # 16kHz mono PCM is 32 KB/s; ten-minute chunks remain below the free-tier upload limit.
         chunk_seconds = min(600, max(1, self.settings.groq_asr_chunk_seconds))
         wav_path = audio_path.parent / f"{task_id}-groq-16k.wav"
@@ -67,6 +85,7 @@ class GroqTranscriber:
                 results: dict[int, list[TranscriptSegment]] = {}
                 try:
                     for index, path in enumerate(chunk_paths):
+                        execution_registry.raise_if_stopped(task_id)
                         futures[executor.submit(self._recognize_file, path, client)] = index
                     for future in as_completed(futures):
                         index = futures[future]
@@ -80,6 +99,9 @@ class GroqTranscriber:
                         ]
                         if reporter is not None:
                             reporter.on_transcribe_chunk(len(results), len(chunk_paths))
+                except TaskInterrupted:
+                    self._stopped.set()
+                    raise
                 except WorkflowError as exc:
                     raise self._stop(exc)
                 finally:
@@ -132,11 +154,19 @@ class GroqTranscriber:
             return self._error
 
     def _check_stopped(self) -> None:
+        if self._task_id:
+            execution_registry.raise_if_stopped(self._task_id)
         if self._stopped.is_set():
             raise self._error or WorkflowError("Groq ASR 分片处理已停止。")
 
     def _wait(self, seconds: float) -> None:
-        self._stopped.wait(seconds)
+        remaining = max(0.0, seconds)
+        while remaining > 0:
+            self._check_stopped()
+            slice_sec = min(0.2, remaining)
+            if self._stopped.wait(slice_sec):
+                break
+            remaining -= slice_sec
         self._check_stopped()
 
     def _wait_for_request_slot(self) -> None:
@@ -156,7 +186,7 @@ class GroqTranscriber:
     def _recognize_file(self, path: Path, client: httpx.Client) -> list[TranscriptSegment]:
         if path.stat().st_size > _MAX_UPLOAD_BYTES:
             raise self._stop(WorkflowError("Groq ASR 音频分片超过 25MB，请减小 GROQ_ASR_CHUNK_SECONDS。"))
-        for attempt in range(3):
+        for attempt in range(self.max_attempts):
             self._check_stopped()
             with _recognition_gate(max(1, self.settings.groq_asr_global_workers)):
                 self._check_stopped()
@@ -173,17 +203,24 @@ class GroqTranscriber:
                             },
                             files={"file": (path.name, audio, "audio/wav")},
                         )
+                except httpx.TimeoutException:
+                    raise self._stop(_GroqError(
+                        "Groq ASR 网络连接失败或超时，请检查网络后重试；未自动重复上传或切换到收费服务。",
+                        category="timeout",
+                    )) from None
                 except httpx.RequestError:
-                    raise self._stop(WorkflowError(
-                        "Groq ASR 网络连接失败或超时，请检查网络后重试；未自动重复上传或切换到收费服务。"
+                    raise self._stop(_GroqError(
+                        "Groq ASR 网络连接失败或超时，请检查网络后重试；未自动重复上传或切换到收费服务。",
+                        category="network",
                     )) from None
             if response.is_success:
                 try:
                     data = response.json()
                     return _parse_segments(data, _wav_duration(path) or 0)
                 except (ValueError, TypeError, KeyError, OverflowError):
-                    raise self._stop(WorkflowError(
-                        "Groq ASR 返回的逐句时间戳格式异常，请稍后重试。"
+                    raise self._stop(_GroqError(
+                        "Groq ASR 返回的逐句时间戳格式异常，请稍后重试。",
+                        category="response",
                     )) from None
             error = self._response_error(response)
             delay = float(attempt + 1)
@@ -194,7 +231,7 @@ class GroqTranscriber:
                     pass
                 if not math.isfinite(delay) or delay > 5:
                     raise self._stop(error)
-            if response.status_code not in (429, 500, 502, 503, 504) or attempt == 2:
+            if response.status_code not in (429, 500, 502, 503, 504) or attempt >= self.max_attempts - 1:
                 raise self._stop(error)
             self._wait(delay)
         raise AssertionError("unreachable")
@@ -229,7 +266,14 @@ class GroqTranscriber:
         if request_id:
             context.append(f"Request ID：{request_id}")
         message = f"{detail}（{'；'.join(context)}）"
-        return WorkflowError(self._redact(message))
+        category = {
+            401: "authentication",
+            403: "access",
+            402: "cost_policy",
+            413: "size",
+            429: "quota",
+        }.get(status, "upstream")
+        return _GroqError(self._redact(message), category=category, status_code=status)
 
     def _redact(self, message: str) -> str:
         values = [self.settings.groq_api_key, self.settings.groq_proxy_url]
@@ -260,7 +304,9 @@ def _parse_segments(data: object, duration: float) -> list[TranscriptSegment]:
             raise ValueError("invalid timestamp")
         if start >= duration:
             raise ValueError("timestamp exceeds audio duration")
-        result.append(TranscriptSegment(start=start, end=min(end, duration), text=text))
+        speaker = item.get("speaker", item.get("speaker_id"))
+        result.append(TranscriptSegment(start=start, end=min(end, duration), text=text,
+                                        speaker=str(speaker) if isinstance(speaker, (str, int)) else None))
     if data.get("text") and not result:
         raise ValueError("text without timestamps")
     return sorted(result, key=lambda segment: (segment.start, segment.end))

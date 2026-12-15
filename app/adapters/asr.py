@@ -110,13 +110,23 @@ def select_transcriber(
 ):
     if use_mock:
         return MockTranscriber()
-    qwen_can_fall_back = settings.asr_provider.strip().lower() == "siliconflow_qwen" and settings.qwen_fallback_authorized
+    provider = settings.asr_provider.strip().lower()
+    qwen_can_fall_back = provider == "siliconflow_qwen" and settings.qwen_fallback_authorized
+    from app.adapters.multi_asr import offline_configuration_issue
+    offline_ready = offline_configuration_issue(settings) is None
+    if provider == "siliconflow" and offline_ready:
+        from app.adapters.offline_fallback import FreeOfflineFallback
+        return FreeOfflineFallback(_configured_transcriber(settings), settings)
     if settings.asr_shared_fallback_api_key or qwen_can_fall_back:
         return SiliconFlowFallback(settings)
+    if provider in ("cloudflare", "groq") and offline_ready:
+        from app.adapters.offline_fallback import FreeOfflineFallback
+        adapter = _configured_transcriber(settings, groq_max_attempts=1)
+        return FreeOfflineFallback(adapter, settings)
     return _configured_transcriber(settings)
 
 
-def _configured_transcriber(settings: Settings):
+def _configured_transcriber(settings: Settings, *, groq_max_attempts: int = 3):
     provider = settings.asr_provider.strip().lower()
     if provider == 'siliconflow_qwen':
         from app.adapters.paid_asr import PaidQwenTranscriber
@@ -128,7 +138,7 @@ def _configured_transcriber(settings: Settings):
     if provider == "groq":
         from app.adapters.groq_asr import GroqTranscriber
 
-        return GroqTranscriber(settings)
+        return GroqTranscriber(settings, max_attempts=groq_max_attempts)
     if provider in ("siliconflow", "cloudflare", "faster_whisper"):
         from app.adapters.multi_asr import UnifiedTranscriber
         return UnifiedTranscriber(settings)
@@ -144,15 +154,25 @@ class SiliconFlowFallback:
 
     def transcribe(self, audio_path: Path | None, task_id: str, reporter: object | None = None) -> list[TranscriptSegment]:
         try:
-            adapter = _configured_transcriber(self.settings)
+            adapter = _configured_transcriber(self.settings, groq_max_attempts=1)
             segments = adapter.transcribe(audio_path, task_id, reporter=reporter)
         except VideoInsightError as error:
+            from app.adapters.multi_asr import SF_MODEL, qwen_sensevoice_key, sensevoice_fallback_settings
+            from app.adapters.paid_asr import OfflineWhisperUnavailable
+
             if audio_path is None or getattr(error, "category", None) == "input":
+                raise
+            same_provider_shared = self.settings.asr_provider.strip().lower() == "siliconflow"
+            if (
+                not same_provider_shared
+                and not isinstance(error, OfflineWhisperUnavailable)
+                and getattr(error, "category", None) in (
+                    "authentication", "access", "configuration", "cost_policy", "capability", "size",
+                )
+            ):
                 raise
             if self.settings.asr_authorization_check and not self.settings.asr_authorization_check()[1]:
                 raise
-            from app.adapters.multi_asr import SF_MODEL, qwen_sensevoice_key, sensevoice_fallback_settings
-            from app.adapters.paid_asr import OfflineWhisperUnavailable
 
             fallback_key = self.settings.asr_shared_fallback_api_key
             reason = getattr(error, "category", type(error).__name__)
@@ -166,6 +186,19 @@ class SiliconFlowFallback:
             try:
                 segments = adapter.transcribe(audio_path, task_id, reporter=reporter)
             except VideoInsightError as fallback_error:
+                from app.adapters.multi_asr import offline_configuration_issue
+                from app.adapters.offline_fallback import _should_fall_back_offline, run_offline_whisper
+
+                eligible, offline_reason = _should_fall_back_offline(fallback_error)
+                if eligible and offline_configuration_issue(self.settings) is None:
+                    segments, duration, diag = run_offline_whisper(
+                        self.settings, audio_path, task_id,
+                        reason=offline_reason, primary_provider=self.settings.asr_provider, reporter=reporter,
+                    )
+                    self.last_duration = duration
+                    self.timestamps = True
+                    self.diagnostics.update(diag)
+                    return segments
                 category = getattr(fallback_error, "category", type(fallback_error).__name__)
                 raise WorkflowError(f"所选转写服务和硅基流动免费转写均失败（兜底错误：{category}）。") from None
             self.diagnostics.update(
@@ -492,6 +525,7 @@ def _result_to_segments(result: object) -> list[TranscriptSegment]:
     for sentence in result.get_sentence() or []:  # type: ignore[attr-defined]
         segments.append(
             TranscriptSegment(
+                speaker=str(sentence["speaker_id"]) if sentence.get("speaker_id") is not None else None,
                 start=(sentence.get("begin_time") or 0) / 1000,
                 end=(sentence.get("end_time") or 0) / 1000,
                 text=sentence.get("text", ""),
@@ -549,6 +583,11 @@ def _write_wav16k(path: Path, pcm: bytes) -> None:
 
 
 def format_transcript(segments: list[TranscriptSegment], include_timestamps: bool = True) -> str:
+    def spoken(item: TranscriptSegment) -> str:
+        if item.speaker and not item.text.startswith((item.speaker + ": ", item.speaker + "：")):
+            return f"{item.speaker}：{item.text}"
+        return item.text
+
     if include_timestamps:
-        return "\n".join(f"[{item.start:.2f}-{item.end:.2f}] {item.text}" for item in segments)
-    return "".join(item.text for item in segments)
+        return "\n".join(f"[{item.start:.2f}-{item.end:.2f}] {spoken(item)}" for item in segments)
+    return "".join(spoken(item) for item in segments)

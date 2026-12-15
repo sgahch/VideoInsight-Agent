@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 
 from crawler_service.credentials import LoginExpired
+from crawler_service.douyin_pages import PageIssue, PlatformVerificationRequired, fetch_issue, INVALID, VERIFY, LIMITED, DENIED
 from crawler_service.store import Store
 
 
@@ -58,13 +59,25 @@ class Pager:
                     message = str(result.get("status_msg") or result.get("message") or "").lower()
                     if any(text in message for text in DOUYIN_LOGIN_MESSAGES):
                         raise LoginExpired()
+                    if any(text in message for text in ("安全验证", "人机验证", "验证码", "captcha")):
+                        raise PageIssue(VERIFY)
+                    if "频繁" in message or "频率" in message:
+                        raise PageIssue(LIMITED)
                     if result.get("status_code") is not None:
-                        raise ValueError("抖音没有接受评论请求。")
+                        raise PageIssue(DENIED)
+                if self.platform == "dy" and (
+                    not isinstance(result.get("comments"), list)
+                    or result.get("has_more") not in (0, 1, True, False)
+                    or result.get("cursor") is None
+                ):
+                    raise PageIssue(INVALID)
                 await asyncio.sleep(self.interval)
                 return result
-            except LoginExpired:
+            except (LoginExpired, PageIssue, PlatformVerificationRequired):
                 raise
-            except Exception:
+            except Exception as exc:
+                if self.platform == "dy" and type(exc).__name__ == "DataFetchError":
+                    raise fetch_issue(exc) from None
                 if attempt == 2:
                     raise
                 await asyncio.sleep(2 ** (attempt + 1))
@@ -84,6 +97,8 @@ class Pager:
         if root_state["done"]:
             self.exhausted = True
             return []
+        if self.platform == "dy" and getattr(client, "visible_listing", False):
+            return await self.visible_douyin(client, video_id, token)
         cursor = root_state["cursor"]
         if cursor is None:
             cursor = 0 if self.platform in {"dy", "bili"} else ""
@@ -102,8 +117,11 @@ class Pager:
                     continue
                 try:
                     await self.replies(client, video_id, token, item, row["comment_id"])
-                except LoginExpired:
+                except (LoginExpired, PlatformVerificationRequired):
                     raise
+                except PageIssue as exc:
+                    self.issues.append(f"{exc} 回复尚未取完，授权和已有评论已保留。")
+                    return []
                 except Exception as exc:
                     self.issues.append(f"评论 {row['comment_id']} 的回复未取完（{type(exc).__name__}），可点击继续重试。")
             # Do not advance past a root page while any of its reply streams failed.
@@ -116,6 +134,59 @@ class Pager:
                 self.exhausted = True
                 return []
             cursor = next_cursor
+
+    async def visible_douyin(self, client, video_id, token):
+        # The page exposes roots and replies through separate requests. Save
+        # each root cursor independently, leaving "roots" open until both end.
+        streams = {}
+        for record in self.store.checkpoints(self.job_id, "dy:list:"):
+            streams.update(record["cursor"]["threads"])
+        seen = set()
+        cursor = 0
+        while True:
+            if str(cursor) in seen:
+                raise PageIssue(INVALID)
+            seen.add(str(cursor))
+            _, items, following, done = await self.root_page(client, video_id, token, cursor)
+            self.save(items)
+            if not done and (not items or str(following) in seen or not str(following).isdigit()):
+                raise PageIssue(INVALID)
+            threads = {}
+            for item in items:
+                root = str(item["cid"])
+                count = item.get("reply_comment_total")
+                if count is None or not str(count).isdigit():
+                    raise PageIssue(INVALID)
+                if int(count):
+                    threads[root] = int(count)
+                preview = item.get("reply_comment")
+                if isinstance(preview, list) and preview:
+                    valid = [r for r in preview if isinstance(r, dict) and r.get("cid")
+                             and str(r.get("reply_id")) == root and str(r.get("aweme_id")) == video_id]
+                    if valid:
+                        self.save(valid, root)
+            streams.update(threads)
+            stream = "dy:list:" + str(cursor)
+            snapshot = {"next": following, "threads": threads}
+            previous = self.store.checkpoint(self.job_id, stream)
+            # If a page changes order, keep unfinished threads discoverable.
+            old = (previous["cursor"] or {}).get("threads", {})
+            snapshot["threads"] = {**old, **threads}
+            if previous != {"cursor": snapshot, "done": done}:
+                self.store.save_checkpoint(self.job_id, stream, snapshot, done)
+            if done:
+                break
+            cursor = int(following)
+
+        for root, count in streams.items():
+            try:
+                await self.replies(client, video_id, token, {"reply_comment_total":count}, root)
+            except PageIssue as exc:
+                self.issues.append(f"{exc} 一级评论已到末页，回复尚未取完，已保留进度。")
+                return []
+        self.store.save_checkpoint(self.job_id, "roots", following, True)
+        self.exhausted = True
+        return []
 
     async def root_page(self, client, video_id, token, cursor):
         if self.platform == "dy":

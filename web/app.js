@@ -24,12 +24,14 @@
   const STATUS_TEXT = {
     queued: "排队中",
     running: "处理中",
+    paused: "已暂停",
     succeeded: "已完成",
     failed: "失败",
   };
   const STATUS_BADGE = {
     queued: "badge-accent",
     running: "badge-accent",
+    paused: "badge-muted",
     succeeded: "badge-success",
     failed: "badge-danger",
   };
@@ -37,6 +39,7 @@
   const STATUS_PROGRESS = {
     queued: 12,
     running: 88,
+    paused: 50,
     succeeded: 100,
     failed: 100,
   };
@@ -224,6 +227,8 @@
   let serverModelConfig = null;
   let queueView = null;
   let studyView = null;
+  let projectsView = null;
+  let shareCardView = null;
   let batchView = null;
   let platformCookies = null;
   let uploadClient = null;
@@ -618,8 +623,8 @@
     const linkTranscript = els.linkMode.value === "transcript";
     els.uploadRealRow.hidden = uploadTranscript;
     els.linkRealRow.hidden = linkTranscript;
-    if (!uploadClient?.running) els.uploadSubmit.textContent = uploadClient?.session ? "继续上传并入队" : "上传并入队";
-    els.linkSubmit.textContent = "加入处理队列";
+    if (!uploadClient?.running) els.uploadSubmit.textContent = uploadClient?.session ? "继续上传" : "上传分析";
+    els.linkSubmit.textContent = "开始分析";
   }
 
   /* ======================================================================
@@ -725,57 +730,87 @@
     const sourceKind = state.currentTask?.result?.media?.source_kind;
     const isImagePost = sourceKind === 'image_post';
     const hasTimestamps = state.currentTask?.result?.diagnostics?.asr_timestamps !== false;
-    const blocks = window.VideoTranscript.transcriptBlocks(text, segments, sourceKind, hasTimestamps);
-    const timed = blocks.some(block => block.start !== null);
+    const rows = window.VideoTranscript.readingParagraphs(text, segments, sourceKind, hasTimestamps);
+    const speakers = [...new Set(rows.map(row => row.speaker).filter(Boolean))];
+    const timed = rows.some(row => row.parts.some(part => Number.isFinite(part.start)));
+    const hasVideo = !els.mediaVideo.hidden;
+    const hasAudio = !els.mediaAudio.hidden;
+    const task = state.currentTask;
+    let source;
+    if (timed && !hasVideo && !task?.request?.use_mock) {
+      for (const url of [task?.result?.media?.source_url, task?.request?.url]) {
+        source = window.VideoStudy?.bilibiliTimeLink(url, 0) || window.VideoTranscript.youtubeTimeLink(url, 0);
+        if (source) break;
+      }
+    }
+    const playable = hasVideo || source || hasAudio;
+    const instruction = hasVideo ? '点原文定位视频' : source ? '点原文在原平台定位' : hasAudio ? '点原文定位音频' : '原片时间';
     const hint = document.querySelector('.transcript-toolbar-hint');
-    const hasMedia = !els.mediaVideo.hidden || !els.mediaAudio.hidden;
     hint.textContent = isImagePost
-      ? `${state.currentTask.result.media.image_count} 张图片 · 按原图顺序保留文字`
-      : timed ? `${blocks.length} 个片段 · ${hasMedia ? '点击时间定位播放' : '按原视频时间分段'}` : `${blocks.length} 个段落 · 当前转写未提供时间戳`;
-    blocks.forEach((block, index) => {
-      const item = document.createElement("article");
-      item.className = "transcript-segment";
-      item.dataset.paragraph = String(index);
-      if (block.start !== null) {
-        const time = document.createElement(hasMedia ? "button" : "span");
-        time.className = "transcript-time";
-        time.textContent = formatTranscriptTime(block.start);
-        time.title = `${formatTranscriptTime(block.start)} 至 ${formatTranscriptTime(block.end)}`;
-        if (hasMedia) {
-          time.type = "button";
-          time.dataset.seconds = String(block.start);
-          time.setAttribute('aria-label', `定位到 ${formatTranscriptTime(block.start)}`);
-          time.addEventListener("click", () => {
-            els.transcriptOutput.querySelectorAll('.is-current').forEach(node => node.classList.remove('is-current'));
-            item.classList.add('is-current');
-            seekTranscript(block.start);
-          });
-        }
+      ? [state.currentTask.result.media.image_count + ' 张图片', '按原图顺序'].join(' · ')
+      : [rows.length + ' 段', speakers.length ? speakers.length + ' 位讲话人' : '',
+         timed ? instruction : '无时间戳'].filter(Boolean).join(' · ');
 
-        const body = document.createElement("p");
-        body.className = "transcript-text";
-        body.textContent = block.text;
-        item.append(time, body);
+    function cueElement(label, start, isTime = false) {
+      const interactive = playable && Number.isFinite(start);
+      const external = source && !(isTime && hasAudio);
+      const tag = interactive && external ? 'a' : interactive && isTime ? 'button' : 'span';
+      const cue = document.createElement(tag);
+      cue.textContent = label;
+      if (isTime) cue.className = 'transcript-time';
+      if (!interactive) return cue;
+      cue.classList.add('transcript-cue');
+      cue.dataset.seconds = String(start);
+      const time = formatTranscriptTime(start, true);
+      const actionLabel = (external ? '在原平台定位到 ' : isTime ? '从 ' : '定位到 ') + time
+        + (isTime && !external ? ' 播放' : '');
+      cue.title = actionLabel;
+      cue.setAttribute('aria-label', isTime ? actionLabel : label + '，' + actionLabel);
+      if (external) {
+        const url = new URL(source);
+        url.searchParams.set('t', Math.floor(start));
+        cue.href = url.href;
+        cue.target = '_blank';
+        cue.rel = 'noopener noreferrer';
+      } else if (isTime) {
+        cue.type = 'button';
       } else {
-        if (isImagePost) {
-          item.classList.add('transcript-segment-image');
-        } else {
-          item.classList.add('transcript-segment-plain');
-          const number = document.createElement('span');
-          number.className = 'transcript-paragraph-number';
-          number.textContent = String(index + 1).padStart(2, '0');
-          number.setAttribute('aria-hidden', 'true');
-          item.append(number);
+        cue.tabIndex = 0;
+        cue.setAttribute('role', 'button');
+      }
+      return cue;
+    }
+
+    for (const row of rows) {
+      const item = document.createElement('article');
+      item.className = isImagePost ? 'transcript-segment transcript-segment-image' : 'transcript-segment';
+      if (row.speaker || row.start !== null) {
+        const meta = document.createElement('header');
+        meta.className = 'transcript-meta';
+        if (row.speaker) {
+          const speaker = document.createElement('strong');
+          speaker.className = 'transcript-speaker';
+          speaker.dataset.tone = String(speakers.indexOf(row.speaker) % 4);
+          speaker.textContent = /^\d+$/.test(row.speaker) ? '讲话人 ' + row.speaker : row.speaker;
+          meta.append(speaker);
         }
-        const body = document.createElement('p');
-        body.className = 'transcript-text';
-        body.textContent = block.text;
-        item.append(body);
+        if (row.start !== null) {
+          meta.append(cueElement(formatTranscriptTime(row.start), row.start, true));
+        }
+        item.append(meta);
       }
-      if (item.textContent || item.children.length) {
-        fragment.appendChild(item);
+      const body = document.createElement('p');
+      body.className = 'transcript-text';
+      for (const part of row.parts) {
+        const cue = cueElement(part.text, part.start);
+        cue.dataset.paragraph = String(part.source);
+        cue.dataset.offset = String(part.offset);
+        if (part.join) body.append(part.join);
+        body.append(cue);
       }
-    });
+      item.append(body);
+      fragment.append(item);
+    }
     els.transcriptOutput.appendChild(fragment);
   }
 
@@ -787,60 +822,116 @@
     return parts[0] || 0;
   }
 
-  function formatTranscriptTime(value) {
-    const seconds = Math.max(0, Math.floor(parseTranscriptTime(value)));
+  function formatTranscriptTime(value, precise = false) {
+    const parsed = Math.max(0, parseTranscriptTime(value));
+    const milliseconds = precise ? Math.round(parsed * 1000) : 0;
+    const seconds = Math.floor(precise ? milliseconds / 1000 : parsed);
     const hours = Math.floor(seconds / 3600);
     const minutes = Math.floor((seconds % 3600) / 60);
     const remainder = seconds % 60;
-    return hours ? `${hours}:${String(minutes).padStart(2, "0")}:${String(remainder).padStart(2, "0")}` : `${minutes}:${String(remainder).padStart(2, "0")}`;
+    const time = hours ? `${hours}:${String(minutes).padStart(2, "0")}:${String(remainder).padStart(2, "0")}` : `${minutes}:${String(remainder).padStart(2, "0")}`;
+    const fraction = milliseconds % 1000;
+    return fraction ? time + "." + String(fraction).padStart(3, "0") : time;
   }
 
-  function seekTranscript(seconds) {
+  function seekTranscript(seconds, { play = true, reveal = false } = {}) {
     const media = els.mediaVideo.hidden ? els.mediaAudio : els.mediaVideo;
     if (!media.hidden && Number.isFinite(seconds)) {
       media.currentTime = Number.isFinite(media.duration) ? Math.min(seconds, media.duration) : seconds;
-      media.play().catch(() => {});
+      if (play) media.play().catch(() => {});
+      if (reveal) media.scrollIntoView({ block: 'nearest' });
     }
   }
 
-  function jumpToStudySource({ paragraph, offset, anchor_text: anchorText, start, query, play }) {
+  function bindTranscriptCues() {
+    const output = els.transcriptOutput;
+    output.addEventListener('click', (event) => {
+      const cue = event.target.closest('.transcript-cue');
+      if (!cue) return;
+      const isTime = cue.classList.contains('transcript-time');
+      const selection = window.getSelection();
+      if (!isTime && event.detail && selection && !selection.isCollapsed && output.contains(selection.anchorNode)) {
+        event.preventDefault();
+        return;
+      }
+      output.querySelector('.transcript-cue.is-selected')?.classList.remove('is-selected');
+      output.querySelectorAll('.is-current').forEach(row => row.classList.remove('is-current'));
+      cue.classList.add('is-selected');
+      cue.closest('.transcript-segment')?.classList.add('is-current');
+      if (cue.tagName !== 'A') seekTranscript(Number(cue.dataset.seconds), { play: isTime, reveal: !isTime });
+    });
+    output.addEventListener('keydown', (event) => {
+      const cue = event.target.closest('.transcript-cue[role="button"]');
+      if (cue && (event.key === 'Enter' || event.key === ' ')) {
+        event.preventDefault();
+        if (!event.repeat) cue.click();
+      }
+    });
+  }
+
+  function jumpToStudySource({ paragraph, offset, anchor_text: anchorText, start, query, play, fromStudy }) {
     document.getElementById("readerReadingTab")?.click();
     document.querySelector('.tab-btn[data-target="transcriptOutput"]')?.click();
-    let item = Number.isInteger(paragraph)
-      ? els.transcriptOutput.querySelector('[data-paragraph="' + paragraph + '"]')
-      : null;
-    if (query) {
-      const needle = query.toLocaleLowerCase();
-      if (!item?.textContent.toLocaleLowerCase().includes(needle)) {
-        item = [...els.transcriptOutput.querySelectorAll(".transcript-segment")]
-          .find((row) => row.textContent.toLocaleLowerCase().includes(needle));
-      }
-    }
-    els.transcriptOutput.querySelectorAll(".study-current-phrase").forEach((mark) => {
-      const body = mark.parentNode;
+    const output = els.transcriptOutput;
+    output.querySelector('.transcript-cue.is-selected')?.classList.remove('is-selected');
+    output.querySelector('.study-source-return')?.remove();
+    output.querySelectorAll('.study-current-phrase').forEach(mark => {
+      const parent = mark.parentNode;
       mark.replaceWith(mark.textContent);
-      body.normalize();
+      parent.normalize();
     });
-    els.transcriptOutput.querySelectorAll(".is-current").forEach((row) => row.classList.remove("is-current"));
-    if (item) {
-      item.classList.add("is-current");
-      const body = item.querySelector(".transcript-text");
-      let target = item;
-      if (Number.isInteger(offset) && anchorText && body?.firstChild?.nodeType === 3) {
-        const text = body.textContent;
-        const at = Array.from(text).slice(0, offset).join("").length;
-        const found = text.startsWith(anchorText, at) ? at : text.indexOf(anchorText);
-        if (found >= 0) {
+    output.querySelectorAll('.is-current').forEach(row => row.classList.remove('is-current'));
+    const legacyResult = state.currentTask?.result;
+    if (fromStudy && legacyResult?.diagnostics?.legacy_study_transcript === true
+        && typeof window.VideoTranscript?.legacyStudyAnchor === "function") {
+      const location = window.VideoTranscript.legacyStudyAnchor(
+        legacyResult.transcript, legacyResult.segments, paragraph, offset ?? 0,
+      );
+      if (location) ({ paragraph, offset } = location);
+    }
+    const pieces = Number.isInteger(paragraph)
+      ? [...output.querySelectorAll('[data-paragraph="' + paragraph + '"]')] : [];
+    let target = pieces[0];
+    if (Number.isInteger(offset) && pieces.length && anchorText) {
+      const result = state.currentTask?.result;
+      const original = window.VideoTranscript.transcriptBlocks(result.transcript, result.segments,
+        result.media?.source_kind, result.diagnostics?.asr_timestamps !== false)[paragraph]?.text || '';
+      const at = Array.from(original).slice(0, offset).join('').length;
+      for (const piece of pieces) {
+        const relative = at - Number(piece.dataset.offset);
+        if (relative < 0 || relative >= piece.textContent.length) continue;
+        target = piece;
+        const length = Math.min(anchorText.length, piece.textContent.length - relative);
+        if (piece.textContent.slice(relative, relative + length) === anchorText.slice(0, length)) {
           const range = document.createRange();
-          range.setStart(body.firstChild, found);
-          range.setEnd(body.firstChild, found + anchorText.length);
-          const mark = document.createElement("mark");
-          mark.className = "study-current-phrase";
+          range.setStart(piece.firstChild, relative);
+          range.setEnd(piece.firstChild, relative + length);
+          const mark = document.createElement('mark');
+          mark.className = 'study-current-phrase';
           range.surroundContents(mark);
           target = mark;
         }
+        break;
       }
-      target.scrollIntoView({ block: "center" });
+    }
+    if (query) {
+      const needle = query.toLocaleLowerCase();
+      const matches = node => node.textContent.toLocaleLowerCase().includes(needle);
+      target = pieces.find(matches) || [...output.querySelectorAll('.transcript-text')].find(matches) || target;
+    }
+    if (target) {
+      const article = target.closest('.transcript-segment');
+      article?.classList.add('is-current');
+      if (fromStudy && article) {
+        const back = document.createElement('button');
+        back.type = 'button';
+        back.className = 'mini-btn study-source-return';
+        back.textContent = '返回学习资料';
+        back.addEventListener('click', () => studyView?.focus());
+        article.prepend(back);
+        back.focus({ preventScroll: true });
+      }
+      target.scrollIntoView({block: 'center'});
     }
     if (play && Number.isFinite(start)) seekTranscript(start);
   }
@@ -1093,11 +1184,32 @@
           ...retryAsrChoice(task),
         };
       }
+    } else if (task.status === "paused") {
+      setTaskStatus("paused", task.error || "任务已暂停，已完成进度已保留，点击继续即可恢复。", parseFloat(els.progressBar.style.width) || 40);
+      if (!task.result?.output) els.summaryOutput.textContent = task.error || "任务已暂停，点击上方「继续分析」即可从已有进度恢复。";
     } else if (task.status === "succeeded") {
-      setTaskStatus("succeeded", "分析完成。");
+      const diag = task.result?.diagnostics || {};
+      const notes = [];
+      if (diag.reused_transcript_from) notes.push("已复用历史逐字稿");
+      else if (diag.reused_media_from) notes.push("已复用本地已下载音频");
+      if (diag.asr_fallback_provider === "faster_whisper") notes.push("云端转写限流，已自动切换免费离线 Whisper");
+      setTaskStatus("succeeded", notes.length ? `分析完成（${notes.join(" · ")}）。` : "分析完成。");
     } else {
       els.commentsOutput.textContent = "暂无观众评论";
     }
+
+    const progressActions = $("#taskProgressActions");
+    const pauseBtn = $("#taskPauseBtn");
+    const resumeBtn = $("#taskResumeBtn");
+    if (progressActions) {
+      const actionable = task.status === "queued" || task.status === "running" || task.status === "paused";
+      progressActions.hidden = !actionable;
+      if (pauseBtn) pauseBtn.hidden = task.status === "paused";
+      if (resumeBtn) resumeBtn.hidden = task.status !== "paused";
+    }
+    const shareBtn = $("#shareCardBtn");
+    if (shareBtn) shareBtn.disabled = !(task.result && (task.result.output || task.result.transcript));
+    projectsView?.syncTask(task);
 
     if (task.result) {
       const transcriptTab = document.querySelector('.tab-btn[data-target="transcriptOutput"]');
@@ -1270,7 +1382,7 @@
     const sourceTaskId = inherit ? result.diagnostics?.source_task_id : null;
     if (jobId || sourceTaskId) {
       inlineComments = TaskComments.mount(box, {
-        jobId, sourceTaskId, request: fetchJson, renderComment: buildCommentNode,
+        jobId, taskId: task.task_id, sourceTaskId, request: fetchJson, renderComment: buildCommentNode,
         onMissing: () => renderComments(task, false),
       });
       inlineComments.setActive(activePanelId() === "commentsOutput");
@@ -1573,6 +1685,7 @@
           stopPolling();
           if (error.status === 404) rememberTask(null);
           els.taskMessage.textContent = error.status === 404 ? "任务不存在或已被删除。" : "登录或访问令牌已失效，请重新验证。";
+          if (document.body.dataset.view === "detail") queueView?.onTaskError(els.taskMessage.textContent);
           return;
         }
         failures += 1;
@@ -1628,6 +1741,7 @@
     if (!identityResolved) return;
     const pending = getUploadClient().pending();
     els.uploadResumeHint.hidden = pending.length === 0;
+    $("#workspaceUploadPending").hidden = pending.length === 0;
     if (pending.length) {
       els.uploadResumeHint.textContent = `有未完成的上传：${pending[0].filename}。重新选择原文件并点击上传即可续传；也可以取消此上传。`;
       els.uploadCancel.hidden = false;
@@ -1768,13 +1882,14 @@
     els.linkSubmit.textContent = automaticRetry ? "登录成功，正在重试..." : "提交中...";
     try {
       const body = { url, mode, use_mock: useMock, ...asrOptions, ...llmPayload };
+      if (useCurrentAsr) body.skip_transcript_reuse = true;
+      const projectId = projectsView?.getNewTaskProjectId?.();
+      if (projectId) body.project_id = projectId;
       if (label) {
         body.label = label;
       }
       const data = await submitLinkTask(body);
       state.pendingCookieRetry = null;
-      els.videoUrl.value = url;
-      els.linkMode.value = mode;
       await queueView.onSubmitted(data.task_id);
     } catch (error) {
       setTaskStatus("failed", `提交失败：${error.message}`);
@@ -1790,7 +1905,7 @@
     event.preventDefault();
     const mode = els.linkMode.value;
     // 优先使用解析出的干净链接与标签；未解析（如纯链接）时退回输入框原文。
-    const parsed = state.parsedLink;
+    const parsed = state.parsedLink?.input === els.videoUrl.value.trim() ? state.parsedLink : null;
     const url = (parsed && parsed.url) ? parsed.url : els.videoUrl.value.trim();
     const label = (parsed && parsed.url && els.linkLabel.value.trim()) ? els.linkLabel.value.trim() : (parsed ? parsed.label : null);
     await startLinkAnalysis({
@@ -1804,16 +1919,15 @@
   /** 防抖解析分享文案：实时调用 /parse-link 预览干净链接与可编辑标签。 */
   function attachLinkParser() {
     let timer = null;
+    let revision = 0;
     els.videoUrl.addEventListener("input", () => {
       const text = els.videoUrl.value.trim();
-      if (timer) {
-        clearTimeout(timer);
-      }
-      if (!text) {
-        state.parsedLink = null;
-        els.linkPreview.classList.add("hidden");
-        return;
-      }
+      const current = ++revision;
+      clearTimeout(timer);
+      // A submit during the debounce window must use the new input, not the old preview.
+      state.parsedLink = null;
+      els.linkPreview.classList.add("hidden");
+      if (!text) return;
       timer = setTimeout(async () => {
         try {
           const data = await fetchJson("/parse-link", {
@@ -1821,11 +1935,11 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ text: text }),
           }, 8000);
-          state.parsedLink = data;
+          if (current !== revision || els.videoUrl.value.trim() !== text) return;
+          state.parsedLink = { ...data, input: text };
           renderLinkPreview(data);
-        } catch (error) {
-          state.parsedLink = null;
-          els.linkPreview.classList.add("hidden");
+        } catch {
+          // Submission also parses raw share text on the server.
         }
       }, 350);
     });
@@ -1885,7 +1999,9 @@
       task.task_id, task.status, taskDisplayTitle(task), task.request?.label,
       task.request?.url, task.created_at, taskUsedAt(task),
     ]));
-    els.historyMessage.textContent = tasks.length ? `共 ${tasks.length} 条（最多显示最近 50 条）` : "";
+    const historyCount = $("#historyCount");
+    if (historyCount) historyCount.textContent = tasks.length ? String(tasks.length) : "";
+    els.historyMessage.textContent = "";
     if (signature === state.historySignature) return;
     state.historySignature = signature;
     els.historyList.innerHTML = "";
@@ -1898,19 +2014,30 @@
       els.historyMessage.textContent = "";
       return;
     }
-    els.historyMessage.textContent = `共 ${tasks.length} 条（最多显示最近 50 条）`;
 
+    let lastDate = "";
+    const dayFormat = new Intl.DateTimeFormat("zh-CN", { year: "numeric", month: "long", day: "numeric" });
     tasks.forEach((task) => {
+      const created = new Date(task.created_at);
+      const day = Number.isNaN(created.valueOf()) ? "日期未知" : dayFormat.format(created);
+      if (day !== lastDate) {
+        const heading = document.createElement("div");
+        heading.className = "history-day";
+        heading.textContent = day;
+        els.historyList.appendChild(heading);
+        lastDate = day;
+      }
       const item = document.createElement("div");
       item.className = "history-mini-item";
       item.dataset.taskId = task.task_id;
 
       const top = document.createElement("div");
       top.className = "history-mini-top";
-      const mode = document.createElement("span");
+      const mode = document.createElement("a");
+      mode.href = "/view/" + encodeURIComponent(task.task_id);
       mode.className = "history-mini-mode";
       mode.textContent = truncate(taskDisplayTitle(task), 30);
-      mode.title = taskDisplayTitle(task);
+      mode.title = taskDisplayTitle(task) + "\n" + formatTime(task.created_at);
       const badge = document.createElement("span");
       badge.className = `badge ${STATUS_BADGE[task.status] || "badge-muted"}`;
       badge.textContent = STATUS_TEXT[task.status] || task.status;
@@ -1924,8 +2051,6 @@
 
       const meta = document.createElement("div");
       meta.className = "history-mini-meta";
-      const time = document.createElement("span");
-      time.textContent = formatTime(task.created_at);
       const usedAt = taskUsedAt(task);
       if (usedAt) {
         const used = document.createElement("span");
@@ -1942,11 +2067,14 @@
         event.stopPropagation();
         deleteHistoryTask(task.task_id);
       });
-      meta.prepend(time);
       meta.append(del);
 
       item.append(top, url, meta);
-      item.addEventListener("click", () => openHistoryTask(task.task_id));
+      item.addEventListener("click", (event) => {
+        if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        openHistoryTask(task.task_id);
+      });
       els.historyList.appendChild(item);
     });
 
@@ -1961,9 +2089,9 @@
   }
 
   /** 回看某个历史任务。 */
-  async function openHistoryTask(taskId) {
+  async function openHistoryTask(taskId, navigation) {
     els.taskCookieNotice.hidden = true;
-    queueView?.showDetail(taskId);
+    queueView?.showDetail(taskId, navigation);
     stopPolling();
     inlineComments?.setActive(false);
     const version = state.watchVersion;
@@ -1980,7 +2108,7 @@
       if (error.status === 404) {
         rememberTask(null);
         setTaskStatus("failed", "任务不存在或已被删除。");
-        queueView?.onTaskError("任务不存在、已被删除或不属于当前浏览器。");
+        queueView?.onTaskError("任务不存在、已被删除或当前会话无权访问。");
       } else if ([401, 403].includes(error.status)) {
         els.taskMessage.textContent = "登录或访问令牌已失效，请重新验证。";
         queueView?.onTaskError(els.taskMessage.textContent);
@@ -1991,6 +2119,24 @@
     }
   }
 
+  function forgetDeletedTask(taskId) {
+    state.chatSessions.delete(taskId);
+    try {
+      const cache = JSON.parse(localStorage.getItem(chatStorageKey()) || "{}");
+      delete cache[taskId];
+      localStorage.setItem(chatStorageKey(), JSON.stringify(cache));
+    } catch (error) { /* Storage may be disabled. */ }
+    if (state.currentTaskId === taskId) {
+      stopPolling();
+      state.currentTaskId = null;
+      state.currentTask = null;
+      rememberTask(null);
+      updateAgentContext();
+      if (document.body.dataset.view === "detail") queueView?.showHome();
+    }
+    state.usedTasks.delete(taskId);
+  }
+
   /** 删除历史任务并刷新列表。 */
   async function deleteHistoryTask(taskId) {
     if (!window.confirm(`确认删除任务 ${taskId}？关联的结果文件与临时文件也会一并删除。`)) {
@@ -1998,21 +2144,8 @@
     }
     try {
       await fetchJson(`/tasks/${taskId}`, { method: "DELETE" }, 15000);
-      state.chatSessions.delete(taskId);
-      try {
-        const cache = JSON.parse(localStorage.getItem(chatStorageKey()) || "{}");
-        delete cache[taskId];
-        localStorage.setItem(chatStorageKey(), JSON.stringify(cache));
-      } catch (error) { /* Storage may be disabled. */ }
-      if (state.currentTaskId === taskId) {
-        stopPolling();
-        state.currentTaskId = null;
-        state.currentTask = null;
-        rememberTask(null);
-        updateAgentContext();
-        queueView?.showHome();
-      }
-      await loadHistory();
+      forgetDeletedTask(taskId);
+      await queueView.refresh(true);
     } catch (error) {
       els.historyMessage.textContent = `删除失败：${error.message}`;
     }
@@ -2028,7 +2161,10 @@
 
   /** 更新对话框右上角的上下文徽章。 */
   function updateAgentContext() {
-    if (!loadModelConfig() && !serverModelConfig) {
+    const hasModel = Boolean(loadModelConfig() || serverModelConfig);
+    const setup = document.getElementById("modelRequired");
+    if (setup) setup.hidden = hasModel;
+    if (!hasModel) {
       els.agentContext.className = "badge badge-danger";
       els.agentContext.textContent = "未配置 API Key";
       els.agentContext.title = "请先在模型设置中配置你的 API Key";
@@ -2069,7 +2205,7 @@
 
     const avatar = document.createElement("div");
     avatar.className = "chat-avatar";
-    avatar.textContent = role === "user" ? "我" : "AI";
+    avatar.textContent = role === "user" ? "我" : "AI 助手";
 
     const content = document.createElement("div");
     content.className = "chat-content";
@@ -2083,8 +2219,10 @@
     }
 
     bubble.append(avatar, content);
-    els.chatMessages.appendChild(bubble);
-    scrollChatToBottom();
+    const log = els.chatMessages;
+    const follow = log.scrollHeight - log.clientHeight - log.scrollTop < 56;
+    log.appendChild(bubble);
+    if (role === "user" || follow) scrollChatToBottom();
     return content;
   }
 
@@ -2122,7 +2260,6 @@
         { error: true },
       );
       scrollToSettings();
-      els.chatInput.focus();
       return;
     }
 
@@ -2150,6 +2287,7 @@
       return;
     }
 
+    document.getElementById("promptMenu").open = false;
     const messages = loadChatMessages(task.task_id).slice();
     const chatEpoch=accountStateEpoch;
     const history = chatHistory(messages);
@@ -2168,6 +2306,7 @@
     const render = () => {
       renderTimer = null;
       if (!thinking.isConnected || chatEpoch!==accountStateEpoch) return;
+      const follow = els.chatMessages.scrollHeight - els.chatMessages.clientHeight - els.chatMessages.scrollTop < 56;
       thinking.classList.remove("is-thinking");
       thinking.innerHTML = renderMarkdown(answer);
       window.VideoEvidence?.decorate(thinking, reply.sources, evidenceOptions(task));
@@ -2177,7 +2316,7 @@
       }
       reply.content = answer.slice(0, 20000);
       saveChatMessages(task.task_id, messages);
-      scrollChatToBottom();
+      if (follow) scrollChatToBottom();
     };
 
     try {
@@ -2207,12 +2346,13 @@
       );
     } catch (error) {
       if (!thinking.isConnected) return;
+      const follow = els.chatMessages.scrollHeight - els.chatMessages.clientHeight - els.chatMessages.scrollTop < 56;
       thinking.classList.remove("is-thinking");
       const message = error.name === "AbortError" ? "连接超时，请稍后重试。" : error.message;
       failureMessage = `提问失败：${message}`;
       thinking.innerHTML = renderMarkdown(answer ? `${answer}\n\n生成中断：${message}` : `提问失败：${message}`);
       thinking.parentElement.classList.add("is-error");
-      scrollChatToBottom();
+      if (follow) scrollChatToBottom();
     } finally {
       window.clearTimeout(renderTimer);
       if(chatEpoch!==accountStateEpoch) return;
@@ -2229,10 +2369,8 @@
 
   /** 平滑滚动到模型设置区。 */
   function scrollToSettings() {
-    const target = document.getElementById("settings");
-    if (target) {
-      target.scrollIntoView({ behavior: "smooth", block: "start" });
-    }
+    if (location.hash !== "#settings") location.hash = "settings";
+    else document.getElementById("settings").scrollIntoView({ block: "start" });
   }
 
   /** 从历史任务中取最近一个成功任务，作为默认对话上下文。 */
@@ -2261,6 +2399,7 @@
   const PROVIDER_DEFAULTS = {
     deepseek: { baseUrl: "https://api.deepseek.com/v1", model: "deepseek-flash", protocol: "chat_completions" },
     openai: { baseUrl: "https://api.openai.com/v1", model: "gpt-4o-mini", protocol: "chat_completions" },
+    groq: { baseUrl: "https://api.groq.com/openai/v1", model: "openai/gpt-oss-20b", protocol: "chat_completions" },
     custom: { baseUrl: "", model: "", protocol: "chat_completions" },
   };
 
@@ -2273,6 +2412,7 @@
   let modelListLoading = false;
   let modelSaving = false;
   let modelTesting = false;
+  let alternateModelSource = null;
   let discoveredModels = [];
 
   /** 旧版浏览器配置仅用于用户主动迁移。 */
@@ -2354,6 +2494,8 @@
     state.pendingCookieRetry = null;
     serverModelConfig = null;
     legacyModelConfig = null;
+    alternateModelSource = null;
+    renderModelDependency();
     modelOperationEpoch++;
     modelTestEpoch++;
     modelSaving = false;
@@ -2407,6 +2549,12 @@
     const disabled = !ready || modelSaving;
     for (const control of [els.llmProvider, els.llmBaseUrl, els.llmProtocol, els.llmModel, els.llmApiKey,
       els.saveModelConfig, els.clearModelConfig, els.migrateModelConfig]) control.disabled = disabled;
+    const switchSource = $("#switchModelSource");
+    if (switchSource) {
+      switchSource.hidden = !ready || !alternateModelSource;
+      switchSource.disabled = disabled;
+      switchSource.textContent = alternateModelSource === "server" ? "使用服务器默认模型" : "使用已保存的账号模型";
+    }
     els.testModelConfig.disabled = disabled || modelTesting;
     els.refreshModelList.disabled = disabled || modelListLoading;
     els.llmModelSelect.disabled = disabled || !discoveredModels.length;
@@ -2469,6 +2617,11 @@
       credential_saved: metadata.credential_saved === true,
       source: metadata.source || "server", sync_scope: metadata.sync_scope || (state.accountId ? "account" : "browser"),
     } : null;
+    alternateModelSource = metadata?.account_profile_saved
+      ? (metadata.source !== "account" ? "account" : metadata.server_default_configured ? "server" : null)
+      : null;
+    syncModelControls();
+    renderModelDependency();
     renderModelState();
     renderModelCredentialHint();
     updateAgentContext();
@@ -2502,6 +2655,7 @@
     const providerLabel = {
       deepseek: "DeepSeek",
       openai: "OpenAI",
+      groq: "Groq",
       custom: "自定义",
     }[config.provider] || config.provider;
     const sourceLabel = config.source === "server" ? "服务器默认" : config.sync_scope === "account" ? "账号已同步" : "此浏览器已保存";
@@ -2683,6 +2837,35 @@
     }
   }
 
+  async function switchModelSource() {
+    const source = alternateModelSource;
+    if (!identityResolved || modelSaving || modelTesting || !source) return;
+    const epoch = accountStateEpoch, operation = ++modelOperationEpoch, version = modelFormVersion;
+    modelSaving = true;
+    syncModelControls();
+    try {
+      const data = await fetchJson("/llm/source", {
+        method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source }),
+      });
+      if (!identityResolved || epoch !== accountStateEpoch || operation !== modelOperationEpoch) return;
+      applyModelMetadata(data);
+      if (version === modelFormVersion) {
+        fillModelForm(serverModelConfig);
+        resetModelList();
+      }
+      setModelMessage(source === "server" ? "正在使用服务器默认模型。账号模型仍可切回。" : "正在使用已保存的账号模型。", "ok");
+    } catch (error) {
+      if (identityResolved && epoch === accountStateEpoch && operation === modelOperationEpoch) {
+        setModelMessage(`切换失败：${error.message}`, "error");
+      }
+    } finally {
+      if (epoch === accountStateEpoch && operation === modelOperationEpoch) {
+        modelSaving = false;
+        syncModelControls();
+      }
+    }
+  }
+
   function setModelMessage(message, kind = "") {
     els.modelMessage.textContent = message;
     els.modelMessage.className = `cookie-message${kind ? ` is-${kind}` : ""}`;
@@ -2709,6 +2892,7 @@
     els.saveModelConfig.addEventListener("click", saveModelConfig);
     els.testModelConfig.addEventListener("click", testModelConnection);
     els.clearModelConfig.addEventListener("click", clearModelConfig);
+    $("#switchModelSource")?.addEventListener("click", switchModelSource);
     // 模型配置的加载延后到 refreshServiceState 拿到账号身份之后（applyAccountIdentity）。
     renderModelState();
   }
@@ -2723,8 +2907,13 @@
   function applyTheme(theme) {
     document.documentElement.dataset.theme = theme;
     const isDark = theme !== "light";
-    els.themeToggleIcon.textContent = isDark ? "🌙" : "☀️";
-    els.themeToggleText.textContent = isDark ? "深色模式" : "浅色模式";
+    const useEl = els.themeToggleIcon?.querySelector("use");
+    if (useEl) {
+      useEl.setAttribute("href", isDark ? "#icon-sun" : "#icon-moon");
+    } else if (els.themeToggleIcon) {
+      els.themeToggleIcon.textContent = isDark ? "☀" : "☾";
+    }
+    els.themeToggleText.textContent = isDark ? "浅色模式" : "深色模式";
   }
 
   /** 读取本地主题偏好，默认浅色阅读主题。 */
@@ -2860,13 +3049,60 @@
    * 12. 服务状态
    * ==================================================================== */
 
+  let commentServiceConfigured = false;
+
+  async function refreshCommentDependency() {
+    const status = $("#commentDependency");
+    if (!status) return;
+    if (!commentServiceConfigured) {
+      status.textContent = "未配置独立服务";
+      return;
+    }
+    const epoch = accountStateEpoch;
+    try {
+      const result = await fetchJson("/comment-api/health", {}, 3500);
+      if (epoch === accountStateEpoch) status.textContent = result?.status === "ok" ? "已连接" : "暂不可用";
+    } catch (error) {
+      if (epoch === accountStateEpoch) status.textContent = "暂不可用";
+    }
+  }
+
+  function renderModelDependency(message) {
+    const status = $("#modelDependency");
+    const button = $("#modelDependencyTest");
+    if (!status || !button) return;
+    const model = serverModelConfig;
+    status.textContent = message || (model ? `${model.model} · 待验证` : "未配置");
+    button.disabled = !identityResolved || !model;
+  }
+
+  async function checkModelDependency() {
+    const model = serverModelConfig;
+    const button = $("#modelDependencyTest");
+    if (!identityResolved || !model || button.disabled) return;
+    const epoch = accountStateEpoch;
+    renderModelDependency(`${model.model} · 检查中`);
+    button.disabled = true;
+    let message;
+    try {
+      const result = await fetchJson("/llm/test", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+      }, 60000);
+      message = result?.ok ? `${model.model} · 连接正常` : (result?.error || "连接失败");
+    } catch (error) {
+      message = `连接失败：${error.message}`;
+    }
+    if (epoch === accountStateEpoch && model === serverModelConfig) renderModelDependency(message);
+  }
+
   /** 拉取 /health 并展示服务与默认模式。 */
   async function refreshServiceState() {
     try {
       const health = await fetchJson("/health", {}, 8000);
       if (typeof health?.login_required !== "boolean") throw new Error("Invalid health response");
       els.statusDot.classList.remove("is-offline");
-      els.serviceState.textContent = `服务正常 · 默认 ${health.mock_mode ? "Mock" : "真实"} 模式`;
+      els.serviceState.textContent = `服务在线 · ${health.mock_mode ? "Mock" : "真实"} 模式`;
+      commentServiceConfigured = health.comment_source === "mediacrawler-service";
 
       accountLoginEnabled = health.login_required;
       document.getElementById("accountLogout").hidden = !accountLoginEnabled;
@@ -2896,7 +3132,7 @@
       }
     } catch (error) {
       els.statusDot.classList.add("is-offline");
-      els.serviceState.textContent = "本地服务未连接";
+      els.serviceState.textContent = "服务未连接";
     }
   }
 
@@ -2927,11 +3163,18 @@
   function bindSidebarNav() {
     document.querySelectorAll(".sidebar-nav-item").forEach((item) => {
       item.addEventListener("click", (event) => {
-        if (item.getAttribute("href") === "#agent" && document.body.dataset.view !== "detail") {
+        if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+        if (item.getAttribute("href") === "#agent" && (document.body.dataset.view !== "detail" || document.body.dataset.panel)) {
           event.preventDefault();
           if (state.currentTaskId) {
-            openHistoryTask(state.currentTaskId).then(() => document.getElementById("agent").scrollIntoView({ block: "start" }));
+            const id = state.currentTaskId;
+            openHistoryTask(id, { chat: true }).then(() => {
+              if (location.hash === "#agent" && state.currentTaskId === id) {
+                document.getElementById("agent").scrollIntoView({ block: "start" });
+              }
+            });
           } else {
+            if (document.body.dataset.panel) queueView?.showHome();
             queueView?.notify("请先打开一条视频任务。");
             document.getElementById("queueDashboard").scrollIntoView({ block: "start" });
             return;
@@ -2979,11 +3222,57 @@
 
     els.mediaFile.addEventListener("change", () => {
       const file = els.mediaFile.files && els.mediaFile.files[0];
-      els.fileName.textContent = file ? file.name : "点击或拖入音频、视频或字幕";
+      els.fileName.textContent = file ? file.name : "点击选择或拖入文件";
     });
   }
 
+  function bindImportMethods() {
+    const methods = $("#workspaceImportMethods");
+    const tabs = [...methods.querySelectorAll('[role="tab"]')];
+    const panels = tabs.map(tab => document.getElementById(tab.getAttribute("aria-controls")));
+    let selected = 0;
+
+    function render() {
+      tabs.forEach((tab, index) => {
+        const active = index === selected;
+        tab.setAttribute("aria-selected", String(active));
+        tab.tabIndex = active ? 0 : -1;
+        panels[index].hidden = !active;
+        panels[index].setAttribute("role", "tabpanel");
+        panels[index].setAttribute("aria-labelledby", tab.id);
+      });
+    }
+
+    tabs.forEach((tab, index) => {
+      tab.addEventListener("click", () => {
+        selected = index;
+        render();
+      });
+      tab.addEventListener("keydown", event => {
+        if (event.key === "Home") selected = 0;
+        else if (event.key === "End") selected = tabs.length - 1;
+        else if (event.key === "ArrowLeft") selected = (index + tabs.length - 1) % tabs.length;
+        else if (event.key === "ArrowRight") selected = (index + 1) % tabs.length;
+        else return;
+        event.preventDefault();
+        render();
+        tabs[selected].focus();
+      });
+    });
+
+    // Keep both drafts mounted when switching, including the native file input.
+    $("#workspace").addEventListener("dragenter", event => {
+      if (event.dataTransfer?.types.includes("Files") && selected !== 1) {
+        selected = 1;
+        render();
+      }
+    });
+    render();
+  }
+
   function bindEvents() {
+    bindTranscriptCues();
+    bindImportMethods();
     els.uploadForm.addEventListener("submit", submitUpload);
     els.uploadPause.addEventListener("click", () => uploadClient?.pause());
     els.uploadCancel.addEventListener("click", async () => {
@@ -3028,11 +3317,14 @@
     els.newChatBtn.addEventListener("click", () => {
       resetCurrentSession();
       queueView?.showHome();
-      els.videoUrl.focus();
+      $("#workspaceLinkTab").click();
+      window.scrollTo({top: 0});
+      els.videoUrl.focus({preventScroll:true});
     });
     els.copyTranscriptBtn.addEventListener("click", copyTranscript);
     els.chatInput.addEventListener("keydown", (event) => {
-      if (event.key === "Enter") {
+      if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
+        event.preventDefault();
         sendChat(els.chatInput.value);
       }
     });
@@ -3090,17 +3382,103 @@
   async function boot() {
     setIdentityControls(false);
     bindEvents();
+    $("#modelDependencyTest")?.addEventListener("click", checkModelDependency);
     studyView = window.VideoStudy?.mount({
-      document, request: fetchJson, jump: jumpToStudySource,
+      document, request: fetchJson, copy: copyToClipboard,
+      jump: (row) => jumpToStudySource({ ...row, fromStudy: true }),
       openComments() {
         document.getElementById("readerReadingTab")?.click();
         document.querySelector('.tab-btn[data-target="commentsOutput"]')?.click();
         els.commentsOutput.scrollIntoView({ block: "start" });
       },
     });
+    projectsView = window.VideoProjects?.mount({
+      document,
+      fetchJson,
+      renderMarkdown,
+      openTask: openHistoryTask,
+      getAllTasks: () => queueView?.getTasks?.() || [],
+      onProjectChanged(stay = false) {
+        void queueView?.refresh(true);
+        if (!stay) queueView?.showHome();
+      },
+      streamSse(url, payload, signal, onEvent) {
+        const controller = new AbortController();
+        const forwardAbort = () => controller.abort();
+        if (signal?.aborted) controller.abort();
+        else signal?.addEventListener("abort", forwardAbort, { once: true });
+        return fetchEvents(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        }, (event, data) => {
+          onEvent(event, data);
+          return event === "done" || event === "error";
+        }, controller, 180000).finally(() => {
+          signal?.removeEventListener("abort", forwardAbort);
+        });
+      },
+    });
+    shareCardView = window.VideoShareCard?.mount({
+      document,
+      getTask: () => state.currentTask,
+      getPlatformName(task) {
+        const url = task?.request?.url || "";
+        if (url.startsWith("upload://")) return "本地上传";
+        if (/bilibili|b23\.tv/i.test(url)) return "B 站";
+        if (/douyin/i.test(url)) return "抖音";
+        if (/kuaishou|gifshow/i.test(url)) return "快手";
+        if (/xiaohongshu|xhslink/i.test(url)) return "小红书";
+        return "在线视频";
+      },
+      getModeName: (mode) => MODE_TEXT[mode] || "AI 总结",
+    });
+    $("#shareCardBtn")?.addEventListener("click", () => shareCardView?.open());
+    $("#taskPauseBtn")?.addEventListener("click", async () => {
+      if (!state.currentTaskId) return;
+      try {
+        const updated = await fetchJson(`/tasks/${encodeURIComponent(state.currentTaskId)}/pause`, { method: "POST" });
+        stopPolling();
+        renderTask(updated);
+        queueView?.onTask(updated);
+        void queueView?.refresh(true);
+      } catch (error) {
+        setTaskStatus("failed", error.message);
+      }
+    });
+    $("#taskResumeBtn")?.addEventListener("click", async () => {
+      if (!state.currentTaskId) return;
+      try {
+        await fetchJson(`/tasks/${encodeURIComponent(state.currentTaskId)}/resume`, { method: "POST" });
+        const fresh = await fetchJson(`/tasks/${encodeURIComponent(state.currentTaskId)}`);
+        renderTask(fresh);
+        queueView?.onTask(fresh);
+        watchTask(fresh.task_id);
+        void queueView?.refresh(true);
+      } catch (error) {
+        queueView?.notify(error.message, true);
+      }
+    });
+    $("#taskDeleteRunningBtn")?.addEventListener("click", async () => {
+      if (!state.currentTaskId) return;
+      if (!window.confirm("终止并删除当前任务？")) return;
+      const targetId = state.currentTaskId;
+      try {
+        await fetchJson(`/tasks/${encodeURIComponent(targetId)}`, { method: "DELETE" });
+        forgetDeletedTask(targetId);
+        queueView?.showHome();
+        queueView?.notify("任务已删除。");
+        void queueView?.refresh(true);
+      } catch (error) {
+        queueView?.notify(error.message, true);
+      }
+    });
     queueView = window.VideoQueue.create({
       fetchJson,
       openTask: openHistoryTask,
+      onNavigate() {
+        projectsView?.hideWorkspace();
+      },
       stopWatching() {
         stopPolling();
         inlineComments?.setActive(false);
@@ -3109,6 +3487,7 @@
       isCookieFailure,
       usedAt: taskUsedAt,
       onTasks: renderHistory,
+      onDeleted: forgetDeletedTask,
       onRefreshError: (error) => {
         els.historyMessage.textContent = `状态更新暂时中断，正在重试：${error.message}`;
       },
@@ -3134,7 +3513,9 @@
     if (!identityResolved) return;
     renderUploadResumeHint();
     queueView.start();
+    void projectsView?.refresh();
     const cookieStatus = refreshCookieStatus();
+    const commentDependency = refreshCommentDependency();
     try {
       const configEpoch = accountStateEpoch;
       const configModelOperation = modelOperationEpoch;
@@ -3148,14 +3529,14 @@
         fillModelForm(serverModelConfig || legacyModelConfig);
         if (!legacyConfigCleared && !legacyModelConfig) {
           setModelMessage(serverModelConfig
-            ? (serverModelConfig.source === "account" ? "已加载你保存的模型配置，Key 不会回显。可直接分析和追问。" : "服务器默认模型已就绪，可直接分析和追问。填写自己的 Key 可覆盖默认模型。")
+            ? (serverModelConfig.source === "account" ? "已加载账号保存的模型配置。可先测试连接。" : "已配置服务器默认模型。可先测试连接，也可填写自己的 Key。")
             : "填写模型接口和 Key 后，可先拉取模型列表，再保存配置。", serverModelConfig ? "ok" : "");
         } else if (legacyModelConfig) {
           setModelMessage("检测到当前身份的旧版浏览器配置。点击「迁移旧配置」后，将加密保存到服务器。Key 不会回填到页面。");
         }
       }
     } catch (error) { /* Service state already reports connection errors. */ }
-    await cookieStatus;
+    await Promise.all([cookieStatus, commentDependency]);
   }
 
   boot();

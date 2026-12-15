@@ -1,12 +1,12 @@
-(() => {
-  "use strict";
-  const $ = (id) => document.getElementById(id);
+function mountComments(root, {search = location.search, signal, onJob} = {}) {
+  const $ = (id) => root.getElementById(id);
   const names = {dy:"抖音",ks:"快手",bili:"B站",xhs:"小红书"};
   const labels = {queued:"排队中",running:"抓取中",completed:"已遍历完成",needs_login:"等待登录",blocked:"需要处理",partial:"部分完成",failed:"抓取失败",cancelled:"已停止",interrupted:"待继续"};
   const active = (job) => job && ["queued","running"].includes(job.status);
-  const navigation = new URLSearchParams(location.search);
+  const navigation = new URLSearchParams(search);
   let selected = navigation.get("job"), offset = 0, current = null, busy = false, poll = null;
   let citedComment = selected && navigation.get("comment");
+  let linkedTaskId = selected && navigation.get("task_id");
   let detailVersion = 0, renderedPage = "";
   const {formatTime,engineLabel,needsCookieAuthorization} = CommentUtils;
   function filters() {
@@ -19,7 +19,8 @@
     if(!selected)return;
     const format=$("exportFormat").value||"xlsx";
     const links=CommentUtils.exportLinks(selected,format,filters());
-    $("export").href=links.all;$("exportFiltered").href=links.filtered;
+    $("export").href=CommentUtils.withTaskId(links.all,linkedTaskId);
+    $("exportFiltered").href=CommentUtils.withTaskId(links.filtered,linkedTaskId);
     $("export").textContent=`导出全部 ${format.toUpperCase()}`;
   }
   function commentNode(item, expand = true) {
@@ -68,15 +69,20 @@
     return node;
   }
   const clientId = getClientId();
+  const verification = window.CommentVerification?.mount(api, refresh, root, signal);
   async function api(path, options = {}) {
+    signal?.throwIfAborted();
     const headers = {"X-Client-Id":clientId,...options.headers};
     let token = "";
     try { token = localStorage.getItem("videoinsight_auth_token") || ""; } catch (error) { /* 存储不可用 */ }
     if (token) headers["X-Auth-Token"] = token;
     if (options.body) headers["Content-Type"] = "application/json";
-    const response = await fetch(`/comment-api${path}`,{...options,headers});
+    const endpoint = path.startsWith("/jobs/") ? CommentUtils.withTaskId(path,linkedTaskId) : path;
+    const response = await fetch(`/comment-api${endpoint}`,{signal,...options,headers});
+    signal?.throwIfAborted();
     if (response.status === 401) {location.assign("/login");throw Error("请重新登录。");}
     const data = await response.json();
+    signal?.throwIfAborted();
     if (!response.ok) throw Error(typeof data.detail === "string" ? data.detail : "请求失败，请稍后重试。");
     return data;
   }
@@ -125,27 +131,35 @@
     if(selected)await detail();
   }
   async function choose(id) {
-    citedComment=null;$("commentReference").hidden=true;
+    if (id !== selected) {
+      verification?.close();
+      current = null;
+      $("detail").hidden = true;
+    }
+    citedComment=null;linkedTaskId=null;$("commentReference").hidden=true;
     selected=id;offset=0;renderedPage="";
-    history.replaceState(null,"",`/comments?job=${encodeURIComponent(id)}`);
+    if (onJob) onJob(id);
+    else history.replaceState(null,"",`/comments?job=${encodeURIComponent(id)}`);
     await detail();await refresh();
   }
   async function detail() {
     const id = selected, version=++detailVersion, params=filters(), pageOffset=offset, size=Number($("pageSize").value);
     const job=await api(`/jobs/${id}`);
     if(id!==selected||version!==detailVersion)return;
+    verification?.sync(job);
     const needsAuthorization = needsCookieAuthorization(job);
     current=job;$("empty").hidden=true;$("detail").hidden=false;
     $("jobAuthorization").hidden = !needsAuthorization;
     $("detailTitle").textContent=`${names[job.platform]}评论`;
     $("jobStatus").textContent=`${labels[job.status]||job.status} · ${engineLabel(job)}`;
     $("sourceUrl").href=job.url;$("sourceUrl").textContent=job.url;
+    $("jobMessage").hidden = !!job.verification_active && !!verification;
     $("jobMessage").textContent = needsAuthorization
       ? "更新对应平台的授权后，点击继续抓取。已采集的评论会保留。"
       : job.status === "needs_login" ? "此任务缺少平台登录态。已采集的评论会保留。" : job.message || "等待任务开始。";
     $("stats").replaceChildren(...[[job.total,"全部评论"],[job.roots,"一级评论"],[job.replies,"子评论"],[job.pages,"已保存分页"]].map(([n,label])=>{const node=el("div",undefined,"stat");node.append(el("strong",n.toLocaleString()),el("span",label));return node;}));
     $("retry").hidden=active(job)||job.status==="completed"||job.source==="local-browser";
-    $("retry").textContent=job.crawl_report?.roots_end&&job.crawl_report?.displayed_gap?"重新核对":"继续抓取";
+    $("retry").textContent=job.work_page_retry ? "从作品页继续" : job.can_verify ? "验证并继续" : job.crawl_report?.roots_end&&job.crawl_report?.displayed_gap?"重新核对":"继续抓取";
     $("cancel").hidden=!active(job);
     updateExportLinks();
     params.set("offset",String(pageOffset));params.set("limit",String(size));
@@ -174,7 +188,28 @@
       notice(job.message||"本机采集结果已导入。");$("browserSnapshot").value="";await choose(job.id);
     }catch(error){notice(error.message,true);}finally{button.disabled=false;}
   };
-  for(const action of ["retry","cancel"])$(action).onclick=async()=>{if(!current)return;$(action).disabled=true;try{await api(`/jobs/${current.id}/${action}`,{method:"POST"});await refresh();}catch(error){notice(error.message,true);}finally{$(action).disabled=false;}};
+  for (const action of ["retry","cancel"]) $(action).onclick = async () => {
+    if (!current || selected !== current.id) return;
+    if (action === "retry" && current.can_verify && !verification) {
+      notice("未加载验证窗口，请刷新评论中心后重试。", true);
+      return;
+    }
+    const id = current.id;
+    const command = action === "retry" && current.can_verify ? "verify" : action;
+    $(action).disabled = true;
+    try {
+      await api("/jobs/" + id + "/" + command, {method:"POST"});
+      if (id !== selected) return;
+      $("notice").hidden = true;
+      if (command === "cancel") verification?.close();
+      await detail();
+      await refresh();
+    } catch (error) {
+      notice(error.message, true);
+    } finally {
+      $(action).disabled = false;
+    }
+  };
   $("previous").onclick=async()=>{offset=Math.max(0,offset-Number($("pageSize").value));try{await detail();}catch(error){notice(error.message,true);}};
   $("next").onclick=async()=>{offset+=Number($("pageSize").value);try{await detail();}catch(error){notice(error.message,true);}};
   for(const id of ["commentSort","commentScope","pageSize"])$(id).onchange=async()=>{
@@ -188,5 +223,9 @@
   platforms().catch(error=>notice(error.message,true));
   refresh().then(showCitation).catch(error=>notice(error.message,true));
   poll=setInterval(()=>{if(!document.hidden)refresh();},4000);
-  window.addEventListener("pagehide",()=>clearInterval(poll));
-})();
+  const stop = () => clearInterval(poll);
+  if (signal) signal.addEventListener("abort", stop, {once:true});
+  else window.addEventListener("pagehide", stop);
+}
+window.mountComments = mountComments;
+if (document.getElementById("jobForm")) mountComments(document);

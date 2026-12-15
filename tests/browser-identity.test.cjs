@@ -31,7 +31,7 @@ function page({ records = new Map(), account, storageFailure, handler = () => nu
       listeners: {}, value: "", innerHTML: "", textContent: "", hidden: true, isConnected: true,
       style: {}, dataset: {}, classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
       addEventListener(event, fn) { this.listeners[event] = fn; },
-      querySelectorAll: () => [], setAttribute() {}, removeAttribute() {}, load() {}, focus() {}, scrollIntoView() {},
+      querySelector: () => null, querySelectorAll: () => [], setAttribute() {}, removeAttribute() {}, load() {}, focus() {}, scrollIntoView() {},
       closest() { return null; },
       children: [],
       get selectedOptions() { return this.children.filter(child => child.value === this.value); },
@@ -75,6 +75,7 @@ function page({ records = new Map(), account, storageFailure, handler = () => nu
       reload: () => navigations.push("reload"),
     },
     alert() {},
+    matchMedia() { return { matches: false, addEventListener() {} }; },
     addEventListener(event, fn) { (listeners[event] ||= []).push(fn); },
     setTimeout(fn) { timers.set(++sequence, fn); return sequence; },
     clearTimeout(id) { timers.delete(id); },
@@ -130,6 +131,47 @@ function page({ records = new Map(), account, storageFailure, handler = () => nu
   }
   return { node, requests, storageReads, navigations, listeners, context, ready, details, retryTask(...args) {return queueOptions.retry(...args);} };
 }
+
+test("the workspace reports an unreachable comment service without probing the model on load", async () => {
+  const browser = page({ handler: (path) => {
+    if (path === "/health") return json({login_required:false, mock_mode:false, comment_source:"mediacrawler-service"});
+    if (path === "/comment-api/health") return json({detail:"评论服务暂时不可用"}, 503);
+    return null;
+  } });
+  await browser.ready;
+  assert.match(browser.node("commentDependency").textContent, /不可用/);
+  assert.match(browser.node("modelDependency").textContent, /待验证/);
+  assert.equal(browser.requests.some(({path}) => path === "/llm/test"), false);
+});
+
+test("an explicit workspace check reports the active model's billing failure", async () => {
+  const browser = page({ handler: (path) => {
+    if (path === "/llm/test") return json({ok:false, error:"DeepSeek 账户余额不足"});
+    return null;
+  } });
+  await browser.ready;
+  await browser.node("modelDependencyTest").listeners.click();
+  assert.match(browser.node("modelDependency").textContent, /余额不足/);
+  assert.equal(browser.requests.filter(({path}) => path === "/llm/test").length, 1);
+});
+
+test("model source can switch to the server while the account configuration stays saved", async () => {
+  const browser = page({ handler: (path, options) => {
+    const config = { configured:true, provider:"deepseek", model:"saved-model", source:"account",
+      account_profile_saved:true, server_default_configured:true, credential_saved:true };
+    if (path === "/config") return json({llm:config});
+    if (path === "/llm/source") {
+      assert.equal(JSON.parse(options.body).source, "server");
+      return json({...config, provider:"groq", model:"server-model", source:"server", credential_saved:false});
+    }
+    return null;
+  } });
+  await browser.ready;
+  await browser.node("switchModelSource").listeners.click();
+  assert.match(browser.node("modelDependency").textContent, /server-model/);
+  assert.match(browser.node("switchModelSource").textContent, /账号模型/);
+  assert.equal(browser.requests.some(({method}) => method === "DELETE"), false);
+});
 
 test('regeneration navigates through the detail router and queue retries use the snapshot endpoint',async()=>{
   const app=page({handler:(path)=>path.endsWith('/regenerate')?json({task_id:'generated'}):null});

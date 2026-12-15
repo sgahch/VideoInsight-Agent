@@ -36,7 +36,7 @@
     return select;
   }
 
-  function mount(box, {jobId, sourceTaskId, request, renderComment, onMissing}) {
+  function mount(box, {jobId, taskId, sourceTaskId, request, renderComment, onMissing}) {
     const status = element("div", "正在读取评论…", "comments-summary");
     status.setAttribute("role", "status");
     const problem = element("p", "", "comments-empty");
@@ -52,11 +52,13 @@
     const actions = element("div", "", "comments-actions");
     const refresh = button("刷新评论");
     const retry = button("继续抓取");
+    const verify = element("a", "前往评论中心验证", "btn btn-secondary");
+    verify.hidden = true;
     retry.hidden = true;
     const authorize = element("a", "更新平台授权", "btn btn-secondary");
     authorize.href = "/#cookies";
     authorize.hidden = true;
-    actions.append(refresh, authorize, retry, exportAll, exportFiltered);
+    actions.append(refresh, authorize, verify, retry, exportAll, exportFiltered);
     const list = element("ul", "", "comment-list");
     const navigation = element("div", "", "comments-actions");
     const previous = button("上一页");
@@ -69,6 +71,7 @@
     let active = false, offset = 0, timer, currentRequest, lastPageKey;
     let disposed = false;
     const jobPath = () => `/comment-api/jobs/${encodeURIComponent(jobId)}`;
+    const scoped = (url) => CommentUtils.withTaskId(url, taskId);
 
     async function inheritedJob(options) {
       const seen = new Set();
@@ -76,7 +79,7 @@
         seen.add(id);
         const source = await request(`/tasks/${encodeURIComponent(id)}`, options);
         const diagnostics = source.result?.diagnostics;
-        if (diagnostics?.comment_job_id) return diagnostics.comment_job_id;
+        if (diagnostics?.comment_job_id) return {jobId: diagnostics.comment_job_id, taskId: id};
         id = diagnostics?.source_task_id;
       }
       return null;
@@ -91,8 +94,8 @@
     function updateExport() {
       if (!jobId) return;
       const links = CommentUtils.exportLinks(jobId, format.value, filters());
-      exportAll.href = links.all;
-      exportFiltered.href = links.filtered;
+      exportAll.href = scoped(links.all);
+      exportFiltered.href = scoped(links.filtered);
     }
 
     async function load() {
@@ -114,10 +117,10 @@
           const inherited = await inheritedJob(options);
           if (controller.signal.aborted) return;
           if (!inherited) { onMissing(); return; }
-          jobId = inherited;
+          ({jobId, taskId} = inherited);
         }
         const base = jobPath();
-        const [job, page] = await Promise.all([request(base, options), request(`${base}/comments?${params}`, options)]);
+        const [job, page] = await Promise.all([request(scoped(base), options), request(scoped(`${base}/comments?${params}`), options)]);
         if (controller.signal.aborted) return;
         shouldPoll = IN_PROGRESS.has(job.status);
         const needsAuthorization = CommentUtils.needsCookieAuthorization(job);
@@ -128,7 +131,10 @@
           needsAuthorization ? "更新授权后可继续抓取。" :
             job.status === "needs_login" ? "此任务缺少平台登录态。" : job.message,
         ].filter(Boolean).join(" · ");
-        retry.hidden = shouldPoll || job.status === "completed" || job.source === "local-browser";
+        verify.hidden = !job.can_verify && !job.verification_active;
+        verify.textContent = job.work_page_retry ? "前往评论中心继续" : "前往评论中心验证";
+        if (!verify.hidden) verify.href = scoped("/comments?job=" + encodeURIComponent(jobId));
+        retry.hidden = !verify.hidden || shouldPoll || job.status === "completed" || job.source === "local-browser";
         exportAll.hidden = exportFiltered.hidden = !job.total;
         updateExport();
         problem.hidden = true;
@@ -139,7 +145,7 @@
               scope: "replies", root_id: rootId, sort: params.get("sort"),
               offset: String(replyOffset), limit: String(PAGE_SIZE),
             });
-            return request(`${base}/comments?${query}`);
+            return request(scoped(`${base}/comments?${query}`));
           };
           list.replaceChildren(...page.items.map(row => renderComment(row, true, loadReplies)));
           if (!page.items.length) {
@@ -176,7 +182,7 @@
       if (disposed || retry.disabled || !jobId) return;
       retry.disabled = true;
       try {
-        await request(`${jobPath()}/retry`, {method: "POST"});
+        await request(scoped(`${jobPath()}/retry`), {method: "POST"});
         offset = 0;
         await load();
       } catch (error) {

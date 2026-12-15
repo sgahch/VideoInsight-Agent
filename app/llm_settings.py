@@ -14,7 +14,7 @@ from cryptography.fernet import Fernet, InvalidToken
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
-from app.adapters.llm import OpenAICompatibleAnalyzer, candidate_base_urls, normalize_base_url, SUPPORTED_PROTOCOLS
+from app.adapters.llm import OpenAICompatibleAnalyzer, candidate_base_urls, configured_llm_key, normalize_base_url, SUPPORTED_PROTOCOLS
 from app.config import Settings
 from app.errors import WorkflowError
 from app.url_safety import PublicOnlyTransport, UnsafeURL
@@ -58,6 +58,7 @@ class LlmSettingsStore:
                 owner TEXT PRIMARY KEY, provider TEXT NOT NULL, base_url TEXT NOT NULL,
                 model TEXT NOT NULL, protocol TEXT NOT NULL, encrypted_key BLOB NOT NULL,
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
+            conn.execute("CREATE TABLE IF NOT EXISTS llm_server_defaults (owner TEXT PRIMARY KEY)")
 
     @contextmanager
     def connect(self):
@@ -87,12 +88,14 @@ class LlmSettingsStore:
         scope=_scope(self.settings,owner)
         if not scope:return None
         with self.connect() as conn:
-            row=conn.execute('SELECT * FROM llm_profiles WHERE owner=?',(scope,)).fetchone()
+            row=conn.execute('''SELECT profiles.*, defaults.owner IS NOT NULL AS use_server_default
+                FROM llm_profiles AS profiles LEFT JOIN llm_server_defaults AS defaults ON defaults.owner=profiles.owner
+                WHERE profiles.owner=?''',(scope,)).fetchone()
         return dict(row) if row else None
 
     def load(self, owner):
         row=self._row(owner)
-        if row is None:return None
+        if row is None or row['use_server_default']:return None
         try:
             secret=json.loads(self._cipher().decrypt(row.pop('encrypted_key')).decode())
             if secret['owner']!=row['owner']:raise ValueError()
@@ -103,17 +106,37 @@ class LlmSettingsStore:
 
     def public(self, owner):
         row=self._row(owner)
-        if row:
+        default=self._server_model()
+        options={'account_profile_saved':row is not None,'server_default_configured':default['configured']}
+        if row and not row['use_server_default']:
             result={k:row[k] for k in ('provider','base_url','model','protocol')}
-            return {**result,'configured':True,'credential_saved':True,'source':'account',
+            return {**result,**options,'configured':True,'credential_saved':True,'source':'account',
                     'sync_scope':'browser' if row['owner'].startswith('client:') else 'account'}
+        return {**default, **options}
+
+    def _server_model(self):
         cfg=self.settings
         provider=cfg.llm_provider.lower()
-        key=cfg.deepseek_api_key if provider=='deepseek' else cfg.openai_api_key if provider=='openai' else cfg.deepseek_api_key or cfg.openai_api_key
+        key=configured_llm_key(cfg, provider, cfg.llm_base_url)
         configured=bool(key) and provider!='mock'
         return {'configured':configured,'provider':provider,'base_url':cfg.llm_base_url,'model':cfg.llm_model,
                 'protocol':cfg.llm_protocol,'credential_saved':False,'source':'server' if configured else 'none',
                 'sync_scope':'account' if cfg.auth_password_hash else 'browser'}
+
+    def set_source(self, owner, source):
+        scope=_scope(self.settings,owner)
+        if not scope:raise ValueError('客户端身份尚未就绪，请刷新后重试。')
+        if source == 'server' and not self._server_model()['configured']:
+            raise ValueError('服务器尚未配置默认模型。')
+        with self.connect() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            if not conn.execute('SELECT 1 FROM llm_profiles WHERE owner=?',(scope,)).fetchone():
+                raise ValueError('当前账号没有已保存的模型配置。')
+            if source == 'server':
+                conn.execute('INSERT OR IGNORE INTO llm_server_defaults(owner) VALUES (?)',(scope,))
+            else:
+                conn.execute('DELETE FROM llm_server_defaults WHERE owner=?',(scope,))
+        return self.public(owner)
 
     def save(self, owner, payload: ModelProfile):
         scope=_scope(self.settings,owner)
@@ -142,12 +165,15 @@ class LlmSettingsStore:
                 base_url=excluded.base_url,model=excluded.model,protocol=excluded.protocol,
                 encrypted_key=excluded.encrypted_key,updated_at=CURRENT_TIMESTAMP''',
                 (scope,payload.provider,base,model,payload.protocol,encrypted))
+            conn.execute('DELETE FROM llm_server_defaults WHERE owner=?',(scope,))
         return self.public(owner)
 
     def clear(self, owner):
         scope=_scope(self.settings,owner)
         if not scope:raise ValueError('客户端身份尚未就绪，请刷新后重试。')
-        with self.connect() as conn:conn.execute('DELETE FROM llm_profiles WHERE owner=?',(scope,))
+        with self.connect() as conn:
+            conn.execute('DELETE FROM llm_profiles WHERE owner=?',(scope,))
+            conn.execute('DELETE FROM llm_server_defaults WHERE owner=?',(scope,))
         return self.public(owner)
 
 

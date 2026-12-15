@@ -16,6 +16,7 @@ class AnalysisMode(str, Enum):
 class TaskStatus(str, Enum):
     queued = "queued"
     running = "running"
+    paused = "paused"
     succeeded = "succeeded"
     failed = "failed"
 
@@ -53,8 +54,15 @@ class AnalyzeRequest(BaseModel):
     )
     client_id: str | None = Field(
         default=None,
-        description="客户端身份标识（浏览器生成的持久化 UUID）。用于任务归属隔离，"
-        "列表/详情/删除/对话/媒体均只允许访问本客户端创建的任务。",
+        description="客户端身份标识，用于加载分析配置。服务端账号会话决定已登录任务的归属。",
+    )
+    project_id: str | None = Field(
+        default=None,
+        description="可选所属项目 ID，用于按项目归类与多视频问答。",
+    )
+    skip_transcript_reuse: bool = Field(
+        default=False,
+        description="为 true 时跳过历史逐字稿复用（例如用户显式更换转写服务重试），仍可复用已下载音频。",
     )
     llm_provider: str | None = Field(default=None, exclude=True, repr=False)
     llm_base_url: str | None = Field(default=None, exclude=True, repr=False)
@@ -80,6 +88,8 @@ class AnalyzeResponse(BaseModel):
 
 
 class TranscriptSegment(BaseModel):
+    speaker: str | None = None
+    cue_voices: list[str] = Field(default_factory=list)
     start: float = 0
     end: float = 0
     text: str
@@ -133,6 +143,9 @@ class TaskRecord(BaseModel):
     task_id: str
     status: TaskStatus
     request: AnalyzeRequest
+    owner_id: str | None = Field(default=None, exclude=True, repr=False)
+    project_id: str | None = None
+    run_generation: int = Field(default=0, exclude=True, repr=False)
     created_at: datetime
     updated_at: datetime
     used_at: datetime | None = None
@@ -156,6 +169,7 @@ class TaskSummary(BaseModel):
     task_id: str
     status: TaskStatus
     request: AnalyzeRequest
+    project_id: str | None = None
     created_at: datetime
     updated_at: datetime
     used_at: datetime | None = None

@@ -59,7 +59,6 @@ class RegenerationStore:
     def create(self, source_id: str, owner: str | None, options: RegenerateRequest):
         # Caller holds lock through queue admission. SQLite also serializes source
         # deletion, snapshotting and task creation in one write transaction.
-        scope = json.dumps(owner)
         values = options.model_dump(mode='json', exclude={'idempotency_key'})
         values['credential_digest'] = hashlib.sha256((options.llm_api_key or '').encode()).hexdigest()
         fingerprint = hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
@@ -68,10 +67,20 @@ class RegenerationStore:
             row = conn.execute('SELECT * FROM tasks WHERE task_id=?', (source_id,)).fetchone()
             if row is None or row['client_id'] != owner:
                 raise HTTPException(404, 'Task not found')
-            prior = conn.execute('''SELECT r.*, t.status FROM regenerations r JOIN tasks t USING(task_id)
+            source_request = AnalyzeRequest.model_validate_json(row['request_json'])
+            # Keep retries and execution settings for sources originally owned by a browser.
+            scope = json.dumps(source_request.client_id)
+            prior = conn.execute('''SELECT r.*, t.client_id AS task_owner FROM regenerations r JOIN tasks t USING(task_id)
                 WHERE r.owner=? AND r.source_task_id=? AND r.idem=?''',
                 (scope, source_id, options.idempotency_key)).fetchone()
             if prior:
+                if prior['task_owner'] != owner:
+                    browser_id = source_request.client_id
+                    if not browser_id or browser_id.startswith('account:') or prior['task_owner'] != browser_id:
+                        raise HTTPException(404, 'Task not found')
+                    # The source may have been adopted by a link retry before its
+                    # legacy children. Move only this child inside the transaction.
+                    conn.execute('UPDATE tasks SET client_id=? WHERE task_id=?', (owner, prior['task_id']))
                 if prior['fingerprint'] != fingerprint:
                     raise HTTPException(409, '同一请求标识不能用于不同的生成配置。')
                 return prior['task_id'], None
@@ -93,8 +102,8 @@ class RegenerationStore:
                 source_transcript_sha256=hashlib.sha256(result.transcript.encode()).hexdigest(),
                 comments_snapshot_at=row['updated_at'] if result.comments else None,
                 skipped_stages=['download', 'transcode', 'asr'], regeneration=True)
-            request = AnalyzeRequest(url=PREFIX + source_id, mode=options.mode, use_mock=AnalyzeRequest.model_validate_json(row['request_json']).use_mock,
-                client_id=owner, with_comments=False,
+            request = AnalyzeRequest(url=PREFIX + source_id, mode=options.mode, use_mock=source_request.use_mock,
+                client_id=source_request.client_id, with_comments=False,
                 **{k: getattr(options, k) for k in ('llm_provider','llm_base_url','llm_model','llm_protocol','llm_api_key')})
             task_id = uuid4().hex
             now = datetime.now().isoformat(timespec='seconds')
@@ -123,11 +132,28 @@ class RegenerationStore:
 def run_regeneration_task(task_id, request, store, runtime_settings):
     from time import perf_counter
     from app import workflow
-    store.set_running(task_id)
+    from app.task_control import TaskInterrupted, execution_registry, task_io_lock
+
+    pinned = execution_registry.current_generation(task_id)
+    current = store.get(task_id)
+    if current is None or current.status == TaskStatus.paused:
+        return
+    gen = pinned if pinned is not None else current.run_generation
+    if current.run_generation != gen:
+        return
+    if not store.set_running(task_id, generation=gen):
+        return
     started = perf_counter()
+
+    def guarded_update(partial):
+        execution_registry.raise_if_stopped(task_id)
+        if not store.set_partial_result(task_id, partial, generation=gen):
+            raise TaskInterrupted("deleted" if store.get(task_id) is None else "paused")
+
     try:
+        execution_registry.raise_if_stopped(task_id)
         result, needs_credentials = RegenerationStore(runtime_settings).load(task_id)
-        store.set_partial_result(task_id, result)
+        guarded_update(result)
         if needs_credentials and not request.llm_api_key:
             raise ValueError('重启后临时模型凭据不可用，请重新填写凭据并提交。')
         use_mock = runtime_settings.mock_mode if request.use_mock is None else request.use_mock
@@ -136,16 +162,28 @@ def run_regeneration_task(task_id, request, store, runtime_settings):
             duration=result.media.duration, url=result.media.source_url,
             source_kind=result.media.source_kind, image_count=result.media.image_count)
         workflow._generate_live_output(result, llm, result.transcript, metadata,
-            lambda partial: store.set_partial_result(task_id, partial),
+            guarded_update,
             workflow.render_comments_block(result.comments)
-            if result.comments and result.media.source_kind != 'image_post' else None)
+            if result.comments and result.media.source_kind != 'image_post' else None,
+            task_id=task_id)
+        execution_registry.raise_if_stopped(task_id)
         result.title = workflow.generate_result_title(result.output, result.mode, fallback=result.media.title)
         result.diagnostics.update(generation_seconds=round(perf_counter()-started, 4),
                                   total_seconds=round(perf_counter()-started, 4))
-        store.set_succeeded(task_id, result)
+        with task_io_lock(task_id):
+            if not execution_registry.is_stopped(task_id):
+                store.set_succeeded(task_id, result, generation=gen)
+    except TaskInterrupted as exc:
+        if exc.reason == "paused":
+            store.set_paused(task_id, "任务已暂停，点击继续即可恢复。", generation=gen)
     except Exception as exc:
         # Provider errors already redact secrets; unexpected exceptions stay private.
         from app.errors import VideoInsightError
         message = str(exc) if isinstance(exc, (VideoInsightError, ValueError)) else '重新生成失败，请重试。'
         if request.llm_api_key: message = message.replace(request.llm_api_key, '[REDACTED]')
-        store.set_failed(task_id, message)
+        store.set_failed(task_id, message, generation=gen)
+    finally:
+        with task_io_lock(task_id):
+            if store.get(task_id) is None:
+                from app.cleanup import remove_task_artifacts
+                remove_task_artifacts(runtime_settings, task_id)

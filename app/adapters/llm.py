@@ -269,7 +269,7 @@ class OpenAICompatibleAnalyzer:
         return candidate_base_urls(base)
 
     def _redactor(self, api_key: str) -> _SecretRedactor:
-        secrets = {api_key, self.settings.deepseek_api_key, self.settings.openai_api_key}
+        secrets = {api_key, self.settings.deepseek_api_key, self.settings.openai_api_key, self.settings.groq_api_key}
         return _SecretRedactor(tuple(sorted((value for value in secrets if value), key=len, reverse=True)))
 
     @contextmanager
@@ -610,6 +610,8 @@ class OpenAICompatibleAnalyzer:
             payload["max_tokens"] = max_tokens
         if for_probe and official_deepseek:
             payload["thinking"] = {"type": "disabled"}
+        elif for_probe and self._is_groq_gpt_oss():
+            payload["reasoning_effort"] = "low"
         return payload
 
     def _extract_text(self, data: dict[str, Any]) -> str:
@@ -653,10 +655,15 @@ class OpenAICompatibleAnalyzer:
     def _is_official_deepseek(self) -> bool:
         return urlsplit(normalize_base_url(self._base_url())).hostname == "api.deepseek.com"
 
+    def _is_groq_gpt_oss(self) -> bool:
+        return (self._provider() == "groq" and self._model().startswith("openai/gpt-oss-")
+                and urlsplit(normalize_base_url(self._base_url())).hostname == "api.groq.com")
+
     def probe(self) -> dict[str, Any]:
         """配置连通性自检：发一条极短请求，回报协议 / 端点 / 耗时。"""
         started = time.perf_counter()
-        text = self._complete("请只回复两个字：正常", max_tokens=32, timeout=45, for_probe=True)
+        max_tokens = 192 if self._is_groq_gpt_oss() else 32
+        text = self._complete("请只回复两个字：正常", max_tokens=max_tokens, timeout=45, for_probe=True)
         if not text.strip():
             raise WorkflowError("LLM 返回了空内容，连接测试未通过，请检查模型与接口协议后重试。")
         elapsed_ms = round((time.perf_counter() - started) * 1000)
@@ -708,6 +715,8 @@ class OpenAICompatibleAnalyzer:
             return "DeepSeek"
         if provider == "openai":
             return "OpenAI"
+        if provider == "groq":
+            return "Groq"
         return provider or "LLM"
 
     def _base_url(self) -> str:
@@ -720,13 +729,25 @@ class OpenAICompatibleAnalyzer:
         return (self._provider_override or self.settings.llm_provider).lower()
 
     def _api_key(self) -> str:
-        provider = self._provider()
-        if provider == "deepseek":
-            key = self.settings.deepseek_api_key
-        elif provider == "openai":
-            key = self.settings.openai_api_key
-        else:
-            key = self.settings.deepseek_api_key or self.settings.openai_api_key
+        key = configured_llm_key(self.settings, self._provider(), self._base_url())
         if not key:
+            if self._provider() == "groq":
+                raise ExternalDependencyError("Groq 默认模型需要 GROQ_API_KEY 和官方 HTTPS 接口地址。")
             raise ExternalDependencyError("未配置 LLM API Key，请设置 DEEPSEEK_API_KEY 或 OPENAI_API_KEY。")
         return key
+
+
+def configured_llm_key(settings: Settings, provider: str, base_url: str) -> str | None:
+    if provider == "deepseek":
+        return settings.deepseek_api_key
+    if provider == "openai":
+        return settings.openai_api_key
+    if provider == "groq":
+        try:
+            url = urlsplit(normalize_base_url(base_url))
+        except ValueError:
+            return None
+        if url.scheme == "https" and url.netloc.lower() in ("api.groq.com", "api.groq.com:443") and not (url.query or url.fragment):
+            return settings.groq_api_key
+        return None
+    return settings.deepseek_api_key or settings.openai_api_key

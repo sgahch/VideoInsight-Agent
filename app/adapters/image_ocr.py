@@ -108,7 +108,7 @@ class ImagePostTranscriber:
                 if remaining <= 0:
                     raise WorkflowError('图片文字识别总时限已到，未返回不完整正文。')
                 result = _run_local_worker([python, '-m', 'app.adapters.image_ocr_worker', str(request_file)],
-                    env=dict(os.environ, HF_HUB_OFFLINE='1'), timeout=remaining)
+                    env=dict(os.environ, HF_HUB_OFFLINE='1'), timeout=remaining, task_id=task_id)
                 if result.returncode:
                     raise WorkflowError('图片文字识别进程失败，请检查 OCR 环境及已安装模型。')
                 try:

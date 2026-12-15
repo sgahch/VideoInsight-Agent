@@ -117,3 +117,129 @@ def test_semaphore_wait_is_subtracted_from_process_timeout(tmp_path,monkeypatch)
     monkeypatch.setattr(module,'_run_local_worker',run)
     e=engine(tmp_path,'faster_whisper',lambda r:pytest.fail('cloud request'))
     e._recognize(None,audio(tmp_path),10)
+
+
+@pytest.mark.parametrize('payload', [
+    'null', '[null]', '{"turns": []}', '[[0, 0.5, 0], [0.5, 1, []]]',
+])
+def test_malformed_speaker_output_keeps_transcript_and_cleans_temporary_audio(tmp_path, monkeypatch, payload):
+    import app.adapters.multi_asr as module
+    from types import SimpleNamespace
+
+    e = engine(tmp_path, 'faster_whisper', lambda _: pytest.fail('unexpected HTTP'), speaker_model_dir='model')
+    monkeypatch.setattr(e, '_preflight', lambda _: None)
+    monkeypatch.setattr(e, '_recognize', lambda *a, **kw: {'segments': [
+        {'start': 0, 'end': 0.5, 'text': '第一句。'}, {'start': 0.5, 'end': 1, 'text': '第二句。'},
+    ]})
+    monkeypatch.setattr(module, '_run_local_worker', lambda *a, **kw: SimpleNamespace(returncode=0, stdout=payload))
+    original = audio(tmp_path)
+
+    segments = e.transcribe(original, 'bad-speakers')
+
+    assert [s.text for s in segments] == ['第一句。', '第二句。']
+    assert [(s.start, s.end, s.speaker) for s in segments] == [(0, 0.5, None), (0.5, 1, None)]
+    assert e.diagnostics['speaker_diarization'] == 'unavailable'
+    assert list(tmp_path.glob('*.wav')) == [original]
+
+
+def test_inference_does_not_round_up_the_remaining_task_budget(tmp_path, monkeypatch):
+    import app.adapters.multi_asr as module
+    from types import SimpleNamespace
+
+    clock = [0.0]
+    monkeypatch.setattr(module, 'monotonic', lambda: clock[0])
+    e = engine(tmp_path, 'faster_whisper', lambda _: pytest.fail('unexpected HTTP'), asr_task_timeout_seconds=10)
+    monkeypatch.setattr(e, '_preflight', lambda _: None)
+
+    def convert(source, target):
+        target.write_bytes(source.read_bytes())
+        clock[0] = 9.75
+        return target
+
+    def run(*args, **kwargs):
+        assert kwargs['timeout'] == 0.25
+        return SimpleNamespace(returncode=0, stdout='{"segments":[{"start":0,"end":1,"text":"原文"}]}')
+
+    monkeypatch.setattr(e.preprocessor, 'convert_to_wav16k', convert)
+    monkeypatch.setattr(module, '_run_local_worker', run)
+    assert e.transcribe(audio(tmp_path), 'small-budget')[0].text == '原文'
+
+
+@pytest.mark.parametrize('outcome', ['success', 'timeout', 'process_error'])
+def test_whole_recording_speakers_keep_chunk_offsets_and_cleanup(tmp_path, monkeypatch, outcome):
+    import json
+    import subprocess
+    import app.adapters.multi_asr as module
+    from types import SimpleNamespace
+
+    e = engine(tmp_path, 'faster_whisper', lambda _: pytest.fail('unexpected HTTP'),
+               speaker_model_dir='model', asr_task_timeout_seconds=30)
+    monkeypatch.setattr(e, '_preflight', lambda _: None)
+    monkeypatch.setattr(e, '_recognize', lambda *a, **kw: {
+        'segments': [{'start': 0.2, 'end': 0.8, 'text': '同一个人的原话。'}],
+    })
+    calls = []
+
+    def run(args, **kwargs):
+        calls.append(args)
+        with wave.open(args[-1]) as source:
+            assert source.getnframes() / source.getframerate() == 61
+        assert 0 < kwargs['timeout'] <= 30
+        if outcome == 'timeout':
+            raise subprocess.TimeoutExpired(args, kwargs['timeout'])
+        return SimpleNamespace(returncode=1 if outcome == 'process_error' else 0,
+                               stdout=json.dumps([[0, 61, 8]]))
+
+    monkeypatch.setattr(module, '_run_local_worker', run)
+    original = tmp_path / 'long.wav'
+    with wave.open(str(original), 'wb') as source:
+        source.setparams((1, 2, 16000, 0, 'NONE', ''))
+        source.writeframes(b'\0\0' * 16000 * 61)
+
+    segments = e.transcribe(original, 'whole-recording')
+
+    assert len(calls) == 1
+    assert [(s.start, s.end) for s in segments] == [(0.2, 0.8), (60.2, 60.8)]
+    assert [s.speaker for s in segments] == (['讲话人 1', '讲话人 1'] if outcome == 'success' else [None, None])
+    assert e.diagnostics['speaker_diarization'] == ('completed' if outcome == 'success' else 'unavailable')
+    assert list(tmp_path.glob('*.wav')) == [original]
+
+
+@pytest.mark.parametrize('duration,remaining', [(1, 0.5), (3601, 100)])
+def test_speaker_work_respects_remaining_budget_and_duration_cap(tmp_path, monkeypatch, duration, remaining):
+    import app.adapters.multi_asr as module
+    from app.schemas import TranscriptSegment
+
+    monkeypatch.setattr(module, 'monotonic', lambda: 0)
+    monkeypatch.setattr(module, '_run_local_worker', lambda *a, **kw: pytest.fail('speaker budget was exceeded'))
+    e = engine(tmp_path, 'faster_whisper', lambda _: pytest.fail('unexpected HTTP'))
+    e.last_duration = duration
+    segments = [TranscriptSegment(start=0, end=1, text='原文')]
+
+    e._label_speakers(tmp_path / 'unused.wav', segments, remaining)
+
+    assert segments[0].speaker is None
+    assert e.diagnostics['speaker_diarization'] == 'budget_exceeded'
+
+
+def test_bad_speaker_output_preserves_existing_voice_metadata(tmp_path, monkeypatch):
+    import app.adapters.multi_asr as module
+    from app.schemas import TranscriptSegment
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(module, 'monotonic', lambda: 0)
+    monkeypatch.setattr(module, '_run_local_worker', lambda *a, **kw: SimpleNamespace(
+        returncode=0, stdout='[[0, 0.5, 0], [0.5, 1, []]]'))
+    e = engine(tmp_path, 'faster_whisper', lambda _: pytest.fail('unexpected HTTP'))
+    e.last_duration = 1
+    segments = [
+        TranscriptSegment(start=0, end=0.5, text='原文一', speaker='主持人', cue_voices=['主持人', '嘉宾']),
+        TranscriptSegment(start=0.5, end=1, text='原文二', cue_voices=['嘉宾']),
+    ]
+
+    e._label_speakers(tmp_path / 'unused.wav', segments, 10)
+
+    assert [s.speaker for s in segments] == ['主持人', None]
+    assert [s.cue_voices for s in segments] == [['主持人', '嘉宾'], ['嘉宾']]
+    assert [s.text for s in segments] == ['原文一', '原文二']
+    assert e.diagnostics['speaker_diarization'] == 'unavailable'

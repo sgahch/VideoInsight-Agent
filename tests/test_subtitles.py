@@ -62,7 +62,20 @@ def test_round_trip_keeps_literal_markup_in_technical_captions(tmp_path, fmt):
     path = tmp_path / "technical.vtt"
     path.write_text("WEBVTT\n\n00:00.000 --> 00:01.234\n<v 讲师>示例 &lt;i&gt; 和 &amp;lt;", encoding="utf-16")
     segments = read_subtitles(path)
+    assert segments[0].speaker == "讲师"
     assert segments[0].text == "讲师: 示例 <i> 和 &lt;"
     out = tmp_path / f"roundtrip.{fmt}"
     out.write_text(render_subtitles(segments, fmt), encoding="utf-8")
     assert read_subtitles(out) == segments
+
+
+@pytest.mark.parametrize("fmt", ["vtt", "srt"])
+def test_two_named_voices_share_one_cue_time(tmp_path, fmt):
+    path = tmp_path / "talk.vtt"
+    path.write_text("WEBVTT\n\n00:01.000 --> 00:08.000\n<v 林澈>你好。</v><v 徐宁>你好！</v>", encoding="utf-8")
+    rows = read_subtitles(path)
+    assert len(rows) == 1 and rows[0].speaker is None
+    assert rows[0].cue_voices == ["林澈", "徐宁"]
+    output = tmp_path / ("copy." + fmt)
+    output.write_text(render_subtitles(rows, fmt), encoding="utf-8")
+    assert read_subtitles(output) == rows

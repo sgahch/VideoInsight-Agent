@@ -4,10 +4,18 @@
   heading.className = 'settings-page-heading';
   const eyebrow = document.createElement('p');
   eyebrow.className = 'queue-eyebrow';
-  eyebrow.textContent = 'WORKSPACE SETTINGS';
+  eyebrow.textContent = '工作台 / 偏好设置';
   const title = document.createElement('h1');
   heading.append(eyebrow, title);
   document.querySelector('.main-canvas').prepend(heading);
+
+  const searchToggle = document.getElementById('toggleTranscriptSearch');
+  const transcriptSearch = document.getElementById('libraryTranscriptSearch');
+  searchToggle.addEventListener('click', () => {
+    transcriptSearch.hidden = !transcriptSearch.hidden;
+    searchToggle.setAttribute('aria-expanded', String(!transcriptSearch.hidden));
+    if (!transcriptSearch.hidden) document.getElementById('libraryTranscriptQuery').focus();
+  });
 
   function setReaderPane(pane) {
     document.body.dataset.readerPane = pane;
@@ -18,8 +26,9 @@
   document.getElementById('readerChatTab').addEventListener('click', () => setReaderPane('chat'));
 
   function syncPanel() {
-    const panel = location.hash.slice(1);
-    const isSettings = panel === 'cookies' || panel === 'settings';
+    const panel = location.hash.slice(1).split('?')[0];
+    const inline = panel === 'comments' || panel === 'account';
+    const isSettings = inline || panel === 'cookies' || panel === 'settings';
     if (isSettings) {
       document.body.dataset.panel = panel;
       title.textContent = '模型设置';
@@ -27,7 +36,7 @@
       delete document.body.dataset.panel;
     }
     if (panel === 'agent') setReaderPane('chat');
-    const panelHref = panel === 'cookies' ? '/#cookies' : '#' + panel;
+    const panelHref = inline ? '/' + panel : panel === 'cookies' ? '/#cookies' : '#' + panel;
     document.querySelectorAll('.sidebar-nav-item').forEach(link => {
       const selected = isSettings ? link.getAttribute('href') === panelHref :
         panel === 'agent' ? link.getAttribute('href') === '#agent' : link.id === 'queueHomeLink';
@@ -35,27 +44,29 @@
       if (selected) link.setAttribute('aria-current', 'page');
       else link.removeAttribute('aria-current');
     });
+    window.WorkspacePanels?.sync(panel);
     if (isSettings) window.scrollTo({top: 0});
   }
+  function syncNavigation() {
+    setReaderPane(location.hash === '#agent' ? 'chat' : 'reading');
+    syncPanel();
+  }
+  window.addEventListener('workspace:navigate', syncNavigation);
   window.addEventListener('hashchange', syncPanel);
-  window.addEventListener('popstate', syncPanel);
-  // Existing queue navigation uses pushState, which does not emit hashchange.
+  window.addEventListener('popstate', syncNavigation);
   document.addEventListener('click', event => {
     const link = event.target.closest('a');
-    if (!link) return;
+    if (!link || event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
     const href = link.getAttribute('href');
-    if (href === '/#cookies' && location.pathname !== '/' && !event.defaultPrevented &&
-        !event.button && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) {
+    if (href === '/#cookies' && location.pathname !== '/' && !event.defaultPrevented) {
       event.preventDefault();
       history.pushState({}, '', href);
       window.dispatchEvent(new Event('hashchange'));
       return;
     }
-    if (href === '#agent') setReaderPane('chat');
-    if (href === '/' || href?.startsWith('/view/')) {
-      // The queue router keeps '/' when already on the home pathname.
-      // Remove a settings hash as part of returning to the home view.
-      if (href === '/' && location.hash) history.pushState({}, '', '/');
+    if (href === '#agent' && !event.defaultPrevented) setReaderPane('chat');
+    if (!event.defaultPrevented && href === '/') {
+      if (location.hash) history.pushState({}, '', '/');
       delete document.body.dataset.panel;
       setReaderPane('reading');
       syncPanel();

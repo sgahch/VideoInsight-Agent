@@ -37,6 +37,7 @@ from app.cookies import (
 )
 from app.errors import ExternalDependencyError, WorkflowError
 from app.media_urls import canonical_media_url, media_hostname, media_platform, resolve_local_douyin_short_url
+from app.task_control import execution_registry, terminate_process_tree
 from app.url_safety import PublicOnlyTransport, UnsafeURL
 from crawler_service.credentials import CredentialError, CredentialStore
 
@@ -148,6 +149,7 @@ class YtDlpDownloader:
             completed = _run_yt_dlp_with_cookie_recovery(
                 lambda: [*cmd_base, *cookie_args, *self._input_args(url, task_dir, None, cookie_args=cookie_args)],
                 refresh_browser=False,
+                task_id=task_id,
             )
         if completed.returncode != 0:
             detail = completed.stderr.strip() or completed.stdout.strip()
@@ -203,6 +205,7 @@ class YtDlpDownloader:
             completed = _run_yt_dlp_with_cookie_recovery(
                 lambda: [*cmd_base, *cookie_args, *self._input_args(url, task_dir, None, cookie_args=cookie_args)],
                 refresh_browser=False,
+                task_id=task_id,
             )
         if completed.returncode != 0:
             detail = completed.stderr.strip() or completed.stdout.strip()
@@ -955,36 +958,47 @@ def _sanitize_temp_environment(environment: dict[str, str]) -> None:
         environment[name] = fallback
 
 
-def _run_yt_dlp(cmd: list[str]) -> subprocess.CompletedProcess[str]:
-    """运行 yt-dlp，忽略失效的系统代理，避免本地代理关闭导致下载失败。
-
-    timeout 是必须的：没有它，一个挂死的 yt-dlp 会永久占住一个线程池工人
-    （后台长任务与所有同步端点共用同一个池），服务会逐渐失去响应。
-    这里刻意让超时直接抛 WorkflowError 而不是返回非 0 码——否则外层
-    cookie 恢复逻辑会把「超时」当成可重试失败，再跑 3 轮。
-    """
+def _run_yt_dlp(cmd: list[str], *, task_id: str | None = None) -> subprocess.CompletedProcess[str]:
+    """运行 yt-dlp，忽略失效的系统代理，并在任务暂停/删除时及时中止子进程树。"""
     environment = os.environ.copy()
     for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
         environment.pop(name, None)
     environment["NO_PROXY"] = "*"
     environment["no_proxy"] = "*"
     _sanitize_temp_environment(environment)
+    if task_id:
+        execution_registry.raise_if_stopped(task_id)
+    process = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=environment,
+        start_new_session=os.name != "nt",
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+    )
+    if task_id:
+        execution_registry.register_process(task_id, process)
     try:
-        return subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            env=environment,
-            timeout=DOWNLOAD_TIMEOUT_SECONDS,
-        )
+        stdout, stderr = process.communicate(timeout=DOWNLOAD_TIMEOUT_SECONDS)
     except subprocess.TimeoutExpired as exc:
+        terminate_process_tree(process)
+        try:
+            process.communicate(timeout=5)
+        except Exception:
+            pass
         raise WorkflowError(
             f"下载超过 {DOWNLOAD_TIMEOUT_SECONDS // 60} 分钟仍未完成，已中止。"
             "请确认网络可达，或改用「上传文件分析」绕开平台下载。"
         ) from exc
+    finally:
+        if task_id:
+            execution_registry.unregister_process(task_id, process)
+    if task_id:
+        execution_registry.raise_if_stopped(task_id)
+    return subprocess.CompletedProcess(cmd, process.returncode, stdout, stderr)
 
 
 def _cookie_args(cookies_file: Path | None, task_dir: Path) -> list[str]:
@@ -1008,7 +1022,7 @@ def _cookie_args(cookies_file: Path | None, task_dir: Path) -> list[str]:
 
 
 def _run_yt_dlp_with_cookie_recovery(
-    cmd: list[str] | Callable[[], list[str]], *, refresh_browser: bool = True,
+    cmd: list[str] | Callable[[], list[str]], *, refresh_browser: bool = True, task_id: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """执行 yt-dlp；失败时重试，遇到 cookies 失效先刷新再重试。
 
@@ -1016,10 +1030,12 @@ def _run_yt_dlp_with_cookie_recovery(
     后者用于每次重试前重新暂存 cookies，使浏览器刷新的 cookies 能生效。
     """
     build = cmd if callable(cmd) else (lambda: cmd)
-    completed = _run_yt_dlp(build())
+    completed = _run_yt_dlp(build(), task_id=task_id) if task_id else _run_yt_dlp(build())
     for attempt in range(DOWNLOAD_RETRY_COUNT):
         if completed.returncode == 0:
             break
+        if task_id:
+            execution_registry.raise_if_stopped(task_id)
 
         # yt-dlp 的 Fresh cookies/403 可能只是抖音临时风控；即使当前
         # 没有可用浏览器，也要继续重试，而不是第一次失败就直接结束任务。
@@ -1033,7 +1049,9 @@ def _run_yt_dlp_with_cookie_recovery(
             0.5 * (attempt + 1),
         )
         sleep(0.5 * (attempt + 1))
-        completed = _run_yt_dlp(build())
+        if task_id:
+            execution_registry.raise_if_stopped(task_id)
+        completed = _run_yt_dlp(build(), task_id=task_id) if task_id else _run_yt_dlp(build())
     return completed
 
 
