@@ -293,3 +293,20 @@ def test_b1_delayed_pause_for_gen0_cannot_pause_resumed_gen1(monkeypatch, tmp_pa
     cur = store.get(t.task_id)
     assert cur is not None and cur.run_generation == 1 and cur.status == TaskStatus.running
     queue.shutdown(wait=True)
+
+
+def test_chat_prompts_do_not_cap_answers_at_300_chars():
+    from app.prompts import build_chat_prompt
+
+    single = build_chat_prompt("请详细总结核心方法", "测试逐字稿")
+    assert "300 字以内" not in single
+    assert "300字" not in single
+
+    proj = build_chat_prompt(
+        "综合梳理所有视频",
+        "<source_transcript index=\"1\" title=\"A\">内容</source_transcript>",
+        metadata={"chat_scope": "project", "video_title": "项目A"},
+    )
+    assert "300 字以内" not in proj
+    assert "不要人为限制字数" in proj
+    assert "[视频 N]" in proj

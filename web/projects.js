@@ -2,9 +2,10 @@
   "use strict";
 
   const QUICK_PROMPTS = [
-    { label: "跨视频综合总结", text: "请综合该项目下所有视频的逐字稿，提炼核心主线与关键结论，并按 [视频 N] 标注出处。" },
-    { label: "观点异同对比", text: "请对比这些视频在核心观点、方法或立场上的共识与分歧，列出各自依据。" },
-    { label: "整理可落地行动清单", text: "请结合所有视频内容，整理一份按优先级排序的可执行步骤或学习清单。" },
+    { label: "深度综合梳理", text: "请基于项目下所有视频的全量逐字稿，做一份结构完整的深度梳理：先交代整体主题分布，再分视频详细拆解核心观点、关键案例、数据与方法论，并用 `[视频 N]` 标注出处。" },
+    { label: "横向对比异同", text: "请横向对比项目内各视频的核心观点、适用场景与方法差异，必要时用 Markdown 表格呈现，并标明出处 `[视频 N]`。" },
+    { label: "提炼实操清单", text: "请把这些视频中可落地的具体做法、步骤、工具与避坑建议整理成一份详尽的执行清单，按主题分组并标注来源 `[视频 N]`。" },
+    { label: "整理考点与问答", text: "请围绕这些视频的核心知识点，提炼高频考点/面试题与完整参考解答，保留关键细节并标注出处 `[视频 N]`。" },
   ];
 
   function mount({ document, fetchJson, streamSse, renderMarkdown, openTask, onProjectChanged, getAllTasks }) {
@@ -112,6 +113,11 @@
       selectedTaskIds = null;
       document.body.dataset.view = "project";
       delete document.body.dataset.panel;
+      // Clear stale active highlight on top nav items (e.g. "模型设置" / "任务工作台").
+      document.querySelectorAll("#appSidebar .sidebar-nav-item.active").forEach((node) => {
+        node.classList.remove("active");
+        node.removeAttribute("aria-current");
+      });
       workspace.hidden = false;
       renderSidebar();
       workspace.replaceChildren(el("p", "project-loading", "正在加载项目空间…"));
@@ -223,13 +229,16 @@
       header.append(left, actions);
       workspace.append(header);
 
-      // Main 2-column grid: left = videos in project + add video picker; right = full-transcript multi-video AI chat
+      // Main 2-column full-height split: Left = Hero AI Chat; Right = Project Videos / Sources
       const grid = el("div", "project-grid");
+      const sourceCharsById = new Map((proj.sources || []).map((s) => [s.task_id, s.chars || 0]));
 
-      // Column 1: Videos
+      // Right Column: Videos / Sources
       const videosCard = el("section", "card-panel project-videos-card");
       const vHead = el("div", "project-card-head");
       vHead.append(el("h2", null, "项目视频"));
+      vHead.append(el("span", "badge badge-muted", `${readyTasks.length} / ${tasks.length} 可问答`));
+      videosCard.append(vHead);
 
       // Add existing task selector
       const allTasks = (getAllTasks ? getAllTasks() : []).filter((t) => t.project_id !== proj.project_id);
@@ -261,9 +270,8 @@
           }
         });
         addWrap.append(picker);
-        vHead.append(addWrap);
+        videosCard.append(addWrap);
       }
-      videosCard.append(vHead);
 
       if (!tasks.length) {
         videosCard.append(el("p", "project-empty-hint", "项目里还没有视频。可从上方下拉添加资料库中的视频，或在视频详情页归类到此项目。"));
@@ -284,13 +292,19 @@
             if (check.checked) selectedTaskIds.add(task.task_id);
             else selectedTaskIds.delete(task.task_id);
           });
+          const mainCol = el("div", "project-task-main");
           const titleBtn = el("button", "project-task-title", task.title || task.media_title || task.request?.label || task.task_id.slice(0, 8));
           titleBtn.type = "button";
           titleBtn.addEventListener("click", () => {
             hideWorkspace();
             openTask(task.task_id);
           });
-          const removeBtn = el("button", "mini-btn", "移出");
+          const chars = sourceCharsById.get(task.task_id);
+          const metaText = ready
+            ? (chars ? `已完成 · ${chars.toLocaleString()} 字` : "已完成")
+            : (task.status === "running" ? "处理中" : task.status === "paused" ? "已暂停" : task.status === "queued" ? "排队中" : "失败");
+          mainCol.append(titleBtn, el("span", "project-task-meta", metaText));
+          const removeBtn = el("button", "mini-btn project-task-remove", "移出");
           removeBtn.type = "button";
           removeBtn.addEventListener("click", async () => {
             await fetchJson(`/tasks/${encodeURIComponent(task.task_id)}/project`, {
@@ -302,16 +316,18 @@
             onProjectChanged?.(true);
             await openProject(proj.project_id);
           });
-          li.append(check, titleBtn, removeBtn);
+          li.append(check, mainCol, removeBtn);
           list.append(li);
         }
         videosCard.append(list);
       }
 
-      // Column 2: Full-Transcript Multi-Video AI Chat
+      // Left Hero Column: Full-Transcript Multi-Video AI Chat
       const chatCard = el("section", "card-panel project-chat-card");
       const cHead = el("div", "project-card-head");
-      cHead.append(el("h2", null, "项目 AI 综合问答（全量逐字稿）"));
+      const cHeadLeft = el("div", "project-chat-head-left");
+      cHeadLeft.append(el("h2", null, "项目 AI 综合问答"), el("span", "badge badge-muted", "全量逐字稿直通"));
+      cHead.append(cHeadLeft);
       const clearBtn = el("button", "mini-btn", "清空对话");
       clearBtn.type = "button";
       clearBtn.disabled = !(proj.messages && proj.messages.length);
@@ -338,14 +354,32 @@
         chatCard.append(el("p", "queue-notice", `当前项目总逐字稿 ${(stats.total_chars || 0).toLocaleString()} 字，已按各视频公平截断至 ${(stats.included_chars || 0).toLocaleString()} 字送入模型。`));
       }
 
+      const buildAssistantBubble = (content) => {
+        const bubble = el("div", "project-msg project-msg-assistant");
+        const body = el("div", "project-msg-body");
+        body.innerHTML = renderMarkdown(content);
+        const copyBtn = el("button", "mini-btn project-msg-copy", "复制");
+        copyBtn.type = "button";
+        copyBtn.addEventListener("click", async () => {
+          try {
+            await navigator.clipboard.writeText(content);
+            window.VideoDialog?.toast("已复制回答内容", { tone: "success", duration: 2000 });
+          } catch {
+            window.VideoDialog?.toast("复制失败，请手动选中复制", { tone: "error" });
+          }
+        });
+        bubble.append(copyBtn, body);
+        return bubble;
+      };
+
       const log = el("div", "project-chat-log");
       log.setAttribute("role", "log");
       log.setAttribute("aria-live", "polite");
       if (!proj.messages || !proj.messages.length) {
         const welcome = el("div", "project-chat-welcome");
         welcome.append(
-          el("strong", null, "直接基于项目内所有视频的全量逐字稿提问"),
-          el("p", null, "无需向量分块，系统会将勾选视频的完整逐字稿直接送入当前模型，适合跨视频总结、对比和追问。"),
+          el("strong", null, "直接基于项目内所有视频的全量逐字稿深度对话"),
+          el("p", null, "系统会将勾选视频的完整逐字稿直接送入当前模型，适合跨视频深度梳理、横向对比、考点提炼与连续追问。"),
         );
         const chips = el("div", "project-quick-chips");
         for (const item of QUICK_PROMPTS) {
@@ -359,10 +393,8 @@
         log.append(welcome);
       } else {
         for (const msg of proj.messages) {
-          const bubble = el("div", "project-msg project-msg-" + msg.role);
-          if (msg.role === "assistant") bubble.innerHTML = renderMarkdown(msg.content);
-          else bubble.textContent = msg.content;
-          log.append(bubble);
+          if (msg.role === "assistant") log.append(buildAssistantBubble(msg.content));
+          else log.append(el("div", "project-msg project-msg-user", msg.content));
         }
       }
       chatCard.append(log);
@@ -371,7 +403,7 @@
       const input = document.createElement("textarea");
       input.className = "form-textarea project-chat-input";
       input.rows = 2;
-      input.placeholder = readyTasks.length ? "针对项目内所有视频提问，例如：综合对比这几个视频的核心观点…（Enter 发送）" : "请先向项目添加至少 1 个已完成分析的视频";
+      input.placeholder = readyTasks.length ? "针对项目内所有视频提问，例如：详细拆解并对比这几个视频的核心观点…（Enter 发送，Shift+Enter 换行）" : "请先向项目添加至少 1 个已完成分析的视频";
       input.disabled = !readyTasks.length;
       const sendBtn = el("button", "btn", "发送");
       sendBtn.type = "submit";
@@ -390,7 +422,7 @@
       form.append(input, sendBtn);
       chatCard.append(form);
 
-      grid.append(videosCard, chatCard);
+      grid.append(chatCard, videosCard);
       workspace.append(grid);
       log.scrollTop = log.scrollHeight;
     }
