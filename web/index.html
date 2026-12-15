@@ -14,6 +14,7 @@
   <link rel="stylesheet" href="/static/projects.css?v=20261215-perf1" />
   <link rel="stylesheet" href="/static/share-card.css?v=20261215-v1" />
   <link rel="stylesheet" href="/static/ui-dialog.css?v=20261215-dlg1" />
+  <link rel="stylesheet" href="/static/mcp-guide.css?v=20261215-mcp1" />
   <link rel="icon" type="image/svg+xml" href="/static/assets/insight.svg" />
   <link rel="stylesheet" href="/static/components.css?v=20261214-ui3" />
 </head>
@@ -27,6 +28,7 @@
 <symbol id="icon-retry" viewBox="0 0 24 24"><path d="M4 10a8 8 0 1 1 2 8M4 4v6h6"/></symbol>
 <symbol id="icon-trash" viewBox="0 0 24 24"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7"/></symbol>
 <symbol id="icon-next" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+<symbol id="icon-plug" viewBox="0 0 24 24"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></symbol>
 
 <!-- Lucide Static 1.91.0, see /static/assets/lucide-LICENSE.txt -->
 <symbol id="vi-panel-left" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2" />
@@ -89,6 +91,9 @@
         </a>
         <a href="#settings" class="sidebar-nav-item">
           <svg class="ui-icon" aria-hidden="true"><use href="#icon-settings"/></svg> 模型设置
+        </a>
+        <a href="#mcp" class="sidebar-nav-item">
+          <svg class="ui-icon" aria-hidden="true"><use href="#icon-plug"/></svg> MCP 接入
         </a>
       </nav>
 
@@ -773,6 +778,8 @@
         </div>
       </section>
 
+      <section id="mcp" aria-label="MCP 与 Agent 接入"></section>
+
       <section id="auth" class="card-panel" hidden>
         <div class="card-header">
           <div class="card-title"><svg class="ui-icon" aria-hidden="true"><use href="#icon-key"/></svg> 访问令牌</div>
@@ -838,10 +845,11 @@
   <script src="/static/study.js?v=20261214-study2"></script>
   <script src="/static/projects.js?v=20261215-mem1"></script>
   <script src="/static/share-card.js?v=20261215-v1"></script>
+  <script src="/static/mcp-guide.js?v=20261215-mcp1"></script>
   <script src="/static/bilibili-batch.js?v=20261203-batch"></script>
-  <script src="/static/app.js?v=20261215-mem1"></script>
+  <script src="/static/app.js?v=20261215-mcp1"></script>
   <script src="/static/workspace-panels.js?v=20261214-ui2"></script>
-  <script src="/static/workspace.js?v=20261213-panels"></script>
+  <script src="/static/workspace.js?v=20261215-mcp1"></script>
   <dialog id="readingDialog" aria-labelledby="toolsTitle">
     <header><h2 id="toolsTitle">阅读工具</h2><button class="mini-btn" type="button" autofocus id="dismissTools">关闭</button></header>
     <div id="readingActions"></div>

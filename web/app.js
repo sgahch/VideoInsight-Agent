@@ -3585,6 +3585,10 @@
       },
       getModeName: (mode) => MODE_TEXT[mode] || "AI 总结",
     });
+    window.VideoMcpGuideInstance = window.VideoMcpGuide?.mount({ fetchJson });
+    if ((location?.hash || "").split("?")[0] === "#mcp") {
+      window.VideoMcpGuideInstance?.onActivate();
+    }
     $("#shareCardBtn")?.addEventListener("click", () => shareCardView?.open());
     $("#taskPauseBtn")?.addEventListener("click", async () => {
       if (!state.currentTaskId) return;

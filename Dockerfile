@@ -14,6 +14,8 @@ COPY app ./app
 COPY crawler_service/__init__.py crawler_service/credentials.py crawler_service/exports.py crawler_service/manual_verification.py ./crawler_service/
 COPY local_helper ./local_helper
 COPY web ./web
+COPY tools/videoinsight_cli.py tools/videoinsight_mcp_stdio.py ./tools/
+COPY skills/videoinsight/SKILL.md ./skills/videoinsight/
 COPY THIRD_PARTY_NOTICES.md ./
 RUN mkdir -p data media && chown -R videoinsight:videoinsight /app
 USER videoinsight

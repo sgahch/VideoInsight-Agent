@@ -21,6 +21,8 @@ from pydantic import BaseModel, Field, UUID4
 from app.cleanup import remove_task_artifacts, run_cleanup
 from app.config import settings
 from app.account_auth import ACCOUNT_OWNER_PREFIX, _check_origin, account_owner, login_required, router as account_router
+from app.api_keys import current_api_key, router as api_keys_router
+from app.mcp_server import create_mcp_router
 from app.comments_api import private_service_params, router as comments_router, service_request
 from app.adapters.asr import format_transcript
 from app.adapters.bilibili import preview_bilibili_batch
@@ -96,6 +98,9 @@ task_queue = TaskQueue(
 
 def _client_id_from_header(x_client_id: str | None = None) -> str | None:
     """从请求头取客户端身份标识，去空白；空串视为未提供。"""
+    key_rec = current_api_key()
+    if key_rec is not None:
+        return key_rec.request_client_id
     if account_owner():
         return account_owner()
     value = (x_client_id or "").strip()
@@ -108,6 +113,9 @@ CLIENT_COOKIE_NAME = "videoinsight_client_id"
 
 
 def _task_owner_from_header(x_client_id: str | None = None) -> str | None:
+    key_rec = current_api_key()
+    if key_rec is not None:
+        return key_rec.task_owner_id
     client_id = _client_id_from_header(x_client_id)
     return admin_task_owner() or client_id
 
@@ -289,6 +297,7 @@ async def persist_client_session(request: Request, call_next):
 # 因此鉴权会先于其他任何处理执行，未授权请求不会走到业务逻辑。
 app.middleware("http")(auth_middleware)
 app.include_router(account_router)
+app.include_router(api_keys_router)
 app.include_router(comments_router)
 app.include_router(helper_router)
 
@@ -511,11 +520,15 @@ def submit_analysis(
     x_client_id: str | None = Header(default=None, description="客户端身份标识（浏览器持久化 UUID）"),
     idempotency_key: Annotated[UUID4 | None, Header()] = None,
 ) -> AnalyzeResponse:
-    if request.client_id and request.client_id.startswith(ACCOUNT_OWNER_PREFIX) and not account_owner():
-        raise HTTPException(403, "任务账号身份不能通过客户端指定。")
-    if account_owner() or not request.client_id:
-        # 允许请求体显式携带，也允许通过 header 传递；取其一
+    if current_api_key() is not None:
+        # Never trust request-body client_id when authenticated by a personal API Key.
         request.client_id = _client_id_from_header(x_client_id)
+    else:
+        if request.client_id and request.client_id.startswith(ACCOUNT_OWNER_PREFIX) and not account_owner():
+            raise HTTPException(403, "任务账号身份不能通过客户端指定。")
+        if account_owner() or not request.client_id:
+            # 允许请求体显式携带，也允许通过 header 传递；取其一
+            request.client_id = _client_id_from_header(x_client_id)
 
     # 分享文案归一化：从“复制打开抖音，看看【...】《...》... https://... lcN:/”中
     # 自动裁剪出干净链接；并自动填充从文案提取的标题/作者作为标签。
@@ -524,7 +537,7 @@ def submit_analysis(
         request.url = parsed.url
         if not request.label and parsed.label:
             request.label = parsed.label
-    if account_owner():
+    if account_owner() or (current_api_key() is not None and not current_api_key().is_admin):
         try:
             request.url = canonical_media_url(request.url)
         except UnsafeURL as exc:
@@ -532,7 +545,7 @@ def submit_analysis(
     from app.adapters.multi_asr import pin_provider
     request = pin_provider(request, settings)
     admin_owner = admin_task_owner()
-    owner_id = admin_owner or request.client_id
+    owner_id = _task_owner_from_header(x_client_id) if current_api_key() is not None else (admin_owner or request.client_id)
     if request.project_id:
         if ProjectStore(task_store.db_path).get(request.project_id, owner_id) is None:
             raise HTTPException(404, "所选项目不存在。")
@@ -1492,4 +1505,7 @@ app.include_router(create_study_router(
 app.include_router(create_projects_router(
     get_store=lambda: task_store, get_settings=lambda: settings,
     owner_id=_task_owner_from_header, client_id=_client_id_from_header,
+))
+app.include_router(create_mcp_router(
+    get_store=lambda: task_store, get_queue=lambda: task_queue,
 ))

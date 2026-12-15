@@ -19,6 +19,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import secrets
 from contextvars import ContextVar
@@ -28,6 +29,12 @@ from fastapi import Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 
 from app.account_auth import ACCOUNT_OWNER_PREFIX, _owner, account_identity, login_required, session_account
+from app.api_keys import (
+    API_KEY_PREFIX,
+    reset_current_api_key,
+    set_current_api_key,
+    verify_api_key,
+)
 from app.config import settings
 
 
@@ -76,6 +83,34 @@ def extract_token(request: Request) -> str | None:
     return cookie_token or None
 
 
+def extract_api_key(request: Request) -> str | None:
+    """提取个人 API Key（`vi_live_...`），支持 Bearer 与 X-API-Key 请求头。"""
+    authorization = request.headers.get("authorization") or ""
+    scheme, _, value = authorization.partition(" ")
+    if scheme.lower() == "bearer":
+        candidate = value.strip()
+        if candidate.startswith(API_KEY_PREFIX):
+            return candidate
+    header_key = (request.headers.get("x-api-key") or "").strip()
+    if header_key.startswith(API_KEY_PREFIX):
+        return header_key
+    return None
+
+
+API_KEY_FORBIDDEN_PATHS = frozenset({
+    "/account", "/cookies", "/api-keys", "/platform-cookies",
+})
+API_KEY_FORBIDDEN_PREFIXES = (
+    "/auth/", "/account/", "/cookies/", "/api-keys/",
+    "/comment-api/login/", "/comment-api/bilibili/login/",
+    "/platform-cookies/",
+)
+
+
+def _is_api_key_forbidden_path(path: str) -> bool:
+    return path in API_KEY_FORBIDDEN_PATHS or path.startswith(API_KEY_FORBIDDEN_PREFIXES)
+
+
 def token_matches(provided: str | None, expected: str) -> bool:
     if not provided:
         return False
@@ -84,24 +119,64 @@ def token_matches(provided: str | None, expected: str) -> bool:
 
 
 async def auth_middleware(request: Request, call_next) -> Response:
-    """未配置任何登录保护时放行，否则验证账号会话或共享令牌。"""
+    """未配置任何登录保护时放行，否则验证账号会话、个人 API Key 或共享令牌。"""
     trusted = {item.strip() for item in settings.auth_trusted_proxy_ips.split(",")}
     forwarded_scheme = request.headers.get("x-forwarded-proto")
     if request.client and request.client.host in trusted and forwarded_scheme in {"http", "https"}:
         request.scope["scheme"] = forwarded_scheme
     expected = settings.auth_token
     account_enabled = login_required()
-    account = session_account(request)
-    if account_enabled and (request.url.path in {"/", "/comments", "/account"} or request.url.path.startswith("/view/")) and not account:
-        return RedirectResponse("/login", status_code=303)
-    if expected is None and not account_enabled:
-        return await call_next(request)
-    if not (is_public_path(request.url.path) or account or (expected is not None and token_matches(extract_token(request), expected))):
-        LOGGER.warning("拒绝未授权请求：%s %s", request.method, request.url.path)
-        return JSONResponse(status_code=401, content={"detail": UNAUTHORIZED_DETAIL})
     path = request.url.path
+    is_mcp_path = path == "/mcp" or path.startswith("/mcp/")
+
+    raw_api_key = extract_api_key(request)
+    api_key_record = None
+    if raw_api_key is not None:
+        api_key_record = await asyncio.to_thread(verify_api_key, raw_api_key)
+        if api_key_record is None:
+            LOGGER.warning("拒绝无效或已吊销的 API Key：%s %s", request.method, path)
+            headers = {"WWW-Authenticate": 'Bearer realm="VideoInsight MCP"'} if is_mcp_path else None
+            return JSONResponse(
+                status_code=401,
+                content={"detail": "未授权：API Key 无效或已吊销。"},
+                headers=headers,
+            )
+        # Interactive account, cookie, QR-login and key-management endpoints read browser
+        # sessions and must never execute under API-key credentials (fixes B2-R2).
+        if _is_api_key_forbidden_path(path):
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "API Key 仅用于 MCP 与任务读取接口，账号、密钥与平台授权请在网页工作台操作。"},
+            )
+
+    # Unified precedence across ALL routes (fixes B2): whenever a valid explicit API Key
+    # is presented, derive ALL identity context strictly from that API Key instead of mixing
+    # with any ambient browser session cookie.
+    if api_key_record is not None:
+        account = api_key_record.to_account()
+    else:
+        account = session_account(request)
+
+    if account_enabled and (path in {"/", "/comments", "/account"} or path.startswith("/view/")) and not account:
+        return RedirectResponse("/login", status_code=303)
+
+    if expected is None and not account_enabled:
+        if api_key_record is None:
+            return await call_next(request)
+        key_token = set_current_api_key(api_key_record)
+        try:
+            return await call_next(request)
+        finally:
+            reset_current_api_key(key_token)
+
+    shared_token_ok = expected is not None and token_matches(extract_token(request), expected)
+    if not (is_public_path(path) or account or api_key_record is not None or shared_token_ok):
+        LOGGER.warning("拒绝未授权请求：%s %s", request.method, path)
+        headers = {"WWW-Authenticate": 'Bearer realm="VideoInsight MCP"'} if is_mcp_path else None
+        return JSONResponse(status_code=401, content={"detail": UNAUTHORIZED_DETAIL}, headers=headers)
+
     admin_only = path.startswith("/cookies/browser/")
-    if account and not account.is_admin and admin_only:
+    if admin_only and ((account and not account.is_admin) or (api_key_record is not None and not api_key_record.is_admin)):
         return JSONResponse(status_code=403, content={"detail": "普通账号请使用页内扫码或导入自己的 Cookies。"})
     # 拒绝携带过期账号身份的请求：同一浏览器切换账号后，旧账号的模型密钥等
     # 本地配置必须失效，不能让新账号继续沿用。处理在请求体解析之前完成。
@@ -117,8 +192,10 @@ async def auth_middleware(request: Request, call_next) -> Response:
     admin_token = _admin_task_owner.set(
         f"{ACCOUNT_OWNER_PREFIX}{account_identity(account)}" if account and account.is_admin else None
     )
+    key_token = set_current_api_key(api_key_record)
     try:
         return await call_next(request)
     finally:
+        reset_current_api_key(key_token)
         _admin_task_owner.reset(admin_token)
         _owner.reset(token)

@@ -28,10 +28,14 @@
   function syncPanel() {
     const panel = location.hash.slice(1).split('?')[0];
     const inline = panel === 'comments' || panel === 'account';
-    const isSettings = inline || panel === 'cookies' || panel === 'settings';
+    const isSettings = inline || panel === 'cookies' || panel === 'settings' || panel === 'mcp';
     if (isSettings) {
       document.body.dataset.panel = panel;
-      title.textContent = '模型设置';
+      title.textContent = panel === 'mcp' ? 'MCP 与 Agent 接入' : '模型设置';
+      const projWs = document.getElementById('projectWorkspace');
+      if (projWs) projWs.hidden = true;
+      if (document.body.dataset.view === 'project') delete document.body.dataset.view;
+      document.querySelectorAll('.project-sidebar-item.active').forEach(el => el.classList?.toggle?.('active', false));
     } else {
       delete document.body.dataset.panel;
     }
@@ -45,6 +49,7 @@
       else link.removeAttribute('aria-current');
     });
     window.WorkspacePanels?.sync(panel);
+    if (panel === 'mcp') window.VideoMcpGuideInstance?.onActivate();
     if (isSettings) window.scrollTo({top: 0});
   }
   function syncNavigation() {

@@ -21,7 +21,8 @@
 | ⚡ | **缓存复用** | 同账号重复分析同一视频时，自动复用已下载音频或已完成逐字稿（ASR/LLM 失败也不重复下载或重复转写） |
 | 📄 | **多引擎转写 + 免费兜底** | 支持硅基流动 SenseVoiceSmall / Qwen3-ASR、Cloudflare、Groq 与离线 `faster-whisper`；云端触发 HTTP 429 限流或超时时自动切换免费本地离线 Whisper（含时间戳） |
 | ⏸️ | **任务暂停与删除** | 排队中 / 处理中的任务支持随时暂停（保留已下载/转写检查点）、一键恢复继续或直接终止删除 |
-| 📁 | **项目分组与全量问答** | 类 ChatGPT Projects 侧边栏分组归类；项目内支持多视频全量逐字稿直接综合分析与多轮流式问答（无需向量分块，超长自动公平截断） |
+| 📁 | **项目分组与全量问答** | 类 ChatGPT Projects 侧边栏分组归类；支持多视频全量逐字稿综合分析、20 条分层上下文记忆与 KV Prompt Cache 复用 |
+| 🔌 | **MCP 与 Agent 接入** | 内置 Streamable HTTP `/mcp` 服务端、个人 API Key 管理、零依赖本地 `stdio` 桥接、长视频 CLI 与跨 Agent `SKILL.md`，让 Codex CLI / Claude Code / Cursor / Antigravity 直接读取视频逐字稿 |
 | 🖼️ | **带水印分享截图** | 详情页一键生成 2× Retina 高清分析长图/精简卡片（超长自动分页），带项目名、网站链接与 `Author: Ynchen` 水印，支持下载 PNG 与复制图片 |
 | 🧠 | **AI 总结** | 结构化摘要；另有 `interview` 模式专门做面经/知识点提取 |
 | 💬 | **观众评论** | 独立评论中心支持分页、回复与导出；未部署服务时可降级为热门样本 |
@@ -112,6 +113,17 @@ python cli.py "https://example.com/video" --mode interview
 
 - 在左侧边栏「项目」新建分组，把同主题视频会话归类到同一项目（删除项目仅解除关联，不删除原视频任务）。
 - 进入项目空间后，可直接勾选项目内已完成的多个视频，发起**基于全量逐字稿的多视频综合分析与多轮流式问答**（无需向量化分块，超长时按各视频长度公平截断并明确提示），对话历史自动持久化。
+- **20 条分层记忆与省 Token 优化**：内置 6 条近期完整对话 + 14 条零额外模型调用的确定性历史摘要（共保留 20 条上下文），并把全量逐字稿固定在请求前缀以最大化命中 DeepSeek / OpenAI / Anthropic 的 KV Prompt Cache。
+
+### MCP 与外部 Agent 接入（Codex / Claude Code / Cursor / Antigravity）
+
+- 在工作台左侧点击 **「MCP 接入」** 即可一键生成个人专属 `vi_live_...` API Key（面向所有注册用户开放，哈希落盘，按账号严格隔离）、一键测试 `/mcp` 连通性并直接复制自动填充好的客户端配置模板。
+- **核心架构**：同一套任务与转写引擎同时提供 **Streamable HTTP MCP（`/mcp`）**、**零依赖本地 `stdio` 桥接（`tools/videoinsight_mcp_stdio.py`）** 与 **长视频 CLI + 跨 Agent Skill（`tools/videoinsight_cli.py` + `skills/videoinsight/SKILL.md`）**。
+- **4 个高信噪比工具**：
+  - `videoinsight_transcribe_video`：仅转写模式（不消耗服务端 LLM，不抓评论），命中本账号缓存时毫秒级直返，长视频自动转异步返回 `task_id`。
+  - `videoinsight_get_task`：轮询任务进度、HMAC 签名游标无损分页，支持 `text / segments / srt / vtt` 与 `[start_seconds, end_seconds]` 时间段切片。
+  - `videoinsight_search_transcript`：在长视频逐字稿中检索关键词并返回带真实时间戳的上下文摘录，避免撑爆宿主 Agent 上下文。
+  - `videoinsight_list_tasks`：列出当前账号最近的视频任务。
 
 ### 分享分析截图
 
