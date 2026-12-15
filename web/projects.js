@@ -326,7 +326,11 @@
       const chatCard = el("section", "card-panel project-chat-card");
       const cHead = el("div", "project-card-head");
       const cHeadLeft = el("div", "project-chat-head-left");
-      cHeadLeft.append(el("h2", null, "项目 AI 综合问答"), el("span", "badge badge-muted", "全量逐字稿直通"));
+      const initialMemCount = Math.min(20, (proj.messages || []).length);
+      const memPill = el("span", "badge badge-muted", `记忆 ${initialMemCount}/20`);
+      memPill.id = "projectMemoryPill";
+      memPill.title = "保留最近 20 条上下文记忆（近 6 条原文 + 较早 14 条零成本结构化摘要 + 固定逐字稿前缀缓存）";
+      cHeadLeft.append(el("h2", null, "项目 AI 综合问答"), el("span", "badge badge-muted", "全量逐字稿直通"), memPill);
       cHead.append(cHeadLeft);
       const clearBtn = el("button", "mini-btn", "清空对话");
       clearBtn.type = "button";
@@ -521,6 +525,22 @@
           activeDetail.messages = [...(activeDetail.messages || []), { role: "user", content: question }, { role: "assistant", content: answer }];
           const clearBtn = workspace.querySelector(".project-chat-card .project-card-head button");
           if (clearBtn) clearBtn.disabled = false;
+        }
+        const memPill = document.getElementById("projectMemoryPill");
+        if (memPill && doneData?.diagnostics) {
+          const mem = doneData.diagnostics.memory;
+          const usage = doneData.diagnostics.usage;
+          const parts = [];
+          const usedCount = mem ? mem.window_messages : Math.min(20, (activeDetail.messages || []).length);
+          const limitCount = mem ? mem.window_limit : 20;
+          parts.push(`记忆 ${usedCount}/${limitCount}`);
+          if (mem && mem.compression_ratio > 0) {
+            parts.push(`历史压缩 ${Math.round(mem.compression_ratio * 100)}%`);
+          }
+          if (usage && typeof usage.cache_hit_ratio === "number") {
+            parts.push(`缓存命中 ${Math.round(usage.cache_hit_ratio * 100)}%`);
+          }
+          memPill.textContent = parts.join(" · ");
         }
       } catch (error) {
         cancelScheduled();

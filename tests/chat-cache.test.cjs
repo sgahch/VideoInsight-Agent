@@ -50,5 +50,7 @@ test("cache and model context are bounded", () => {
   }));
   context.saveChatMessages("a", messages);
   assert.equal(context.loadChatMessages("a").length, 40);
-  assert.equal(context.chatHistory(context.loadChatMessages("a")).length, 6);
+  const sent = context.chatHistory(context.loadChatMessages("a"));
+  assert.equal(sent.length, 20);
+  assert.ok(sent.reduce((s, m) => s + m.content.length, 0) <= 60000);
 });

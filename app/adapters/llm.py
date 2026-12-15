@@ -216,6 +216,34 @@ AI 产品经理岗位 [示例]
     ) -> Iterator[str]:
         yield self.chat(question, transcript, metadata=metadata, history=history)
 
+    def chat_with_messages(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        system_prompt: str = SYSTEM_PROMPT,
+        metadata: dict[str, Any] | None = None,
+        cache_prefix_index: int | None = None,
+    ) -> str:
+        del system_prompt, cache_prefix_index
+        source = messages[0]["content"] if messages else ""
+        question = messages[-1]["content"] if messages else ""
+        history_turns = messages[2:-1] if len(messages) > 3 else []
+        return self.chat(question, source, metadata=metadata, history=history_turns)
+
+    def chat_with_messages_stream(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        system_prompt: str = SYSTEM_PROMPT,
+        metadata: dict[str, Any] | None = None,
+        cache_prefix_index: int | None = None,
+    ) -> Iterator[str]:
+        del system_prompt, cache_prefix_index
+        source = messages[0]["content"] if messages else ""
+        question = messages[-1]["content"] if messages else ""
+        history_turns = messages[2:-1] if len(messages) > 3 else []
+        yield from self.chat_stream(question, source, metadata=metadata, history=history_turns)
+
 
 class OpenAICompatibleAnalyzer:
     """OpenAI 兼容 Chat Completions 分析器。
@@ -249,13 +277,58 @@ class OpenAICompatibleAnalyzer:
         candidates = [data.get("usage")]
         for field in ("response", "message"):
             nested = data.get(field)
-            if isinstance(nested, dict): candidates.append(nested.get("usage"))
-        allowed = {"input_tokens", "output_tokens", "prompt_tokens", "completion_tokens", "total_tokens",
-                   "cache_read_input_tokens", "cache_creation_input_tokens"}
+            if isinstance(nested, dict):
+                candidates.append(nested.get("usage"))
+        allowed = {
+            "input_tokens", "output_tokens", "prompt_tokens", "completion_tokens", "total_tokens",
+            "cache_read_input_tokens", "cache_creation_input_tokens",
+        }
+        protocol = self._protocol()
         for usage in candidates:
-            if not isinstance(usage, dict): continue
-            clean = {k:v for k,v in usage.items() if k in allowed and type(v) is int and v>=0}
-            if clean: self.last_usage = {**(self.last_usage or {}), "source":"provider_reported", **clean}
+            if not isinstance(usage, dict):
+                continue
+            clean: dict[str, Any] = {
+                k: v for k, v in usage.items()
+                if k in allowed and type(v) is int and v >= 0
+            }
+            # DeepSeek Chat Completions reports prompt_cache_hit_tokens
+            if "cache_read_input_tokens" not in clean:
+                ds_hit = usage.get("prompt_cache_hit_tokens")
+                if type(ds_hit) is int and ds_hit >= 0:
+                    clean["cache_read_input_tokens"] = ds_hit
+            # OpenAI Chat Completions (prompt_tokens_details.cached_tokens) & Responses (input_tokens_details.cached_tokens)
+            if "cache_read_input_tokens" not in clean:
+                for detail_key in ("prompt_tokens_details", "input_tokens_details"):
+                    details = usage.get(detail_key)
+                    if isinstance(details, dict):
+                        cached = details.get("cached_tokens")
+                        if type(cached) is int and cached >= 0:
+                            clean["cache_read_input_tokens"] = cached
+                            break
+            if not clean:
+                continue
+            merged = {**(self.last_usage or {}), "source": "provider_reported", **clean}
+            # Compute normalized prompt_tokens & cache_hit_ratio without faking 0% when cache data is absent.
+            cache_read = merged.get("cache_read_input_tokens")
+            if protocol == PROTOCOL_MESSAGES:
+                base_in = merged.get("input_tokens")
+                if type(base_in) is int:
+                    total_in = (
+                        base_in
+                        + int(merged.get("cache_creation_input_tokens") or 0)
+                        + int(cache_read or 0)
+                    )
+                    merged["prompt_tokens"] = total_in
+            elif "prompt_tokens" not in merged and type(merged.get("input_tokens")) is int:
+                merged["prompt_tokens"] = merged["input_tokens"]
+            if "completion_tokens" not in merged and type(merged.get("output_tokens")) is int:
+                merged["completion_tokens"] = merged["output_tokens"]
+            elif "output_tokens" in clean and protocol in (PROTOCOL_MESSAGES, PROTOCOL_RESPONSES):
+                merged["completion_tokens"] = clean["output_tokens"]
+            total_prompt = merged.get("prompt_tokens")
+            if type(cache_read) is int and type(total_prompt) is int and total_prompt > 0:
+                merged["cache_hit_ratio"] = round(min(1.0, cache_read / total_prompt), 4)
+            self.last_usage = merged
 
     def _candidates(self) -> list[str]:
         base = self._base_url()
@@ -335,24 +408,78 @@ class OpenAICompatibleAnalyzer:
     ) -> Iterator[str]:
         yield from self._complete_stream(build_chat_prompt(question, transcript, metadata=metadata, history=history))
 
+    def chat_with_messages(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        system_prompt: str = SYSTEM_PROMPT,
+        metadata: dict[str, Any] | None = None,
+        cache_prefix_index: int | None = None,
+    ) -> str:
+        del metadata
+        return self._complete(
+            "", messages=messages, system_prompt=system_prompt, cache_prefix_index=cache_prefix_index,
+        )
+
+    def chat_with_messages_stream(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        system_prompt: str = SYSTEM_PROMPT,
+        metadata: dict[str, Any] | None = None,
+        cache_prefix_index: int | None = None,
+    ) -> Iterator[str]:
+        del metadata
+        yield from self._complete_stream(
+            "", messages=messages, system_prompt=system_prompt, cache_prefix_index=cache_prefix_index,
+        )
+
     def complete_study(self, prompt: str) -> str:
         return self._complete(prompt)
 
-    def _complete_stream(self, prompt: str) -> Iterator[str]:
+    def _complete_stream(
+        self,
+        prompt: str,
+        *,
+        messages: list[dict[str, str]] | None = None,
+        system_prompt: str = SYSTEM_PROMPT,
+        cache_prefix_index: int | None = None,
+    ) -> Iterator[str]:
         api_key = self._api_key_override or self._api_key()
         candidates = self._candidates()
         if not candidates:
             raise WorkflowError("未配置 API Base URL，请填写类似 https://api.example.com/v1 的地址。")
         for index, base in enumerate(candidates):
             try:
-                yield from self._request_stream(base + self._endpoint_path(), api_key, prompt)
+                yield from self._request_stream(
+                    base + self._endpoint_path(), api_key, prompt,
+                    messages=messages, system_prompt=system_prompt, cache_prefix_index=cache_prefix_index,
+                )
                 return
             except _RetryableEndpointError as exc:
                 if index == len(candidates) - 1:
                     raise WorkflowError("LLM 接口未返回有效数据，请检查 API Base URL 与协议配置。") from exc
 
-    def _request_stream(self, url: str, api_key: str, prompt: str) -> Iterator[str]:
-        payload = self._build_payload(prompt, None)
+    def _request_stream(
+        self,
+        url: str,
+        api_key: str,
+        prompt: str,
+        *,
+        messages: list[dict[str, str]] | None = None,
+        system_prompt: str = SYSTEM_PROMPT,
+        cache_prefix_index: int | None = None,
+    ) -> Iterator[str]:
+        explicit_anthropic_cache = (
+            self._protocol() == PROTOCOL_MESSAGES
+            and urlsplit(url).hostname == "api.anthropic.com"
+        )
+        payload = self._build_payload(
+            prompt, None,
+            messages=messages,
+            system_prompt=system_prompt,
+            cache_prefix_index=cache_prefix_index if explicit_anthropic_cache else None,
+        )
         payload["stream"] = True
         protocol = self._protocol()
         self.last_usage = None
@@ -456,6 +583,9 @@ class OpenAICompatibleAnalyzer:
     def _complete(
         self, prompt: str, *, max_tokens: int | None = None, timeout: float = 120,
         for_probe: bool = False,
+        messages: list[dict[str, str]] | None = None,
+        system_prompt: str = SYSTEM_PROMPT,
+        cache_prefix_index: int | None = None,
     ) -> str:
         api_key = self._api_key_override or self._api_key()
         candidates = self._candidates()
@@ -469,6 +599,9 @@ class OpenAICompatibleAnalyzer:
                 return self._request(
                     url, api_key, prompt, max_tokens=max_tokens, timeout=timeout,
                     for_probe=for_probe,
+                    messages=messages,
+                    system_prompt=system_prompt,
+                    cache_prefix_index=cache_prefix_index,
                 )
             except _RetryableEndpointError as exc:
                 last_retryable = str(exc)
@@ -487,8 +620,21 @@ class OpenAICompatibleAnalyzer:
         max_tokens: int | None,
         timeout: float,
         for_probe: bool = False,
+        messages: list[dict[str, str]] | None = None,
+        system_prompt: str = SYSTEM_PROMPT,
+        cache_prefix_index: int | None = None,
     ) -> str:
-        payload = self._build_payload(prompt, max_tokens, for_probe=for_probe)
+        explicit_anthropic_cache = (
+            self._protocol() == PROTOCOL_MESSAGES
+            and urlsplit(url).hostname == "api.anthropic.com"
+        )
+        self.last_usage = None
+        payload = self._build_payload(
+            prompt, max_tokens, for_probe=for_probe,
+            messages=messages,
+            system_prompt=system_prompt,
+            cache_prefix_index=cache_prefix_index if explicit_anthropic_cache else None,
+        )
         redactor = self._redactor(api_key)
         try:
             if self._public_url_required:
@@ -568,6 +714,9 @@ class OpenAICompatibleAnalyzer:
 
     def _build_payload(
         self, prompt: str, max_tokens: int | None, *, for_probe: bool = False,
+        messages: list[dict[str, str]] | None = None,
+        system_prompt: str = SYSTEM_PROMPT,
+        cache_prefix_index: int | None = None,
     ) -> dict[str, Any]:
         protocol = self._protocol()
         model = self._model()
@@ -577,12 +726,17 @@ class OpenAICompatibleAnalyzer:
                 "DeepSeek 模型名称需要填写 API 模型 ID，例如 deepseek-flash "
                 "或 deepseek-v4-flash，不能填写 DeepSeek V4 Flash 这样的显示名称。"
             )
+        turn_messages = (
+            [{"role": m["role"], "content": m["content"]} for m in messages if m.get("role") in ("user", "assistant")]
+            if messages is not None
+            else [{"role": "user", "content": prompt}]
+        )
         if protocol == PROTOCOL_RESPONSES:
             payload: dict[str, Any] = {
                 "model": model,
                 "input": [
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": prompt},
+                    {"role": "system", "content": system_prompt},
+                    *turn_messages,
                 ],
             }
             # Responses API 用 max_output_tokens；不传 temperature（GPT-5/Claude 系常拒绝）
@@ -592,17 +746,30 @@ class OpenAICompatibleAnalyzer:
                 payload["reasoning"] = {"effort": "none"}
             return payload
         if protocol == PROTOCOL_MESSAGES:
+            anthropic_msgs: list[dict[str, Any]] = []
+            for idx, msg in enumerate(turn_messages):
+                if cache_prefix_index is not None and idx == cache_prefix_index:
+                    anthropic_msgs.append({
+                        "role": msg["role"],
+                        "content": [{
+                            "type": "text",
+                            "text": msg["content"],
+                            "cache_control": {"type": "ephemeral"},
+                        }],
+                    })
+                else:
+                    anthropic_msgs.append(msg)
             return {
                 "model": model,
-                "system": SYSTEM_PROMPT,
-                "messages": [{"role": "user", "content": prompt}],
+                "system": system_prompt,
+                "messages": anthropic_msgs,
                 "max_tokens": max_tokens or 4096,
             }
         payload = {
             "model": model,
             "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": prompt},
+                {"role": "system", "content": system_prompt},
+                *turn_messages,
             ],
             "temperature": 0.2,
         }

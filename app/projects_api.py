@@ -10,9 +10,15 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.adapters.llm import MockLlmAnalyzer, OpenAICompatibleAnalyzer
+from app.chat_memory import (
+    MEMORY_MAX_TURNS,
+    PROJECT_TRANSCRIPT_BUDGET_CHARS,
+    build_memory_messages,
+)
 from app.errors import VideoInsightError
 from app.llm_settings import LlmSettingsStore, analyzer_for
-from app.project_store import PROJECT_CONTEXT_MAX_CHARS, ProjectStore, build_project_context
+from app.project_store import ProjectStore, build_project_context
+from app.prompts import PROJECT_SYSTEM_PROMPT, build_static_source_block
 from app.schemas import ChatMessage
 from app.streaming import STREAM_HEADERS, encode_event
 
@@ -106,7 +112,7 @@ def create_projects_router(
             raise HTTPException(404, "项目不存在。")
         summaries = get_store().list_summaries(limit=100, client_id=owner, project_id=project_id)
         ready_tasks = ps.project_tasks_for_chat(project_id, owner)
-        _, sources, diag = build_project_context(ready_tasks, max_chars=PROJECT_CONTEXT_MAX_CHARS)
+        _, sources, diag = build_project_context(ready_tasks, max_chars=PROJECT_TRANSCRIPT_BUDGET_CHARS)
         return {
             **project,
             "tasks": [s.model_dump(mode="json") for s in summaries],
@@ -162,32 +168,20 @@ def create_projects_router(
             raise HTTPException(422, str(exc)) from None
         except PermissionError as exc:
             raise HTTPException(403, str(exc)) from None
-        raw_history = (
-            [m.model_dump() for m in body.history]
-            if body.history is not None
-            else [{"role": m["role"], "content": m["content"]} for m in ps.list_messages(project_id, owner, limit=24)]
-        )
-        # Hard-bound history budget (keep most recent turns) so total prompt never exceeds PROJECT_CONTEXT_MAX_CHARS.
-        max_history_chars = 24_000
-        persisted_history: list[dict] = []
-        history_chars = 0
-        for item in reversed(raw_history):
-            content = str(item.get("content", ""))
-            if not content:
-                continue
-            remaining_hist = max_history_chars - history_chars
-            if remaining_hist <= 0:
-                break
-            if len(content) > remaining_hist:
-                content = content[-remaining_hist:]
-            persisted_history.append({"role": item["role"], "content": content})
-            history_chars += len(content)
-        persisted_history.reverse()
-        overhead_chars = history_chars + len(question) + 6_000
-        effective_budget = max(4_000, PROJECT_CONTEXT_MAX_CHARS - overhead_chars)
-        context_text, sources, diagnostics = build_project_context(tasks, max_chars=effective_budget)
+        # Fixed transcript budget keeps the static source prefix byte-identical across turns for KV Prompt Caching.
+        context_text, sources, diagnostics = build_project_context(tasks, max_chars=PROJECT_TRANSCRIPT_BUDGET_CHARS)
         if not context_text.strip():
             raise HTTPException(422, "该项目下还没有已完成且包含逐字稿的视频，请先添加已完成视频。")
+        # Prefer server-persisted SQLite history (latest 20 messages); fall back to body.history only if explicitly sent.
+        db_history = [
+            {"role": m["role"], "content": m["content"]}
+            for m in ps.list_messages(project_id, owner, limit=MEMORY_MAX_TURNS * 2)
+        ]
+        raw_history = (
+            [m.model_dump() for m in body.history]
+            if (body.history is not None and not db_history)
+            else db_history
+        )
         llm = resolve_llm(body, x_client_id, tasks)
         metadata = {
             "chat_scope": "project",
@@ -196,17 +190,30 @@ def create_projects_router(
             "platform": "项目空间",
             "duration": f"全量逐字稿 {diagnostics['included_chars']} 字",
         }
+        static_source_block = build_static_source_block(context_text, metadata, is_project=True)
         prompt_question = _build_project_prompt_question(project["name"], question, diagnostics["video_count"])
-        return ps, owner, project, llm, question, prompt_question, context_text, metadata, persisted_history, sources, diagnostics
+        model_messages, memory_diag = build_memory_messages(
+            system_prompt=PROJECT_SYSTEM_PROMPT,
+            static_source_block=static_source_block,
+            question=prompt_question,
+            history=raw_history,
+        )
+        diagnostics = {**diagnostics, "memory": memory_diag}
+        return ps, owner, project, llm, question, model_messages, metadata, sources, diagnostics
 
     @router.post("/projects/{project_id}/chat")
     def chat_with_project(project_id: str, body: ProjectChatInput, x_client_id: str | None = Header(default=None)):
-        ps, owner, project, llm, raw_q, prompt_q, context, metadata, history, sources, diag = prepare_chat(
+        ps, owner, project, llm, raw_q, model_messages, metadata, sources, diag = prepare_chat(
             project_id, body, x_client_id,
         )
         started = perf_counter()
         try:
-            answer = llm.chat(prompt_q, context, metadata=metadata, history=history)
+            answer = llm.chat_with_messages(
+                model_messages,
+                system_prompt=PROJECT_SYSTEM_PROMPT,
+                metadata=metadata,
+                cache_prefix_index=0,
+            )
         except VideoInsightError as exc:
             raise HTTPException(502, f"项目 AI 问答失败：{exc}") from None
         persisted = ps.append_turn(
@@ -215,12 +222,17 @@ def create_projects_router(
         return {
             "answer": answer,
             "sources": sources,
-            "diagnostics": {**diag, "answer_seconds": round(perf_counter() - started, 4), "persisted": persisted},
+            "diagnostics": {
+                **diag,
+                "answer_seconds": round(perf_counter() - started, 4),
+                "persisted": persisted,
+                "usage": getattr(llm, "last_usage", None),
+            },
         }
 
     @router.post("/projects/{project_id}/chat/stream")
     def stream_project_chat(project_id: str, body: ProjectChatInput, x_client_id: str | None = Header(default=None)):
-        ps, owner, project, llm, raw_q, prompt_q, context, metadata, history, sources, diag = prepare_chat(
+        ps, owner, project, llm, raw_q, model_messages, metadata, sources, diag = prepare_chat(
             project_id, body, x_client_id,
         )
 
@@ -229,7 +241,12 @@ def create_projects_router(
             pieces: list[str] = []
             try:
                 yield encode_event("meta", {"sources": sources, "diagnostics": diag})
-                for chunk in llm.chat_stream(prompt_q, context, metadata=metadata, history=history):
+                for chunk in llm.chat_with_messages_stream(
+                    model_messages,
+                    system_prompt=PROJECT_SYSTEM_PROMPT,
+                    metadata=metadata,
+                    cache_prefix_index=0,
+                ):
                     if chunk:
                         pieces.append(chunk)
                         yield encode_event("delta", {"text": chunk})
@@ -239,7 +256,12 @@ def create_projects_router(
                 )
                 yield encode_event("done", {
                     "sources": sources,
-                    "diagnostics": {**diag, "answer_seconds": round(perf_counter() - started, 4), "persisted": persisted},
+                    "diagnostics": {
+                        **diag,
+                        "answer_seconds": round(perf_counter() - started, 4),
+                        "persisted": persisted,
+                        "usage": getattr(llm, "last_usage", None),
+                    },
                 })
             except VideoInsightError as exc:
                 yield encode_event("error", {"detail": f"项目 AI 问答失败：{exc}"})

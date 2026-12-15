@@ -393,15 +393,40 @@
   }
 
   function chatHistory(messages) {
+    // Collect up to the latest 10 completed (user, assistant) turns (20 messages).
+    // Apply per-turn soft pre-caps when payload would exceed 60,000 chars so all 10 turns reach the backend compressor.
+    const pairs = [];
+    let i = messages.length - 1;
+    while (i >= 1 && pairs.length < 10) {
+      const second = messages[i];
+      const first = messages[i - 1];
+      if (first?.role === "user" && second?.role === "assistant" && second.complete) {
+        pairs.unshift([
+          { role: first.role, content: String(first.content || "") },
+          { role: second.role, content: String(second.content || "") },
+        ]);
+        i -= 2;
+      } else {
+        i -= 1;
+      }
+    }
+    const rawTotal = pairs.reduce((sum, [u, a]) => sum + u.content.length + a.content.length, 0);
+    if (rawTotal <= 60000) {
+      return pairs.flat();
+    }
+    // Keep full text on the latest turn (up to 12,000 chars), trim older turns proportionally to stay <= 60,000 chars.
+    const count = pairs.length;
+    const perOlder = Math.max(800, Math.floor(42000 / Math.max(1, count - 1)));
     const history = [];
-    let size = 0;
-    for (let i = messages.length - 2; i >= 0; i -= 2) {
-      const pair = messages.slice(i, i + 2);
-      if (pair[0].role !== "user" || pair[1].role !== "assistant" || !pair[1].complete) continue;
-      const length = pair[0].content.length + pair[1].content.length;
-      if (size + length > 60000) break;
-      size += length;
-      history.unshift(...pair.map(({ role, content }) => ({ role, content })));
+    for (let idx = 0; idx < count; idx++) {
+      const [u, a] = pairs[idx];
+      const isLatest = idx === count - 1;
+      const uCap = isLatest ? 4000 : Math.min(1200, Math.floor(perOlder * 0.35));
+      const aCap = isLatest ? 12000 : Math.max(400, perOlder - uCap);
+      history.push(
+        { role: u.role, content: u.content.length > uCap ? u.content.slice(0, uCap) : u.content },
+        { role: a.role, content: a.content.length > aCap ? a.content.slice(0, aCap) : a.content },
+      );
     }
     return history;
   }

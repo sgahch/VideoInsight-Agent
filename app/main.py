@@ -1074,19 +1074,63 @@ def chat_with_task(
     优先使用请求中携带的用户自备模型配置（llm_api_key 等）；
     未提供时回退到服务器 Settings 配置（真实或 Mock）。
     """
+    from app.chat_memory import SINGLE_VIDEO_FULL_TRANSCRIPT_BUDGET_CHARS, build_memory_messages
+    from app.prompts import SINGLE_VIDEO_CHAT_SYSTEM_PROMPT, build_static_source_block
+
     llm, question, transcript, metadata, evidence = _prepare_task_chat(task_id, request, x_client_id)
     started = perf_counter()
+    memory_diag = None
+    transcript_diag: dict[str, object] = {}
     try:
-        answer = evidence['direct_answer'] if evidence and evidence['direct_answer'] is not None else llm.chat(
-            question, transcript, metadata=metadata,
-            history=evidence['history'] if evidence else [m.model_dump() for m in request.history])
+        if evidence:
+            answer = (
+                evidence["direct_answer"]
+                if evidence["direct_answer"] is not None
+                else llm.chat(question, transcript, metadata=metadata, history=evidence["history"])
+            )
+        else:
+            total_chars = len(transcript)
+            truncated_transcript = total_chars > SINGLE_VIDEO_FULL_TRANSCRIPT_BUDGET_CHARS
+            if truncated_transcript:
+                bounded_transcript = (
+                    transcript[:SINGLE_VIDEO_FULL_TRANSCRIPT_BUDGET_CHARS]
+                    + f"\n\n[...该视频后续转写稿因上下文预算已截断，当前仅包含前 {SINGLE_VIDEO_FULL_TRANSCRIPT_BUDGET_CHARS} / {total_chars} 字...]"
+                )
+            else:
+                bounded_transcript = transcript
+            transcript_diag = {
+                "transcript_truncated": truncated_transcript,
+                "transcript_included_chars": min(total_chars, SINGLE_VIDEO_FULL_TRANSCRIPT_BUDGET_CHARS),
+                "transcript_total_chars": total_chars,
+            }
+            static_block = build_static_source_block(bounded_transcript, metadata, is_project=False)
+            model_messages, memory_diag = build_memory_messages(
+                system_prompt=SINGLE_VIDEO_CHAT_SYSTEM_PROMPT,
+                static_source_block=static_block,
+                question=question,
+                history=[m.model_dump() for m in request.history],
+            )
+            answer = llm.chat_with_messages(
+                model_messages,
+                system_prompt=SINGLE_VIDEO_CHAT_SYSTEM_PROMPT,
+                metadata=metadata,
+                cache_prefix_index=0,
+            )
     except VideoInsightError as exc:
         raise HTTPException(status_code=502, detail=f"AI 对话失败：{exc}") from exc
     if evidence:
         diagnostics = {**evidence['diagnostics'], **citation_diagnostics(answer,evidence['sources']),
                        'answer_seconds':round(perf_counter()-started,6), 'usage':getattr(llm,'last_usage',None)}
         return ChatResponse(answer=answer,sources=evidence['sources'],diagnostics=diagnostics)
-    return ChatResponse(answer=answer)
+    return ChatResponse(
+        answer=answer,
+        diagnostics={
+            **transcript_diag,
+            "memory": memory_diag,
+            "answer_seconds": round(perf_counter() - started, 6),
+            "usage": getattr(llm, "last_usage", None),
+        },
+    )
 
 
 def _prepare_task_chat(task_id: str, request: ChatRequest, x_client_id: str | None):
@@ -1140,7 +1184,35 @@ def stream_task_chat(
     request: ChatRequest,
     x_client_id: str | None = Header(default=None),
 ) -> StreamingResponse:
+    from app.chat_memory import SINGLE_VIDEO_FULL_TRANSCRIPT_BUDGET_CHARS, build_memory_messages
+    from app.prompts import SINGLE_VIDEO_CHAT_SYSTEM_PROMPT, build_static_source_block
+
     llm, question, transcript, metadata, evidence = _prepare_task_chat(task_id, request, x_client_id)
+    model_messages = None
+    memory_diag = None
+    transcript_diag: dict[str, object] = {}
+    if not evidence:
+        total_chars = len(transcript)
+        truncated_transcript = total_chars > SINGLE_VIDEO_FULL_TRANSCRIPT_BUDGET_CHARS
+        if truncated_transcript:
+            bounded_transcript = (
+                transcript[:SINGLE_VIDEO_FULL_TRANSCRIPT_BUDGET_CHARS]
+                + f"\n\n[...该视频后续转写稿因上下文预算已截断，当前仅包含前 {SINGLE_VIDEO_FULL_TRANSCRIPT_BUDGET_CHARS} / {total_chars} 字...]"
+            )
+        else:
+            bounded_transcript = transcript
+        transcript_diag = {
+            "transcript_truncated": truncated_transcript,
+            "transcript_included_chars": min(total_chars, SINGLE_VIDEO_FULL_TRANSCRIPT_BUDGET_CHARS),
+            "transcript_total_chars": total_chars,
+        }
+        static_block = build_static_source_block(bounded_transcript, metadata, is_project=False)
+        model_messages, memory_diag = build_memory_messages(
+            system_prompt=SINGLE_VIDEO_CHAT_SYSTEM_PROMPT,
+            static_source_block=static_block,
+            question=question,
+            history=[m.model_dump() for m in request.history],
+        )
 
     def events():
         started = perf_counter()
@@ -1149,8 +1221,19 @@ def stream_task_chat(
         try:
             if evidence:
                 yield encode_event('sources',{'sources':evidence['sources'],'diagnostics':evidence['diagnostics']})
-            output = [evidence['direct_answer']] if evidence and evidence['direct_answer'] is not None else llm.chat_stream(
-                question, transcript, metadata=metadata, history=evidence['history'] if evidence else [m.model_dump() for m in request.history])
+            if evidence:
+                output = (
+                    [evidence['direct_answer']]
+                    if evidence['direct_answer'] is not None
+                    else llm.chat_stream(question, transcript, metadata=metadata, history=evidence['history'])
+                )
+            else:
+                output = llm.chat_with_messages_stream(
+                    model_messages,
+                    system_prompt=SINGLE_VIDEO_CHAT_SYSTEM_PROMPT,
+                    metadata=metadata,
+                    cache_prefix_index=0,
+                )
             for text in output:
                 if first_content is None and text:
                     first_content = round(perf_counter()-started,6)
@@ -1162,7 +1245,15 @@ def stream_task_chat(
                     'usage':getattr(llm,'last_usage',None)}
                 yield encode_event('done',{'diagnostics':diagnostics})
             else:
-                yield encode_event("done", {})
+                yield encode_event("done", {
+                    "diagnostics": {
+                        **transcript_diag,
+                        "memory": memory_diag,
+                        "first_content_seconds": first_content,
+                        "answer_seconds": round(perf_counter() - started, 6),
+                        "usage": getattr(llm, "last_usage", None),
+                    },
+                })
         except VideoInsightError as exc:
             yield encode_event("error", {"detail": f"AI 对话失败：{exc}"})
         except Exception:

@@ -227,7 +227,7 @@ class ProjectStore:
               AND {t_clause}
               AND t.status = 'succeeded'
               AND t.result_json IS NOT NULL
-            ORDER BY t.created_at ASC, t.rowid ASC
+            ORDER BY t.created_at ASC, t.task_id ASC
         """
         with self._lock, closing(self._connect()) as conn:
             rows = conn.execute(sql, [project_id, *p_params, *t_params]).fetchall()
@@ -249,27 +249,30 @@ class ProjectStore:
             allowed = {t.task_id: t for t in tasks}
             if not task_ids:
                 raise ValueError("请至少选择一个已完成的视频参与问答。")
-            selected: list[TaskRecord] = []
-            seen: set[str] = set()
+            wanted: set[str] = set()
             for tid in task_ids:
-                if tid in seen:
-                    continue
                 if tid not in allowed:
                     raise PermissionError("所选视频不属于当前项目或尚未分析完成。")
-                seen.add(tid)
-                selected.append(allowed[tid])
-            return selected
+                wanted.add(tid)
+            # Preserve deterministic (created_at, task_id) ordering regardless of client task_ids order
+            # so prompt prefix and [视频 N] indices remain byte-identical across turns.
+            return [t for t in tasks if t.task_id in wanted]
         return tasks
 
     def list_messages(self, project_id: str, owner_id: str | None, *, limit: int = 80) -> list[dict]:
+        """Return the latest `limit` messages for a project in chronological order."""
         p_clause, p_params = _owner_clause("p.owner_id", owner_id)
         with self._lock, closing(self._connect()) as conn:
             rows = conn.execute(
-                f"""SELECT m.message_id, m.role, m.content, m.created_at
-                    FROM project_messages m
-                    JOIN projects p ON p.project_id = m.project_id
-                    WHERE m.project_id = ? AND {p_clause}
-                    ORDER BY m.rowid ASC LIMIT ?""",
+                f"""SELECT message_id, role, content, created_at
+                    FROM (
+                        SELECT m.rowid AS _rid, m.message_id, m.role, m.content, m.created_at
+                        FROM project_messages m
+                        JOIN projects p ON p.project_id = m.project_id
+                        WHERE m.project_id = ? AND {p_clause}
+                        ORDER BY m.rowid DESC LIMIT ?
+                    )
+                    ORDER BY _rid ASC""",
                 [project_id, *p_params, limit],
             ).fetchall()
         return [
@@ -399,11 +402,14 @@ def build_project_context(
             "truncated": cut,
         })
 
+    assembled = "\n\n".join(sections)
+    if len(assembled) > max_chars:
+        assembled = assembled[: max(1, max_chars - 24)].rstrip() + "\n[...超出预算已截断...]"
     diagnostics = {
         "video_count": len(items),
         "included_chars": included_chars,
         "total_chars": total_chars,
-        "truncated": bool(truncated_ids),
+        "truncated": bool(truncated_ids) or len(assembled) < sum(len(s) for s in sections),
         "truncated_task_ids": truncated_ids,
     }
-    return "\n\n".join(sections), sources, diagnostics
+    return assembled, sources, diagnostics

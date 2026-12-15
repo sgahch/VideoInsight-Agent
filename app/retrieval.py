@@ -13,6 +13,7 @@ import threading
 from time import perf_counter
 
 from app.adapters.llm import SYSTEM_PROMPT
+from app.chat_memory import compress_history_for_retrieval
 from app.prompts import build_chat_prompt
 
 VERSION = 'lexical-v1'
@@ -138,7 +139,9 @@ def prepare_evidence(task_id, result, question, history, index_dir, *, budget_ch
     fixed = input_size(_RULES, [])
     if fixed + 256 > budget_chars:
         raise ValueError('问题或元数据过长，超出问答输入预算。')
-    selected_history = _history(history, min(2400, (budget_chars-fixed)//4))
+    selected_history, memory_diag = compress_history_for_retrieval(
+        history, max_chars=min(2400, (budget_chars - fixed) // 4),
+    )
     chunks, version, hit = _load_index(task_id, result, index_dir)
     full = _render(chunks)
     selected = []
@@ -190,4 +193,4 @@ def prepare_evidence(task_id, result, question, history, index_dir, *, budget_ch
             index_cache_hit=hit, retrieval_seconds=round(perf_counter()-started,6),
             context_chars=len(context), input_chars=input_size(context,selected_history),
             full_input_chars=input_size(full,selected_history), input_budget_chars=budget_chars,
-            source_count=len(sources), usage=None))
+            source_count=len(sources), memory=memory_diag, usage=None))

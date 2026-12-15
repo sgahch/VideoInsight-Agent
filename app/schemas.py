@@ -189,7 +189,7 @@ class ChatMessage(BaseModel):
 class ChatRequest(BaseModel):
     retrieval: bool = Field(default=False, description="启用按问题检索证据和来源引用；旧客户端默认保留全文问答。")
     history: list[ChatMessage] = Field(default_factory=list, max_length=40)
-    question: str = Field(..., description="用户针对某个已完成任务转写稿提出的问题。")
+    question: str = Field(..., max_length=8000, description="用户针对某个已完成任务转写稿提出的问题。")
     # 用户自备模型配置（可选）：提供时对话使用用户自己的 LLM，否则使用服务器配置
     llm_provider: str | None = Field(
         default=None,
