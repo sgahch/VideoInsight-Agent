@@ -254,12 +254,25 @@
           }));
         }
         actions.append(iconButton("×", task.status === "running" ? "终止并删除任务" : task.status === "queued" ? "移出等待队列" : "删除任务", async () => {
-          const confirmMsg = task.status === "running"
+          const confirmTitle = task.status === "running"
             ? "终止并删除正在处理的任务？"
             : task.status === "queued"
               ? "将此任务移出等待队列？"
               : "删除此任务及其分析结果？";
-          if (!window.confirm(confirmMsg)) return;
+          const confirmDetail = task.status === "running"
+            ? "当前正在执行的下载或转写会立即终止，相关临时文件与记录将一并清理。"
+            : task.status === "queued"
+              ? "该任务尚未开始执行，移除后不会再占用队列名额。"
+              : "关联的逐字稿、AI 总结与结果文件将一并删除且无法恢复。";
+          const ok = window.VideoDialog
+            ? await window.VideoDialog.confirm({
+              title: confirmTitle,
+              message: confirmDetail,
+              confirmText: task.status === "running" ? "终止并删除" : "确认删除",
+              danger: true,
+            })
+            : true;
+          if (!ok) return;
           try {
             await options.fetchJson(`/tasks/${task.task_id}`, { method: "DELETE" });
             options.onDeleted?.(task.task_id);

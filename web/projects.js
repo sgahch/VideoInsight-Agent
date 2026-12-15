@@ -78,18 +78,29 @@
     }
 
     async function createProjectFlow() {
-      const name = window.prompt("输入新项目名称（例如：RAG 面试复习、大模型实战）：");
-      if (!name || !name.trim()) return;
+      const dialog = window.VideoDialog;
+      const result = await dialog.prompt({
+        title: "新建项目",
+        message: "按主题把相关视频归类到一起，方便基于全量逐字稿跨视频提问。",
+        label: "项目名称",
+        placeholder: "例如：RAG 面试复习、大模型实战",
+        requiredMessage: "请输入项目名称。",
+        secondaryLabel: "项目简介（选填）",
+        secondaryPlaceholder: "简单记录这个合集的关注重点…",
+        confirmText: "创建项目",
+      });
+      if (!result || !result.value) return;
       try {
         const created = await fetchJson("/projects", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ name: name.trim() }),
+          body: JSON.stringify({ name: result.value, description: result.secondary || "" }),
         });
         await refreshList();
+        dialog.toast(`已创建项目「${created.name}」`, { tone: "success" });
         await openProject(created.project_id);
       } catch (error) {
-        window.alert(error.message || "创建项目失败");
+        dialog.toast(error.message || "创建项目失败", { tone: "error" });
       }
     }
 
@@ -152,26 +163,55 @@
       const renameBtn = el("button", "mini-btn", "重命名");
       renameBtn.type = "button";
       renameBtn.addEventListener("click", async () => {
-        const next = window.prompt("修改项目名称：", proj.name);
-        if (!next || !next.trim() || next.trim() === proj.name) return;
-        await fetchJson(`/projects/${encodeURIComponent(proj.project_id)}`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ name: next.trim() }),
+        const dialog = window.VideoDialog;
+        const next = await dialog.prompt({
+          title: "重命名项目",
+          label: "项目名称",
+          defaultValue: proj.name,
+          placeholder: "输入新的项目名称",
+          requiredMessage: "项目名称不能为空。",
+          secondaryLabel: "项目简介（选填）",
+          secondaryValue: proj.description || "",
+          secondaryPlaceholder: "补充或修改项目简介…",
+          confirmText: "保存修改",
         });
-        await refreshList();
-        await openProject(proj.project_id);
+        if (!next || !next.value) return;
+        if (next.value === proj.name && (next.secondary || "") === (proj.description || "")) return;
+        try {
+          await fetchJson(`/projects/${encodeURIComponent(proj.project_id)}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ name: next.value, description: next.secondary || "" }),
+          });
+          await refreshList();
+          dialog.toast("项目信息已更新", { tone: "success" });
+          await openProject(proj.project_id);
+        } catch (error) {
+          dialog.toast(error.message || "更新项目失败", { tone: "error" });
+        }
       });
       const delBtn = el("button", "mini-btn project-danger-btn", "删除项目");
       delBtn.type = "button";
       delBtn.addEventListener("click", async () => {
-        if (!window.confirm(`删除项目「${proj.name}」？（项目内的视频会保留在资料库中，不会被删除）`)) return;
-        await fetchJson(`/projects/${encodeURIComponent(proj.project_id)}`, { method: "DELETE" });
-        activeProjectId = null;
-        activeDetail = null;
-        hideWorkspace();
-        await refreshList();
-        onProjectChanged?.();
+        const dialog = window.VideoDialog;
+        const ok = await dialog.confirm({
+          title: `删除项目「${proj.name}」？`,
+          message: "删除后，项目内的视频会完整保留在资料库中，仅解除分组并清除该项目的问答记录。",
+          confirmText: "确认删除",
+          danger: true,
+        });
+        if (!ok) return;
+        try {
+          await fetchJson(`/projects/${encodeURIComponent(proj.project_id)}`, { method: "DELETE" });
+          activeProjectId = null;
+          activeDetail = null;
+          hideWorkspace();
+          await refreshList();
+          dialog.toast(`已删除项目「${proj.name}」`, { tone: "info" });
+          onProjectChanged?.();
+        } catch (error) {
+          dialog.toast(error.message || "删除项目失败", { tone: "error" });
+        }
       });
       const backBtn = el("button", "mini-btn", "← 返回资料库");
       backBtn.type = "button";
@@ -217,7 +257,7 @@
             onProjectChanged?.(true);
             await openProject(proj.project_id);
           } catch (error) {
-            window.alert(error.message);
+            window.VideoDialog?.toast(error.message || "添加视频失败", { tone: "error" });
           }
         });
         addWrap.append(picker);
@@ -276,9 +316,20 @@
       clearBtn.type = "button";
       clearBtn.disabled = !(proj.messages && proj.messages.length);
       clearBtn.addEventListener("click", async () => {
-        if (!window.confirm("清空该项目的全部问答历史？")) return;
-        await fetchJson(`/projects/${encodeURIComponent(proj.project_id)}/messages`, { method: "DELETE" });
-        await openProject(proj.project_id);
+        const ok = await window.VideoDialog.confirm({
+          title: "清空项目问答历史？",
+          message: "清空后无法恢复，但项目内的视频和逐字稿不受影响。",
+          confirmText: "清空历史",
+          danger: true,
+        });
+        if (!ok) return;
+        try {
+          await fetchJson(`/projects/${encodeURIComponent(proj.project_id)}/messages`, { method: "DELETE" });
+          window.VideoDialog.toast("项目问答历史已清空", { tone: "info" });
+          await openProject(proj.project_id);
+        } catch (error) {
+          window.VideoDialog.toast(error.message || "清空对话失败", { tone: "error" });
+        }
       });
       cHead.append(clearBtn);
       chatCard.append(cHead);
@@ -350,7 +401,7 @@
       const payload = { question };
       if (selectedTaskIds !== null) {
         if (!selectedTaskIds.size) {
-          window.alert("请至少勾选 1 个已完成的视频。");
+          window.VideoDialog?.toast("请至少勾选 1 个已完成的视频参与问答。", { tone: "error" });
           return;
         }
         payload.task_ids = Array.from(selectedTaskIds);
@@ -409,7 +460,7 @@
         await refreshList();
         onProjectChanged?.(true);
       } catch (error) {
-        window.alert(error.message || "更新项目归属失败");
+        window.VideoDialog?.toast(error.message || "更新项目归属失败", { tone: "error" });
       }
     });
 

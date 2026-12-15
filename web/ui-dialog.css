@@ -1,0 +1,270 @@
+/* VideoInsight · editorial modal dialog & floating toast (replaces native alert/confirm/prompt). */
+
+dialog.vi-dialog {
+  width: min(92vw, 440px);
+  max-width: 92vw;
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg, 16px);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow-pop, 0 22px 60px rgba(15, 32, 26, 0.28));
+  overflow: hidden;
+  font-family: var(--font-ui);
+}
+
+dialog.vi-dialog[open] {
+  animation: viDialogEnter var(--duration, 180ms) var(--ease-out, cubic-bezier(.2,.8,.2,1));
+}
+
+dialog.vi-dialog::backdrop {
+  background: rgba(12, 24, 20, 0.46);
+  backdrop-filter: blur(5px);
+  -webkit-backdrop-filter: blur(5px);
+}
+
+@keyframes viDialogEnter {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.vi-dialog-form {
+  display: flex;
+  flex-direction: column;
+}
+
+.vi-dialog-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 18px 20px 12px;
+}
+
+.vi-dialog-icon {
+  flex: 0 0 auto;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 16px;
+  font-weight: 700;
+}
+
+dialog.vi-dialog.is-danger .vi-dialog-icon {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.vi-dialog-title {
+  margin: 0;
+  flex: 1 1 auto;
+  font-size: 16px;
+  font-weight: 650;
+  line-height: 1.35;
+  color: var(--text);
+}
+
+.vi-dialog-close {
+  flex: 0 0 auto;
+  width: 30px;
+  height: 30px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background var(--motion-micro, 120ms), color var(--motion-micro, 120ms);
+}
+
+.vi-dialog-close:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.vi-dialog-body {
+  padding: 2px 20px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.vi-dialog-desc {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--text-muted);
+}
+
+.vi-dialog-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.vi-dialog-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.vi-dialog-input {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 40px;
+  padding: 9px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--bg-accent, var(--surface-muted));
+  color: var(--text);
+  font: inherit;
+  font-size: 14px;
+  transition: border-color var(--motion-micro, 120ms), box-shadow var(--motion-micro, 120ms), background var(--motion-micro, 120ms);
+}
+
+dialog.vi-dialog .vi-dialog-input:focus,
+dialog.vi-dialog .vi-dialog-input:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  background: var(--surface);
+  box-shadow: 0 0 0 3px var(--ring);
+}
+
+.vi-dialog-error {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--danger);
+}
+
+.vi-dialog-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 13px 20px;
+  border-top: 1px solid var(--border);
+  background: var(--surface-muted);
+}
+
+.vi-dialog-btn {
+  min-height: 36px;
+  padding: 0 16px;
+  border-radius: 10px;
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background var(--motion-micro, 120ms), border-color var(--motion-micro, 120ms), transform 90ms;
+}
+
+.vi-dialog-btn:active {
+  transform: translateY(0.5px);
+}
+
+.vi-dialog-btn-cancel {
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+}
+
+.vi-dialog-btn-cancel:hover {
+  background: var(--surface-hover);
+}
+
+.vi-dialog-btn-confirm {
+  border: 1px solid transparent;
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.vi-dialog-btn-confirm:hover {
+  background: var(--accent-hover);
+}
+
+dialog.vi-dialog.is-danger .vi-dialog-btn-confirm {
+  background: var(--danger);
+  color: #fff;
+}
+
+dialog.vi-dialog.is-danger .vi-dialog-btn-confirm:hover {
+  filter: brightness(0.92);
+}
+
+html[data-theme="dark"] dialog.vi-dialog.is-danger .vi-dialog-btn-confirm {
+  background: #c84b44;
+  color: #fff;
+}
+
+/* Floating Toast stack */
+.vi-toast-stack {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 9999;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-width: min(92vw, 380px);
+  pointer-events: none;
+}
+
+.vi-toast {
+  pointer-events: auto;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border-strong);
+  border-left: 4px solid var(--accent);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow-pop, 0 12px 32px rgba(15, 32, 26, 0.2));
+  font-size: 13.5px;
+  line-height: 1.5;
+  animation: viToastIn 180ms var(--ease-out, cubic-bezier(.2,.8,.2,1));
+  cursor: pointer;
+}
+
+.vi-toast.is-error {
+  border-left-color: var(--danger);
+}
+
+.vi-toast.is-success {
+  border-left-color: var(--success);
+}
+
+@keyframes viToastIn {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (max-width: 560px) {
+  .vi-toast-stack {
+    right: 12px;
+    left: 12px;
+    bottom: 14px;
+    max-width: none;
+  }
+}

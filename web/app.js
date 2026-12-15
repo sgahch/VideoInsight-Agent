@@ -2139,7 +2139,15 @@
 
   /** 删除历史任务并刷新列表。 */
   async function deleteHistoryTask(taskId) {
-    if (!window.confirm(`确认删除任务 ${taskId}？关联的结果文件与临时文件也会一并删除。`)) {
+    const ok = window.VideoDialog
+      ? await window.VideoDialog.confirm({
+        title: "删除历史任务？",
+        message: `任务 ${taskId.slice(0, 8)} 关联的结果文件与临时文件会一并删除且无法恢复。`,
+        confirmText: "确认删除",
+        danger: true,
+      })
+      : true;
+    if (!ok) {
       return;
     }
     try {
@@ -3355,7 +3363,7 @@
           identityResolved = true;
           setIdentityControls(true);
           void refreshCookieStatus();
-          window.alert(`退出失败：${error.message}`);
+          if (window.VideoDialog) window.VideoDialog.toast(`退出失败：${error.message}`, { tone: "error" });
         }
         return;
       }
@@ -3461,7 +3469,15 @@
     });
     $("#taskDeleteRunningBtn")?.addEventListener("click", async () => {
       if (!state.currentTaskId) return;
-      if (!window.confirm("终止并删除当前任务？")) return;
+      const ok = window.VideoDialog
+        ? await window.VideoDialog.confirm({
+          title: "终止并删除当前任务？",
+          message: "任务执行会立即中止，并清理相关临时文件与记录。",
+          confirmText: "终止并删除",
+          danger: true,
+        })
+        : true;
+      if (!ok) return;
       const targetId = state.currentTaskId;
       try {
         await fetchJson(`/tasks/${encodeURIComponent(targetId)}`, { method: "DELETE" });
