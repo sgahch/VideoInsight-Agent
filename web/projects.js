@@ -374,7 +374,6 @@
 
       const log = el("div", "project-chat-log");
       log.setAttribute("role", "log");
-      log.setAttribute("aria-live", "polite");
       if (!proj.messages || !proj.messages.length) {
         const welcome = el("div", "project-chat-welcome");
         welcome.append(
@@ -443,7 +442,9 @@
       input.disabled = sendBtn.disabled = true;
       log.querySelector(".project-chat-welcome")?.remove();
       log.append(el("div", "project-msg project-msg-user", question));
-      const reply = el("div", "project-msg project-msg-assistant", "正在读取项目全量逐字稿并思考…");
+      const reply = el("div", "project-msg project-msg-assistant");
+      const replyBody = el("div", "project-msg-body", "正在读取项目全量逐字稿并思考…");
+      reply.append(replyBody);
       log.append(reply);
       log.scrollTop = log.scrollHeight;
 
@@ -451,28 +452,83 @@
       streamController = new AbortController();
       let answer = "";
       let doneData = null;
+      let renderTimer = null;
+      let rafId = null;
+      let dirty = false;
+
+      const cancelScheduled = () => {
+        if (renderTimer !== null) {
+          window.clearTimeout(renderTimer);
+          renderTimer = null;
+        }
+        if (rafId !== null && typeof window.cancelAnimationFrame === "function") {
+          window.cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+      };
+
+      const flushRender = (forceFollow = false) => {
+        cancelScheduled();
+        dirty = false;
+        if (!replyBody.isConnected) return;
+        const follow = forceFollow || (log.scrollHeight - log.clientHeight - log.scrollTop < 96);
+        replyBody.innerHTML = answer ? renderMarkdown(answer) : "正在读取项目全量逐字稿并思考…";
+        if (follow) log.scrollTop = log.scrollHeight;
+      };
+
+      const scheduleRender = () => {
+        dirty = true;
+        if (renderTimer !== null || rafId !== null) return;
+        renderTimer = window.setTimeout(() => {
+          renderTimer = null;
+          if (typeof window.requestAnimationFrame === "function") {
+            rafId = window.requestAnimationFrame(() => {
+              rafId = null;
+              if (dirty) flushRender(false);
+            });
+          } else if (dirty) {
+            flushRender(false);
+          }
+        }, 100);
+      };
+
       try {
         await streamSse(`/projects/${encodeURIComponent(projectId)}/chat/stream`, payload, streamController.signal, (event, data) => {
           if (event === "delta" && data?.text) {
             answer += data.text;
-            reply.innerHTML = renderMarkdown(answer);
-            log.scrollTop = log.scrollHeight;
+            scheduleRender();
           } else if (event === "done") {
             doneData = data || null;
           } else if (event === "error") {
             throw new Error(data?.detail || "项目问答失败");
           }
         });
+        flushRender(false);
+        if (answer) {
+          const copyBtn = el("button", "mini-btn project-msg-copy", "复制");
+          copyBtn.type = "button";
+          copyBtn.addEventListener("click", async () => {
+            try {
+              await navigator.clipboard.writeText(answer);
+              window.VideoDialog?.toast("已复制回答内容", { tone: "success", duration: 2000 });
+            } catch {
+              window.VideoDialog?.toast("复制失败，请手动选中复制", { tone: "error" });
+            }
+          });
+          reply.prepend(copyBtn);
+        }
         if (answer && doneData?.diagnostics?.persisted !== false) {
           activeDetail.messages = [...(activeDetail.messages || []), { role: "user", content: question }, { role: "assistant", content: answer }];
           const clearBtn = workspace.querySelector(".project-chat-card .project-card-head button");
           if (clearBtn) clearBtn.disabled = false;
         }
       } catch (error) {
+        cancelScheduled();
         if (error?.name !== "AbortError") {
-          reply.innerHTML = renderMarkdown(answer ? `${answer}\n\n**中断**：${error.message}` : `提问失败：${error.message}`);
+          replyBody.innerHTML = renderMarkdown(answer ? `${answer}\n\n**中断**：${error.message}` : `提问失败：${error.message}`);
         }
       } finally {
+        cancelScheduled();
         streaming = false;
         input.disabled = sendBtn.disabled = false;
         input.focus();

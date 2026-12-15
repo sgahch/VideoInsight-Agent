@@ -327,23 +327,72 @@ body.workspace-v2[data-view="project"] .main-canvas {
   color: var(--text);
 }
 
-.project-msg-assistant table {
+.project-msg-assistant .md-table-wrap,
+.md-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  margin: 14px 0;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.md-table-wrap table {
   width: 100%;
   border-collapse: collapse;
-  margin: 12px 0;
-  font-size: 0.88rem;
+  margin: 0;
+  font-size: 0.875rem;
+  line-height: 1.55;
 }
 
-.project-msg-assistant th,
-.project-msg-assistant td {
-  border: 1px solid var(--border);
-  padding: 8px 10px;
+.md-table-wrap th,
+.md-table-wrap td {
+  border-bottom: 1px solid var(--border);
+  border-right: 1px solid var(--border);
+  padding: 9px 12px;
   text-align: start;
+  vertical-align: top;
 }
 
-.project-msg-assistant th {
+.md-table-wrap th:last-child,
+.md-table-wrap td:last-child {
+  border-right: 0;
+}
+
+.md-table-wrap td:first-child {
+  min-width: 78px;
+}
+
+.md-table-wrap tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.md-table-wrap thead th {
   background: var(--surface-muted);
-  font-weight: 600;
+  font-weight: 650;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.md-table-wrap tbody tr:nth-child(even) td {
+  background: color-mix(in srgb, var(--surface-muted) 48%, transparent);
+}
+
+.md-code-block {
+  margin: 12px 0;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-muted);
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: 0.84rem;
+  line-height: 1.6;
+}
+
+.md-code-block code {
+  background: transparent;
+  padding: 0;
 }
 
 .project-msg-assistant blockquote {

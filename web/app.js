@@ -487,22 +487,67 @@
       .replace(/'/g, "&#39;");
   }
 
-  /** 行内 Markdown：加粗 / 斜体 / 行内代码。 */
+  /** 行内 Markdown：行内代码 / 加粗 / 斜体 / 删除线。 */
   function renderInline(text) {
-    return String(text)
-      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
-      .replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>")
-      .replace(/`([^`]+)`/g, "<code>$1</code>");
+    const codeSpans = [];
+    const masked = String(text || "").replace(/`([^`\n]+)`/g, (_, code) => {
+      const idx = codeSpans.push(`<code>${code}</code>`) - 1;
+      return `\u0000CODE${idx}\u0000`;
+    });
+    const formatted = masked
+      .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
+      .replace(/~~([^~\n]+)~~/g, "<del>$1</del>")
+      .replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
+    return formatted.replace(/\u0000CODE(\d+)\u0000/g, (_, i) => codeSpans[Number(i)] || "");
+  }
+
+  function splitTableRow(line) {
+    let trimmed = line.trim();
+    if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
+    if (trimmed.endsWith("|") && !trimmed.endsWith("\\|")) trimmed = trimmed.slice(0, -1);
+    const cells = [];
+    let current = "";
+    for (let i = 0; i < trimmed.length; i++) {
+      if (trimmed[i] === "\\" && trimmed[i + 1] === "|") {
+        current += "|";
+        i += 1;
+      } else if (trimmed[i] === "|") {
+        cells.push(current.trim());
+        current = "";
+      } else {
+        current += trimmed[i];
+      }
+    }
+    cells.push(current.trim());
+    return cells;
+  }
+
+  function parseTableAlignments(line) {
+    const trimmed = line.trim();
+    if (!trimmed.includes("|")) return null;
+    const cells = splitTableRow(trimmed);
+    if (!cells.length) return null;
+    const aligns = [];
+    for (const cell of cells) {
+      if (!/^:?-{2,}:?$/.test(cell)) return null;
+      if (cell.startsWith(":") && cell.endsWith(":")) aligns.push("center");
+      else if (cell.endsWith(":")) aligns.push("right");
+      else if (cell.startsWith(":")) aligns.push("left");
+      else aligns.push("");
+    }
+    return aligns;
   }
 
   /**
-   * 极简 Markdown 渲染（先转义再转标签，仅支持标题/列表/引用/分隔线）。
-   * 用于 AI 总结与 Agent 回答，不依赖任何第三方库。
+   * 轻量 Markdown 渲染（先 HTML 转义再转标签，支持标题/列表/引用/分隔线/GFM 表格/代码块）。
+   * 单遍 O(N) 线性扫描，不依赖第三方库，适合长文流式输出。
    */
   function renderMarkdown(text) {
-    const lines = escapeHtml(String(text || "")).split("\n");
+    const lines = escapeHtml(String(text || "")).replace(/\r\n/g, "\n").split("\n");
     const html = [];
     let listTag = "";
+    let inFence = false;
+    let fenceLines = [];
 
     const closeList = () => {
       if (listTag) {
@@ -511,25 +556,91 @@
       }
     };
 
-    lines.forEach((rawLine) => {
+    const closeFence = () => {
+      if (inFence) {
+        html.push(`<pre class="md-code-block"><code>${fenceLines.join("\n")}</code></pre>`);
+        inFence = false;
+        fenceLines = [];
+      }
+    };
+
+    for (let i = 0; i < lines.length; i++) {
+      const rawLine = lines[i];
       const line = rawLine.trim();
+
+      if (/^(`{3,}|~{3,})/.test(line)) {
+        closeList();
+        if (inFence) closeFence();
+        else {
+          inFence = true;
+          fenceLines = [];
+        }
+        continue;
+      }
+      if (inFence) {
+        fenceLines.push(rawLine);
+        continue;
+      }
+
+      // GFM Table: header row containing "|" followed by delimiter row "|---|---|"
+      if (line.includes("|") && i + 1 < lines.length) {
+        let delimIdx = i + 1;
+        // Tolerate one accidental blank line between header and delimiter row
+        if (!lines[delimIdx].trim() && i + 2 < lines.length) delimIdx = i + 2;
+        const aligns = parseTableAlignments(lines[delimIdx]);
+        if (aligns) {
+          closeList();
+          const headers = splitTableRow(line);
+          const colCount = Math.max(headers.length, aligns.length);
+          const cellAttr = (idx) => (aligns[idx] ? ` style="text-align:${aligns[idx]}"` : "");
+          const thead = "<tr>" + Array.from({ length: colCount }, (_, idx) =>
+            `<th${cellAttr(idx)}>${renderInline(headers[idx] || "")}</th>`
+          ).join("") + "</tr>";
+          const bodyRows = [];
+          let j = delimIdx + 1;
+          while (j < lines.length) {
+            const rowLine = lines[j].trim();
+            if (!rowLine) {
+              // Tolerate a single stray blank line between delimiter/body rows if followed by another pipe row.
+              const nextLine = j + 1 < lines.length ? lines[j + 1].trim() : "";
+              if (nextLine && nextLine.startsWith("|") && nextLine.includes("|") && !parseTableAlignments(nextLine)) {
+                j += 1;
+                continue;
+              }
+              break;
+            }
+            if (!rowLine.includes("|") || /^#{1,4}\s/.test(rowLine) || /^(`{3,}|~{3,})/.test(rowLine)) {
+              break;
+            }
+            const cells = splitTableRow(rowLine);
+            bodyRows.push("<tr>" + Array.from({ length: colCount }, (_, idx) =>
+              `<td${cellAttr(idx)}>${renderInline(cells[idx] || "")}</td>`
+            ).join("") + "</tr>");
+            j += 1;
+          }
+          html.push(`<div class="md-table-wrap"><table><thead>${thead}</thead><tbody>${bodyRows.join("")}</tbody></table></div>`);
+          i = j - 1;
+          continue;
+        }
+      }
+
       const heading = line.match(/^(#{1,4})\s+(.*)$/);
       if (heading) {
         closeList();
         const level = Math.min(heading[1].length + 1, 4);
         html.push(`<h${level}>${renderInline(heading[2])}</h${level}>`);
-        return;
+        continue;
       }
       const quote = line.match(/^&gt;\s?(.*)$/);
       if (quote) {
         closeList();
         html.push(`<blockquote>${renderInline(quote[1])}</blockquote>`);
-        return;
+        continue;
       }
       if (/^([-*_])\1{2,}$/.test(line)) {
         closeList();
         html.push("<hr />");
-        return;
+        continue;
       }
       const bullet = line.match(/^[-*]\s+(.*)$/);
       const ordered = line.match(/^\d+[.、)]\s+(.*)$/);
@@ -541,14 +652,15 @@
           listTag = tag;
         }
         html.push(`<li>${renderInline((bullet || ordered)[1])}</li>`);
-        return;
+        continue;
       }
       closeList();
       if (line) {
         html.push(`<p>${renderInline(line)}</p>`);
       }
-    });
+    }
 
+    closeFence();
     closeList();
     return html.join("");
   }
@@ -2311,7 +2423,8 @@
     let answer = "";
     let failureMessage = "";
     let renderTimer = null;
-    const render = () => {
+    let lastSavedAt = 0;
+    const render = (forceSave = false) => {
       renderTimer = null;
       if (!thinking.isConnected || chatEpoch!==accountStateEpoch) return;
       const follow = els.chatMessages.scrollHeight - els.chatMessages.clientHeight - els.chatMessages.scrollTop < 56;
@@ -2323,7 +2436,11 @@
         warning.textContent="部分引用编号未通过来源校验，请展开原文核对。"; thinking.append(warning);
       }
       reply.content = answer.slice(0, 20000);
-      saveChatMessages(task.task_id, messages);
+      const now = Date.now();
+      if (forceSave || now - lastSavedAt >= 1500) {
+        saveChatMessages(task.task_id, messages);
+        lastSavedAt = now;
+      }
       if (follow) scrollChatToBottom();
     };
 
@@ -2341,7 +2458,7 @@
           if(event==="sources") reply.sources=window.VideoEvidence?.normalize(data.sources,task.task_id) || [];
           if (event === "delta") {
             answer += data.text;
-            if (renderTimer === null) renderTimer = window.setTimeout(render, 80);
+            if (renderTimer === null) renderTimer = window.setTimeout(() => render(false), 100);
           }
           if (event === "done") {
             reply.complete = Boolean(answer.trim());
@@ -2352,6 +2469,8 @@
         controller,
         130000,
       );
+      if (renderTimer !== null) window.clearTimeout(renderTimer);
+      render(true);
     } catch (error) {
       if (!thinking.isConnected) return;
       const follow = els.chatMessages.scrollHeight - els.chatMessages.clientHeight - els.chatMessages.scrollTop < 56;
