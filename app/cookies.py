@@ -28,7 +28,7 @@ PLATFORM_COOKIE_DOMAINS = {
     "ks": ("kuaishou.com",),
     "dy": ("douyin.com", "iesdouyin.com"),
     "bili": ("bilibili.com",),
-    "youtube": ("youtube.com",),
+    "youtube": ("youtube.com", "google.com"),
 }
 PLATFORM_SESSION_COOKIES = {
     "ks": {"kuaishou.server.web_st", "kuaishou.server.web_ph"},

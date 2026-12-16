@@ -6,10 +6,10 @@ import threading
 import tkinter as tk
 import webbrowser
 from tkinter import ttk
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 from local_helper.core import (
-    Cancelled, HelperClient, HelperError, SITE, VERSION, capture_and_save, parse_launch_url,
+    Cancelled, HelperClient, HelperError, SITE, VERSION, capture_platform_and_save, parse_launch_url,
 )
 from local_helper.windows import install, uninstall
 
@@ -18,28 +18,29 @@ class HelperWindow:
     def __init__(self, launch: str | None):
         self.root = tk.Tk()
         self.root.title("VideoInsight 登录助手")
-        self.root.geometry("540x300")
-        self.root.minsize(480, 300)
+        self.root.geometry("560x320")
+        self.root.minsize(500, 320)
         self.root.configure(bg="#f4f6f8")
         ttk.Style(self.root).configure("TButton", font=("Microsoft YaHei UI", 10), padding=(10, 6))
         self.events = queue.Queue()
         self.cancelled = threading.Event()
+        self.finish_requested = threading.Event()
         self.busy = False
         self.closed = False
         self.client = None
         self.claim = None
         self.title = tk.StringVar(value="VideoInsight 本地登录助手")
-        self.description = tk.StringVar(value="仅授权当前网站账号，不读取日常浏览器。")
+        self.description = tk.StringVar(value="支持快手、抖音、B站、YouTube 普通弹窗登录，不读取日常浏览器。")
         self.message = tk.StringVar(value="")
         panel = ttk.Frame(self.root, padding=24)
         self.panel = panel
         panel.pack(fill="both", expand=True)
         ttk.Label(panel, textvariable=self.title, font=("Microsoft YaHei UI", 15, "bold")).pack(anchor="w")
         ttk.Label(
-            panel, textvariable=self.description, font=("Microsoft YaHei UI", 10), wraplength=470,
+            panel, textvariable=self.description, font=("Microsoft YaHei UI", 10), wraplength=490,
         ).pack(anchor="w", pady=(12, 10))
         ttk.Label(
-            panel, textvariable=self.message, font=("Microsoft YaHei UI", 10), wraplength=470,
+            panel, textvariable=self.message, font=("Microsoft YaHei UI", 10), wraplength=490,
         ).pack(anchor="w", fill="x", pady=8)
         self.progress = ttk.Progressbar(panel, mode="indeterminate")
         self.actions = ttk.Frame(panel)
@@ -60,8 +61,8 @@ class HelperWindow:
             except (HelperError, ValueError):
                 self.show_error("授权链接无效或网站不受信任，请从网站重新打开。")
         else:
-            self.description.set("Windows 版 · " + VERSION + " · 无需管理员权限")
-            self.message.set("安装后可从网站唤起专用抖音登录窗口。")
+            self.description.set("Windows 版 · v" + VERSION + " · 无需管理员权限")
+            self.message.set("安装后可从网站一键唤起快手、抖音、B站、YouTube 专用登录窗口。")
             self.primary.configure(text="安装 / 修复助手", command=self.install)
             ttk.Button(self.actions, text="解除关联", command=self.uninstall).pack(side="left", padx=8)
 
@@ -102,6 +103,9 @@ class HelperWindow:
                 elif kind == "error":
                     if not self.closed:
                         self.show_error(result)
+                elif kind == "opened":
+                    if not self.closed:
+                        self.primary.configure(text="我已登录，读取授权", state="normal", command=self.finish_login)
                 elif kind == "claim":
                     self.claim = result
                     if self.closed:
@@ -109,17 +113,19 @@ class HelperWindow:
                     if result.get("server") != self.client.server:
                         self.show_error("网站身份不一致，已拒绝读取登录态。")
                         continue
-                    self.title.set("确认本次授权账号")
+                    platform_name = str(result.get("platform_name") or "抖音")
+                    self.title.set(f"确认本次 {platform_name} 授权账号")
                     host = urlsplit(self.client.server).netloc
-                    self.description.set("网站：" + host + "\n保存到账号：" + str(result["username"]))
-                    self.message.set("只有此专用窗口的抖音授权会保存到上面的账号。")
-                    self.primary.configure(text="打开抖音登录窗口", state="normal", command=self.authorize)
+                    self.description.set(f"网站：{host}\n授权平台：{platform_name}\n保存到账号：{result['username']}")
+                    self.message.set(f"将用独立配置打开普通浏览器窗口登录 {platform_name}，不影响你日常浏览器。")
+                    self.primary.configure(text=f"打开 {platform_name} 登录窗口", state="normal", command=self.authorize)
                     self.root.update_idletasks()
-                    self.root.geometry("540x" + str(max(300, self.panel.winfo_reqheight() + 40)))
+                    self.root.geometry("560x" + str(max(320, self.panel.winfo_reqheight() + 40)))
                 elif kind == "saved":
+                    platform_name = str((self.claim or {}).get("platform_name") or "平台")
                     self.claim = None
                     if not self.closed:
-                        self.title.set("抖音授权已保存")
+                        self.title.set(f"{platform_name} 授权已保存")
                         detail = (
                             "临时浏览器清理遇到异常，请关闭助手后检查本地助手目录。"
                             if result.get("cleanup_warning") else "可以返回网站继续使用。"
@@ -127,7 +133,7 @@ class HelperWindow:
                         self.message.set("已保存到账号：" + str(result["username"]) + "\n" + detail)
                         self.primary.configure(text="返回网站", state="normal", command=self.return_to_site)
                         self.root.update_idletasks()
-                        self.root.geometry("540x" + str(max(300, self.panel.winfo_reqheight() + 40)))
+                        self.root.geometry("560x" + str(max(320, self.panel.winfo_reqheight() + 40)))
         except queue.Empty:
             pass
         self.root.after(100, self.drain)
@@ -135,13 +141,23 @@ class HelperWindow:
     def authorize(self):
         if self.busy or not self.claim:
             return
-        self.primary.configure(state="disabled", text="等待登录…")
+        self.finish_requested.clear()
+        self.primary.configure(state="disabled", text="正在打开窗口…")
         self.run(
-            lambda: capture_and_save(
-                self.client, self.claim, self.cancelled,
+            lambda: capture_platform_and_save(
+                self.client,
+                self.claim,
+                self.cancelled,
+                self.finish_requested,
                 lambda text: self.events.put(("message", text)),
-            ), "saved",
+                on_opened=lambda name: self.events.put(("opened", name)),
+            ),
+            "saved",
         )
+
+    def finish_login(self):
+        self.finish_requested.set()
+        self.primary.configure(state="disabled", text="正在读取授权…")
 
     def return_to_site(self):
         webbrowser.open(self.client.server + "/#cookies")
@@ -155,7 +171,7 @@ class HelperWindow:
     def install(self):
         try:
             install()
-            self.message.set("安装完成。返回网站，点击“打开抖音登录窗口”即可。")
+            self.message.set("安装完成。返回网站，在「平台 Cookies 授权」点击任意平台的“弹窗登录”即可。")
             self.primary.configure(text="打开网站", command=lambda: webbrowser.open(SITE + "/#cookies"))
         except (HelperError, OSError):
             self.message.set("安装失败。请关闭其他助手窗口后重试，或检查系统安全软件提示。")
@@ -192,7 +208,7 @@ def main():
     if sys.platform != "win32":
         raise SystemExit("The login helper currently supports Windows only.")
     if sys.argv[1:] == ["--self-test"]:
-        value = "videoinsight-login://authorize?server=https%3A%2F%2F206.187.222.21&token=" + "x" * 43
+        value = "videoinsight-login://authorize?" + urlencode({"server": SITE, "token": "x" * 43})
         assert parse_launch_url(value) == (SITE, "x" * 43)
         return
     launch = sys.argv[1] if len(sys.argv) == 2 else None

@@ -43,7 +43,7 @@ def uninstall():
         return
     expected = {
         '"' + str(private_home() / version / "VideoInsightLoginHelper.exe") + '" "%1"'
-        for version in {VERSION, "1.0.0"}
+        for version in {VERSION, "1.0.1", "1.0.0"}
     }
     if command not in expected:
         raise HelperError("检测到其他版本的协议关联，未修改该关联。")

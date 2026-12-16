@@ -24,6 +24,13 @@ from app.account_auth import (
 from app.adapters.downloader import cookie_storage_path
 from app.config import Settings, settings
 from app.cookies import is_douyin_domain, save_douyin_login_cookies, summarize_cookie_file
+from local_helper.plain_browser import (
+    POPUP_PLATFORMS,
+    cdp_cookies_to_netscape,
+    filter_platform_cookies,
+    has_platform_login_cookie,
+    platform_spec,
+)
 
 
 router = APIRouter()
@@ -42,7 +49,9 @@ CREATE TABLE IF NOT EXISTS cookie_helper_sessions (
     status TEXT NOT NULL,
     origin TEXT NOT NULL,
     created_at INTEGER NOT NULL,
-    expires_at INTEGER NOT NULL
+    expires_at INTEGER NOT NULL,
+    platform TEXT NOT NULL DEFAULT '',
+    error_detail TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS cookie_helper_identity
 ON cookie_helper_sessions(identity, created_at);
@@ -112,6 +121,11 @@ class HelperStore:
         path.parent.mkdir(parents=True, exist_ok=True)
         with self.connection() as db:
             db.executescript(SCHEMA)
+            cols = {row["name"] for row in db.execute("PRAGMA table_info(cookie_helper_sessions)")}
+            if "platform" not in cols:
+                db.execute("ALTER TABLE cookie_helper_sessions ADD COLUMN platform TEXT NOT NULL DEFAULT ''")
+            if "error_detail" not in cols:
+                db.execute("ALTER TABLE cookie_helper_sessions ADD COLUMN error_detail TEXT NOT NULL DEFAULT ''")
 
     @contextmanager
     def connection(self):
@@ -172,6 +186,22 @@ class HelperStore:
             )
             yield db
 
+    def invalidate_platform(self, identity: str, platform: str) -> None:
+        with self.connection() as db:
+            db.execute(
+                "UPDATE cookie_helper_sessions SET status='cancelled', token_hash='', upload_hash='' "
+                "WHERE identity=? AND platform=? AND status IN ('pending', 'claimed', 'confirmed')",
+                (identity, platform),
+            )
+
+    def mark_failed(self, session_id: str, detail: str) -> None:
+        with self.connection() as db:
+            db.execute(
+                "UPDATE cookie_helper_sessions SET status='failed', upload_hash='', error_detail=? "
+                "WHERE session_id=? AND status='claimed'",
+                (detail[:300], session_id),
+            )
+
 
 @lru_cache(maxsize=8)
 def _store(path: Path) -> HelperStore:
@@ -186,11 +216,14 @@ def store() -> HelperStore:
 @contextmanager
 def cancel_for_account(request: Request, config: Settings, *, clear_comment_credentials=False):
     from app.comment_login import login_manager
+    from app.platform_popup_login import popup_login_manager
     account = session_account(request)
-    with login_manager.invalidating(_identity(account) if account else "local"):
+    ident = _identity(account) if account else "local"
+    popup_login_manager.cancel_for_owner(ident)
+    with login_manager.invalidating(ident):
         if clear_comment_credentials:
             from crawler_service.credentials import CredentialStore
-            CredentialStore(config.db_path).revoke(_identity(account) if account else "local", "dy")
+            CredentialStore(config.db_path).revoke(ident, "dy")
         if account:
             with _store(config.db_path).invalidate(_identity(account)) as db:
                 yield db
@@ -210,14 +243,31 @@ def download(request: Request):
     )
 
 
+class HelperStartBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    platform: str = ""
+
+
 @router.post("/cookies/helper/start")
-def start(request: Request, response: Response):
+async def start(request: Request, response: Response):
     _check_origin(request)
     account = _account(request)
     _no_store(response)
     origin = _origin(request)
     if not _secure_origin(origin):
         raise HTTPException(409, "请先通过 HTTPS 访问本站，再打开本地助手。")
+    platform = ""
+    raw_body = await request.body()
+    if raw_body and raw_body.strip():
+        if len(raw_body) > 4096:
+            raise HTTPException(413, "请求体过大。")
+        try:
+            parsed = HelperStartBody.model_validate_json(raw_body)
+        except (ValidationError, ValueError):
+            raise HTTPException(400, "授权参数无效。") from None
+        platform = parsed.platform.strip().lower()
+        if platform and platform not in POPUP_PLATFORMS:
+            raise HTTPException(400, "不支持的授权平台。")
     identity = _identity(account)
     stamp = _password_stamp(identity)
     if not stamp:
@@ -244,14 +294,17 @@ def start(request: Request, response: Response):
         )
         db.execute(
             "INSERT INTO cookie_helper_sessions "
-            "(session_id,identity,owner,username,password_stamp,token_hash,status,origin,created_at,expires_at) "
-            "VALUES (?,?,?,?,?,?,'pending',?,?,?)",
-            (session_id, identity, account.owner, account.username, stamp, _digest(token), origin, now, now + TTL),
+            "(session_id,identity,owner,username,password_stamp,token_hash,status,origin,created_at,expires_at,platform,error_detail) "
+            "VALUES (?,?,?,?,?,?,'pending',?,?,?,?, '')",
+            (session_id, identity, account.owner, account.username, stamp, _digest(token), origin, now, now + TTL, platform),
         )
+    platform_name = POPUP_PLATFORMS[platform].name if platform in POPUP_PLATFORMS else "抖音"
     return {
         "session_id": session_id, "status": "pending", "expires_in": TTL,
         "launch_url": "videoinsight-login://authorize?" + urlencode({"server": origin, "token": token}),
         "username": account.username,
+        "platform": platform,
+        "platform_name": platform_name,
     }
 
 
@@ -264,10 +317,16 @@ def status(session_id: str, request: Request, response: Response):
         value = row["status"]
         if value in {"pending", "claimed"} and row["expires_at"] <= int(time.time()):
             value = "expired"
-    return {
+        platform = row["platform"] or ""
+        error_detail = row["error_detail"] or ""
+    payload = {
         "session_id": session_id, "status": value, "completed": value == "confirmed",
         "expires_in": max(0, row["expires_at"] - int(time.time())),
+        "platform": platform,
     }
+    if error_detail:
+        payload["message"] = error_detail
+    return payload
 
 
 @router.delete("/cookies/helper/{session_id}")
@@ -305,10 +364,14 @@ def claim(request: Request, response: Response):
             "UPDATE cookie_helper_sessions SET status='claimed',token_hash='',upload_hash=? WHERE session_id=?",
             (_digest(upload_token), row["session_id"]),
         )
+        platform = row["platform"] or ""
+    platform_name = POPUP_PLATFORMS[platform].name if platform in POPUP_PLATFORMS else "抖音"
     return {
         "session_id": row["session_id"], "username": row["username"],
         "server": row["origin"], "upload_token": upload_token,
         "expires_in": max(0, row["expires_at"] - int(time.time())),
+        "platform": platform,
+        "platform_name": platform_name,
     }
 
 
@@ -336,7 +399,7 @@ class CookiePayload(BaseModel):
     cookies: list[CookieItem] = Field(min_length=1, max_length=500)
 
 
-async def _cookies(request: Request) -> list[dict]:
+async def _read_cookie_payload(request: Request) -> list[dict]:
     raw = bytearray()
     async for chunk in request.stream():
         raw.extend(chunk)
@@ -346,27 +409,105 @@ async def _cookies(request: Request) -> list[dict]:
         payload = CookiePayload.model_validate_json(raw)
     except (ValidationError, ValueError):
         raise HTTPException(400, "授权内容格式无效。") from None
-    now = time.time()
     items = []
     for item in payload.cookies:
-        if not is_douyin_domain(item.domain):
-            continue
         if any(c in value for value in (item.name, item.value, item.domain, item.path) for c in "\r\n\t\0"):
             raise HTTPException(400, "授权内容包含非法字符。")
-        if item.expires > 0 and item.expires <= now:
-            continue
         items.append(item.model_dump())
+    return items
+
+
+def _legacy_douyin_cookies(raw_items: list[dict]) -> list[dict]:
+    now = time.time()
+    items = [
+        item for item in raw_items
+        if is_douyin_domain(item["domain"]) and (item["expires"] <= 0 or item["expires"] > now)
+    ]
     if not any(item["name"] in {"sessionid", "sid_tt", "sid_guard"} for item in items):
         raise HTTPException(400, "尚未检测到有效的抖音登录态，请完成登录后重试。")
     return items
+
+
+def _lookup_upload_session(token: str) -> dict | None:
+    with store().connection() as db:
+        row = db.execute(
+            "SELECT * FROM cookie_helper_sessions WHERE upload_hash=?", (_digest(token),),
+        ).fetchone()
+        return dict(row) if row else None
 
 
 @router.post("/cookies/helper/complete")
 async def complete(request: Request, response: Response):
     _no_store(response)
     token = _bearer(request)
-    cookies = await _cookies(request)
+    raw_items = await _read_cookie_payload(request)
+    row = await run_in_threadpool(_lookup_upload_session, token)
+    if row and row.get("platform") in POPUP_PLATFORMS:
+        return await run_in_threadpool(_complete_platform, token, row["platform"], raw_items)
+    cookies = _legacy_douyin_cookies(raw_items)
     return await run_in_threadpool(_complete, token, cookies)
+
+
+def _complete_platform(token: str, platform: str, raw_items: list[dict]) -> dict:
+    from app import platform_cookies_api
+
+    spec = platform_spec(platform)
+    with store().connection() as db:
+        previous = db.execute(
+            "SELECT * FROM cookie_helper_sessions WHERE upload_hash=?", (_digest(token),),
+        ).fetchone()
+        if previous and previous["status"] == "confirmed" and previous["expires_at"] > time.time():
+            stamp = _password_stamp(previous["identity"])
+            if not stamp or not hmac.compare_digest(previous["password_stamp"], stamp):
+                raise HTTPException(410, "账号已变更，请重新授权。")
+            return {"saved": True, "platform": platform, "username": previous["username"], "already_saved": True}
+        row = dict(store().authorized(db, token, upload=True))
+
+    filtered = filter_platform_cookies(raw_items, platform)
+    if not has_platform_login_cookie(filtered, platform):
+        detail = f"尚未检测到有效的{spec.name}登录态，请确认登录完成后重试。"
+        store().mark_failed(row["session_id"], detail)
+        raise HTTPException(400, detail)
+
+    netscape_text = cdp_cookies_to_netscape(filtered, platform)
+    try:
+        normalized, validated_at, expires_at = platform_cookies_api.verify_netscape_candidate(platform, netscape_text)
+    except HTTPException as exc:
+        detail = exc.detail if isinstance(exc.detail, str) else f"{spec.name}登录验证未通过，请重试。"
+        store().mark_failed(row["session_id"], detail)
+        raise
+
+    owner = row["identity"]
+    with platform_cookies_api._lock(owner, platform):
+        with store().connection() as db:
+            current = store().authorized(db, token, upload=True)
+            if current["session_id"] != row["session_id"]:
+                raise HTTPException(409, "授权状态已变更，请重新开始。")
+        metadata = platform_cookies_api.save_verified_netscape(
+            owner,
+            platform,
+            normalized,
+            validated_at=validated_at,
+            expires_at=expires_at,
+            sync_comments=False,
+        )
+        with store().connection() as db:
+            db.execute(
+                "UPDATE cookie_helper_sessions SET status='confirmed', error_detail='' WHERE session_id=?",
+                (row["session_id"],),
+            )
+    from crawler_service.credentials import CredentialStore
+
+    vault = CredentialStore(settings.db_path)
+    synced = platform_cookies_api._metadata(platform, platform_cookies_api._sync_if_available(vault, owner, platform))
+    return {
+        "saved": True,
+        "platform": platform,
+        "count": len(filtered),
+        "username": row["username"],
+        "status": synced["status"],
+        "sync_pending": synced["sync_pending"],
+    }
 
 
 def _complete(token: str, cookies: list[dict]) -> dict:

@@ -940,6 +940,45 @@ html[data-theme] #agent .chat-input {font-size:14px;line-height:1.65;min-height:
 .platform-cookie-card .cookie-textarea:focus {border-color:var(--accent);box-shadow:0 0 0 3px var(--ring)}
 .platform-cookie-card .cookie-textarea::placeholder {-webkit-text-security:none}
 .platform-cookie-status[data-status=active] {background:var(--success-soft);padding:4px 10px;border-radius:24px}
+.platform-cookie-popup-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  margin-bottom: 14px;
+  border-radius: var(--radius);
+  border: var(--hairline);
+  background: var(--surface-muted);
+  font-size: 13px;
+  line-height: 1.6;
+}
+.platform-cookie-popup-banner p { margin: 0; flex: 1 1 280px; }
+.platform-cookie-popup-banner-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.platform-cookie-manual-guide {
+  margin-bottom: 14px;
+  padding: 10px 14px;
+  border-radius: var(--radius);
+  border: var(--hairline);
+  background: var(--surface-muted);
+}
+.platform-cookie-manual-guide > summary,
+.platform-cookie-manual > summary {
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--text-muted);
+  user-select: none;
+}
+.platform-cookie-manual-guide[open] > summary { margin-bottom: 10px; color: var(--text); }
+.platform-cookie-manual {
+  margin-top: 4px;
+  padding-top: 10px;
+  border-top: var(--hairline);
+}
+.platform-cookie-manual[open] > summary { margin-bottom: 8px; color: var(--text); }
+.platform-cookie-manual label { display: block; margin-bottom: 4px; }
+.platform-cookie-manual textarea { width: 100%; margin-bottom: 8px; }
 @media(max-width:1199px){
   .workspace-v2[data-view=detail] #agent {height:max(300px,calc(var(--chat-viewport,100dvh) - 74px))}
 }

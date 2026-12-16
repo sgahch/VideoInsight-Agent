@@ -9,7 +9,7 @@
   <link rel="stylesheet" href="/static/tokens.css?v=20261214-ui2" />
   <link rel="stylesheet" href="/static/styles.css?v=20261213-editorial" />
   <link rel="stylesheet" href="/static/queue.css?v=20261213-editorial" />
-  <link rel="stylesheet" href="/static/workspace.css?v=20261214-ui4" />
+  <link rel="stylesheet" href="/static/workspace.css?v=20261216-popup-login" />
   <link rel="stylesheet" href="/static/study.css?v=20261214-study2" />
   <link rel="stylesheet" href="/static/projects.css?v=20261215-perf1" />
   <link rel="stylesheet" href="/static/share-card.css?v=20261215-v1" />
@@ -599,23 +599,34 @@
           <button class="btn btn-secondary" type="button" data-cookie-refresh disabled>刷新状态</button>
         </header>
 
-        <p class="platform-cookie-help" data-cookie-https-notice role="status" hidden>请通过本项目的 HTTPS 地址打开授权页，再粘贴 Cookie。</p>
-        <ol class="platform-cookie-guide">
-          <li>在电脑的 Edge 或 Chrome 中安装 <a href="https://cookie-editor.com/" target="_blank" rel="noopener noreferrer">Cookie-Editor</a>。</li>
-          <li>
-            打开对应平台官网，确认页面属于该平台后，登录自己的账号。
-            <div class="platform-cookie-sites">
-              <a href="https://www.kuaishou.com/" target="_blank" rel="noopener noreferrer">快手</a>
-              <a href="https://www.douyin.com/" target="_blank" rel="noopener noreferrer">抖音</a>
-              <a href="https://www.bilibili.com/" target="_blank" rel="noopener noreferrer">B站</a>
-              <a href="https://www.youtube.com/" target="_blank" rel="noopener noreferrer">YouTube</a>
-            </div>
-          </li>
-          <li>在工具栏点击 Cookie-Editor，选择 <strong>Export → Netscape</strong>。复制导出文本，粘贴到下方对应的平台，再点「验证并保存」。</li>
-        </ol>
+        <p class="platform-cookie-help" data-cookie-https-notice role="status" hidden>请通过本项目的 HTTPS 地址打开授权页，再进行弹窗登录或粘贴 Cookie。</p>
+
+        <div class="platform-cookie-popup-banner" data-cookie-popup-banner hidden>
+          <p data-cookie-popup-banner-text></p>
+          <div class="platform-cookie-popup-banner-actions">
+            <a class="btn btn-secondary" data-cookie-helper-download href="/cookies/helper/download" hidden>下载登录助手 (Windows v2.0)</a>
+          </div>
+        </div>
+
+        <details class="platform-cookie-manual-guide" data-cookie-manual-guide>
+          <summary>手动粘贴 Cookie-Editor 导出文本（备选 / 手机端 / 非 Windows）</summary>
+          <ol class="platform-cookie-guide">
+            <li>在电脑的 Edge 或 Chrome 中安装 <a href="https://cookie-editor.com/" target="_blank" rel="noopener noreferrer">Cookie-Editor</a>。</li>
+            <li>
+              打开对应平台官网，确认页面属于该平台后，登录自己的账号。
+              <div class="platform-cookie-sites">
+                <a href="https://www.kuaishou.com/" target="_blank" rel="noopener noreferrer">快手</a>
+                <a href="https://www.douyin.com/" target="_blank" rel="noopener noreferrer">抖音</a>
+                <a href="https://www.bilibili.com/" target="_blank" rel="noopener noreferrer">B站</a>
+                <a href="https://www.youtube.com/" target="_blank" rel="noopener noreferrer">YouTube</a>
+              </div>
+            </li>
+            <li>在工具栏点击 Cookie-Editor，选择 <strong>Export → Netscape</strong>。复制导出文本，展开下方对应平台的手动粘贴区，再点「验证并保存」。</li>
+          </ol>
+        </details>
 
         <aside class="platform-cookie-help" aria-label="授权须知">
-          <p><strong>手机用户</strong> 请在电脑端安装插件，登录同一个 VideoInsight 账号并完成授权，再回手机刷新。授权随账号同步，无需再次复制。</p>
+          <p><strong>安全与隔离</strong> 弹窗登录使用独立临时浏览器配置，不读取日常浏览器，登录完成后自动销毁临时目录并加密入库；同账号多端（含手机端）自动同步。</p>
           <p><strong>保护凭据</strong> Cookie 是敏感登录凭据。请只授权本人账号，勿发给他人、贴到聊天中或提交到 Git。</p>
         </aside>
         <p class="platform-cookie-feedback" data-cookie-refresh-feedback role="status"></p>
@@ -626,68 +637,104 @@
               <h2 id="cookieTitle-ks">快手</h2>
               <span class="platform-cookie-status" data-cookie-status data-status="missing">未授权</span>
             </div>
-            <label for="cookieText-ks">Netscape 导出文本</label>
-            <textarea id="cookieText-ks" class="cookie-textarea" rows="3" maxlength="200000"
-              placeholder="在此粘贴快手的导出文本" autocomplete="off" autocapitalize="off"
-              spellcheck="false" autocorrect="off" disabled></textarea>
-            <div class="platform-cookie-actions">
-              <button class="btn" type="submit" data-cookie-submit disabled>验证并保存</button>
+            <div class="platform-cookie-actions platform-cookie-popup-actions">
+              <button class="btn" type="button" data-cookie-popup-start hidden disabled>弹窗登录</button>
+              <button class="btn" type="button" data-cookie-popup-finish hidden>我已登录，读取授权</button>
+              <a class="btn btn-secondary" data-cookie-popup-reopen hidden>重新唤起助手</a>
+              <button class="btn btn-secondary" type="button" data-cookie-popup-cancel hidden>取消</button>
               <button class="btn btn-secondary" type="button" data-cookie-clear disabled>清除授权</button>
               <button class="btn btn-secondary" type="button" data-cookie-sync hidden>重试同步</button>
             </div>
             <p class="platform-cookie-metadata" data-cookie-metadata hidden></p>
             <p class="platform-cookie-feedback" data-cookie-feedback role="status"></p>
+            <details class="platform-cookie-manual" data-cookie-manual>
+              <summary>手动粘贴 Netscape Cookie</summary>
+              <label for="cookieText-ks">Netscape 导出文本</label>
+              <textarea id="cookieText-ks" class="cookie-textarea" rows="3" maxlength="200000"
+                placeholder="在此粘贴快手的导出文本" autocomplete="off" autocapitalize="off"
+                spellcheck="false" autocorrect="off" disabled></textarea>
+              <div class="platform-cookie-actions">
+                <button class="btn btn-secondary" type="submit" data-cookie-submit disabled>验证并保存</button>
+              </div>
+            </details>
           </form>
           <form class="platform-cookie-card" data-cookie-platform="dy" aria-labelledby="cookieTitle-dy" autocomplete="off" novalidate>
             <div class="platform-cookie-card-head">
               <h2 id="cookieTitle-dy">抖音</h2>
               <span class="platform-cookie-status" data-cookie-status data-status="missing">未授权</span>
             </div>
-            <label for="cookieText-dy">Netscape 导出文本</label>
-            <textarea id="cookieText-dy" class="cookie-textarea" rows="3" maxlength="200000"
-              placeholder="在此粘贴抖音的导出文本" autocomplete="off" autocapitalize="off"
-              spellcheck="false" autocorrect="off" disabled></textarea>
-            <div class="platform-cookie-actions">
-              <button class="btn" type="submit" data-cookie-submit disabled>验证并保存</button>
+            <div class="platform-cookie-actions platform-cookie-popup-actions">
+              <button class="btn" type="button" data-cookie-popup-start hidden disabled>弹窗登录</button>
+              <button class="btn" type="button" data-cookie-popup-finish hidden>我已登录，读取授权</button>
+              <a class="btn btn-secondary" data-cookie-popup-reopen hidden>重新唤起助手</a>
+              <button class="btn btn-secondary" type="button" data-cookie-popup-cancel hidden>取消</button>
               <button class="btn btn-secondary" type="button" data-cookie-clear disabled>清除授权</button>
               <button class="btn btn-secondary" type="button" data-cookie-sync hidden>重试同步</button>
             </div>
             <p class="platform-cookie-metadata" data-cookie-metadata hidden></p>
             <p class="platform-cookie-feedback" data-cookie-feedback role="status"></p>
+            <details class="platform-cookie-manual" data-cookie-manual>
+              <summary>手动粘贴 Netscape Cookie</summary>
+              <label for="cookieText-dy">Netscape 导出文本</label>
+              <textarea id="cookieText-dy" class="cookie-textarea" rows="3" maxlength="200000"
+                placeholder="在此粘贴抖音的导出文本" autocomplete="off" autocapitalize="off"
+                spellcheck="false" autocorrect="off" disabled></textarea>
+              <div class="platform-cookie-actions">
+                <button class="btn btn-secondary" type="submit" data-cookie-submit disabled>验证并保存</button>
+              </div>
+            </details>
           </form>
           <form class="platform-cookie-card" data-cookie-platform="bili" aria-labelledby="cookieTitle-bili" autocomplete="off" novalidate>
             <div class="platform-cookie-card-head">
               <h2 id="cookieTitle-bili">B站</h2>
               <span class="platform-cookie-status" data-cookie-status data-status="missing">未授权</span>
             </div>
-            <label for="cookieText-bili">Netscape 导出文本</label>
-            <textarea id="cookieText-bili" class="cookie-textarea" rows="3" maxlength="200000"
-              placeholder="在此粘贴B站的导出文本" autocomplete="off" autocapitalize="off"
-              spellcheck="false" autocorrect="off" disabled></textarea>
-            <div class="platform-cookie-actions">
-              <button class="btn" type="submit" data-cookie-submit disabled>验证并保存</button>
+            <div class="platform-cookie-actions platform-cookie-popup-actions">
+              <button class="btn" type="button" data-cookie-popup-start hidden disabled>弹窗登录</button>
+              <button class="btn" type="button" data-cookie-popup-finish hidden>我已登录，读取授权</button>
+              <a class="btn btn-secondary" data-cookie-popup-reopen hidden>重新唤起助手</a>
+              <button class="btn btn-secondary" type="button" data-cookie-popup-cancel hidden>取消</button>
               <button class="btn btn-secondary" type="button" data-cookie-clear disabled>清除授权</button>
               <button class="btn btn-secondary" type="button" data-cookie-sync hidden>重试同步</button>
             </div>
             <p class="platform-cookie-metadata" data-cookie-metadata hidden></p>
             <p class="platform-cookie-feedback" data-cookie-feedback role="status"></p>
+            <details class="platform-cookie-manual" data-cookie-manual>
+              <summary>手动粘贴 Netscape Cookie</summary>
+              <label for="cookieText-bili">Netscape 导出文本</label>
+              <textarea id="cookieText-bili" class="cookie-textarea" rows="3" maxlength="200000"
+                placeholder="在此粘贴B站的导出文本" autocomplete="off" autocapitalize="off"
+                spellcheck="false" autocorrect="off" disabled></textarea>
+              <div class="platform-cookie-actions">
+                <button class="btn btn-secondary" type="submit" data-cookie-submit disabled>验证并保存</button>
+              </div>
+            </details>
           </form>
           <form class="platform-cookie-card" data-cookie-platform="youtube" aria-labelledby="cookieTitle-youtube" autocomplete="off" novalidate>
             <div class="platform-cookie-card-head">
               <h2 id="cookieTitle-youtube">YouTube</h2>
               <span class="platform-cookie-status" data-cookie-status data-status="missing">未授权</span>
             </div>
-            <label for="cookieText-youtube">Netscape 导出文本</label>
-            <textarea id="cookieText-youtube" class="cookie-textarea" rows="3" maxlength="200000"
-              placeholder="在此粘贴YouTube的导出文本" autocomplete="off" autocapitalize="off"
-              spellcheck="false" autocorrect="off" disabled></textarea>
-            <div class="platform-cookie-actions">
-              <button class="btn" type="submit" data-cookie-submit disabled>验证并保存</button>
+            <div class="platform-cookie-actions platform-cookie-popup-actions">
+              <button class="btn" type="button" data-cookie-popup-start hidden disabled>弹窗登录</button>
+              <button class="btn" type="button" data-cookie-popup-finish hidden>我已登录，读取授权</button>
+              <a class="btn btn-secondary" data-cookie-popup-reopen hidden>重新唤起助手</a>
+              <button class="btn btn-secondary" type="button" data-cookie-popup-cancel hidden>取消</button>
               <button class="btn btn-secondary" type="button" data-cookie-clear disabled>清除授权</button>
               <button class="btn btn-secondary" type="button" data-cookie-sync hidden>重试同步</button>
             </div>
             <p class="platform-cookie-metadata" data-cookie-metadata hidden></p>
             <p class="platform-cookie-feedback" data-cookie-feedback role="status"></p>
+            <details class="platform-cookie-manual" data-cookie-manual>
+              <summary>手动粘贴 Netscape Cookie</summary>
+              <label for="cookieText-youtube">Netscape 导出文本</label>
+              <textarea id="cookieText-youtube" class="cookie-textarea" rows="3" maxlength="200000"
+                placeholder="在此粘贴YouTube的导出文本" autocomplete="off" autocapitalize="off"
+                spellcheck="false" autocorrect="off" disabled></textarea>
+              <div class="platform-cookie-actions">
+                <button class="btn btn-secondary" type="submit" data-cookie-submit disabled>验证并保存</button>
+              </div>
+            </details>
           </form>
         </div>
       </section>
@@ -836,7 +883,7 @@
   <script src="/static/comment-utils.js?v=20261211-history"></script>
   <script src="/static/task-comments.js?v=20261213-pages"></script>
   <script src="/static/queue.js?v=20261215-dlg1"></script>
-  <script src="/static/platform-cookies.js?v=20261202-cookie-https"></script>
+  <script src="/static/platform-cookies.js?v=20261216-popup-login"></script>
   <script src="/static/client-identity.js?v=20261127"></script>
   <script src="/static/resumable-upload.js?v=20261126-upload1"></script>
   <script src="/static/asr-settings.js?v=20261205-sensevoice"></script>

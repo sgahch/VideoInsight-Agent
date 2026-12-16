@@ -18,11 +18,29 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 import websocket
 
 
-VERSION = "1.0.1"
+from local_helper.plain_browser import (
+    POPUP_PLATFORMS,
+    PlainBrowserCancelled,
+    PlainBrowserEnvironmentError,
+    PlainBrowserError,
+    PlainBrowserLoginSession,
+    filter_platform_cookies,
+    has_platform_login_cookie,
+    platform_spec,
+)
+
+
+VERSION = "2.0.0"
 SCHEME = "videoinsight-login"
-SITE = "https://206.187.222.21"
+SITE = "https://38.76.203.181:8443"
 TRUSTED_SERVERS = frozenset({
-    SITE, "http://127.0.0.1:8000", "http://localhost:8000", "http://127.0.0.1:8003",
+    SITE,
+    "https://206.187.222.21",
+    "https://localhost:8000",
+    "https://127.0.0.1:8000",
+    "http://127.0.0.1:8000",
+    "http://localhost:8000",
+    "http://127.0.0.1:8003",
 })
 DOUYIN_URL = "https://www.douyin.com/"
 BILIBILI_LOGIN_URL = "https://passport.bilibili.com/login"
@@ -108,15 +126,28 @@ class HelperClient:
                 raise HelperError("网站响应格式异常。")
             return result
         except HTTPError as exc:
+            server_detail = None
+            try:
+                err_raw = exc.read(4096)
+                err_data = json.loads(err_raw) if err_raw else None
+                if isinstance(err_data, dict) and isinstance(err_data.get("detail"), str):
+                    candidate = err_data["detail"].strip()
+                    if candidate and len(candidate) <= 200 and not any(c in candidate for c in "\r\n\0"):
+                        server_detail = candidate
+            except Exception:
+                server_detail = None
             messages = {
-                400: "授权内容无效，请重新登录抖音。",
+                400: "授权内容无效，请重新登录目标平台。",
                 401: "授权凭证无效，请回到网站重新开始。",
                 409: "授权已结束或已被替换，请回到网站重新开始。",
                 410: "授权已过期或账号已变更，请重新开始。",
                 413: "授权内容超过大小限制。",
-                429: "操作过于频繁，请稍后重试。",
+                422: "平台未确认本次登录有效，请确认已登录本人账号后重试。",
+                429: "操作过于频繁或平台暂时限制验证，请稍后重试。",
+                503: "连接平台验证超时或服务暂时不可用，请稍后重试。",
             }
-            raise HelperError(messages.get(exc.code, "网站暂时无法保存授权，请稍后重试。")) from None
+            chosen = server_detail if (server_detail and exc.code in {400, 422, 429, 503}) else messages.get(exc.code, "网站暂时无法保存授权，请稍后重试。")
+            raise HelperError(chosen) from None
         except (URLError, TimeoutError, OSError):
             raise NetworkError("无法安全连接网站，请检查网络和系统时间后重试。") from None
         except (ValueError, TypeError):
@@ -454,6 +485,135 @@ def capture_and_save(
         try:
             browser.close()
         except (HelperError, OSError, subprocess.SubprocessError):
+            if not failed:
+                if result and result.get("saved"):
+                    result["cleanup_warning"] = True
+                else:
+                    raise
+
+
+def capture_platform_and_save(
+    client: HelperClient,
+    claim: dict,
+    cancelled: threading.Event,
+    finish_requested: threading.Event,
+    update,
+    *,
+    on_opened=None,
+    browser_factory=None,
+    startup_grace: float = 4.0,
+    poll_interval: float = 1.5,
+) -> dict:
+    """Two-stage plain-browser + headless-CDP capture flow for all 4 platforms."""
+    platform = str(claim.get("platform") or "").strip().lower() or "dy"
+    spec = platform_spec(platform)
+    token = claim["upload_token"]
+    deadline = time.monotonic() + min(int(claim["expires_in"]), 600)
+    wake = threading.Event()
+    browser = (
+        browser_factory(platform, private_home())
+        if browser_factory is not None
+        else PlainBrowserLoginSession(platform, private_home())
+    )
+    result = None
+    try:
+        if cancelled.is_set():
+            raise Cancelled("已取消登录。")
+        client.post("progress", token)
+        if cancelled.is_set():
+            raise Cancelled("已取消登录。")
+
+        update(f"正在打开普通浏览器窗口登录 {spec.name}…")
+        browser_name = browser.open_plain(cancelled)
+        opened_at = time.monotonic()
+        if on_opened is not None:
+            on_opened(browser_name)
+        update(
+            f"已在 {browser_name} 窗口打开 {spec.name}。请正常登录并看到头像后关闭该窗口，"
+            "或回到助手点「我已登录，读取授权」。"
+        )
+
+        next_check = 0.0
+        network_failures = 0
+        ready_to_read = False
+        while time.monotonic() < deadline:
+            if cancelled.is_set():
+                raise Cancelled("已取消登录。")
+            if finish_requested.is_set():
+                ready_to_read = True
+                break
+            if time.monotonic() >= next_check:
+                try:
+                    client.post("progress", token)
+                    network_failures = 0
+                except NetworkError:
+                    network_failures += 1
+                    if network_failures >= 3:
+                        raise
+                    update("与网站连接暂时中断，正在重连…")
+                next_check = time.monotonic() + 5.0
+            if time.monotonic() - opened_at >= startup_grace and not browser.is_plain_open():
+                ready_to_read = True
+                break
+            # Poll finish/cancel promptly (every 0.25s slice) so clicking the button feels instant.
+            slice_end = min(deadline, time.monotonic() + poll_interval)
+            while time.monotonic() < slice_end:
+                if cancelled.is_set():
+                    raise Cancelled("已取消登录。")
+                if finish_requested.is_set():
+                    ready_to_read = True
+                    break
+                wake.wait(0.2)
+            if ready_to_read:
+                break
+
+        if not ready_to_read:
+            raise HelperError("本次授权已过期，请回到网站重新开始。")
+
+        update(f"正在关闭 {browser_name} 并通过后台安全读取 {spec.name} 登录凭据…")
+        raw_cookies = browser.read_cookies_after_close(cancelled)
+        items = filter_platform_cookies(raw_cookies, platform)
+        if not has_platform_login_cookie(items, platform):
+            raise HelperError(
+                f"未检测到 {spec.name} 的已登录凭据：请确认在弹出窗口完成登录、"
+                "看到账号头像或首页后再关闭窗口。"
+            )
+        if cancelled.is_set():
+            raise Cancelled("已取消登录。")
+
+        update(f"已读取 {spec.name} 凭据，正在向网站核验并加密保存…")
+        try:
+            result = client.post("complete", token, {"cookies": items})
+        except NetworkError:
+            if cancelled.wait(1):
+                raise Cancelled("已取消登录。") from None
+            result = client.post("complete", token, {"cookies": items})
+        if not result.get("saved"):
+            raise HelperError("网站未确认保存成功，请重新授权。")
+        return result
+    except PlainBrowserCancelled as exc:
+        try:
+            client.post("fail", token, failed=False)
+        except HelperError:
+            pass
+        raise Cancelled(str(exc) or "已取消登录。") from None
+    except (PlainBrowserEnvironmentError, PlainBrowserError) as exc:
+        try:
+            client.post("fail", token, failed=True)
+        except HelperError:
+            pass
+        raise HelperError(str(exc)) from None
+    except BaseException as exc:
+        try:
+            client.post("fail", token, failed=not isinstance(exc, Cancelled))
+        except HelperError:
+            pass
+        raise
+    finally:
+        failed = sys.exc_info()[0] is not None
+        try:
+            browser.close()
+        except (PlainBrowserError, HelperError, OSError, subprocess.SubprocessError):
             if not failed:
                 if result and result.get("saved"):
                     result["cleanup_warning"] = True

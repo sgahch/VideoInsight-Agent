@@ -14,11 +14,13 @@ from app import account_auth, comment_login_api, comments_api
 from app.config import Settings, settings
 from app.cookies import PLATFORM_COOKIE_DOMAINS, ExpiredPlatformCookies, normalize_platform_netscape, platform_cookie_expiry
 from app.platform_cookie_verification import PlatformVerificationError, verify_platform_cookie
+from app.platform_popup_login import local_popup_capabilities, popup_login_manager
 from crawler_service.credentials import CredentialConflict, CredentialError, CredentialStore, service_owner
 
 
 COMMENT_PLATFORMS = frozenset({"ks", "dy", "bili"})
 _WRITES = tuple(RLock() for _ in range(32))
+_UNSET = object()
 _MAX_BODY = 260_000
 _PRIVATE_HEADERS = {"Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer"}
 
@@ -126,16 +128,14 @@ def _sync_if_available(vault, owner, platform):
         return vault.public(owner, platform)
 
 
-def _verify_and_save(request, owner, platform, content):
+def verify_netscape_candidate(platform: str, content: str) -> tuple[str, float, int | None]:
+    """Normalize and probe candidate Netscape text against the real platform."""
     try:
         text = normalize_platform_netscape(content, platform)
     except ExpiredPlatformCookies as exc:
         raise HTTPException(422, str(exc)) from None
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from None
-    account_auth._check_rate_limit(request, "platform-cookie-" + platform)
-    vault = CredentialStore(settings.db_path)
-    previous = vault.public(owner, platform)
     try:
         verify_platform_cookie(platform, text)
     except PlatformVerificationError as exc:
@@ -146,26 +146,148 @@ def _verify_and_save(request, owner, platform, content):
     expires_at = platform_cookie_expiry(text, platform)
     if expires_at is not None and expires_at <= validated_at:
         raise HTTPException(422, "Cookie 已在验证期间过期，请重新导出。")
+    return text, validated_at, expires_at
+
+
+def save_verified_netscape(
+    owner: str,
+    platform: str,
+    text: str,
+    *,
+    validated_at: float,
+    expires_at: int | None,
+    validate_owner=None,
+    expected_revision=_UNSET,
+    sync_comments: bool = True,
+) -> dict:
+    vault = CredentialStore(settings.db_path)
     needs_sync = platform in COMMENT_PLATFORMS
     try:
         with _lock(owner, platform):
-            if comment_login_api.identity(request) != owner:
+            if validate_owner is not None and not validate_owner():
                 raise HTTPException(401, "网站登录已变更，请重新登录。")
-            vault.save(owner, platform, text, expires_at=expires_at, verified_at=validated_at,
-                       status="pending_sync" if needs_sync else "active", sync_pending=needs_sync,
-                       expected_revision=previous["revision"])
-            return _metadata(platform, _sync_if_available(vault, owner, platform))
+            save_kwargs = {
+                "expires_at": expires_at,
+                "verified_at": validated_at,
+                "status": "pending_sync" if needs_sync else "active",
+                "sync_pending": needs_sync,
+            }
+            if expected_revision is not _UNSET:
+                save_kwargs["expected_revision"] = expected_revision
+            vault.save(owner, platform, text, **save_kwargs)
+            record = _sync_if_available(vault, owner, platform) if sync_comments else vault.public(owner, platform)
+            return _metadata(platform, record)
     except CredentialConflict as exc:
         raise HTTPException(409, str(exc)) from None
     except CredentialError:
         raise HTTPException(503, "授权加密存储暂时不可用，请稍后重试。") from None
 
 
+def _verify_and_save(request, owner, platform, content):
+    try:
+        normalize_platform_netscape(content, platform)
+    except ExpiredPlatformCookies as exc:
+        raise HTTPException(422, str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    account_auth._check_rate_limit(request, "platform-cookie-" + platform)
+    vault = CredentialStore(settings.db_path)
+    previous = vault.public(owner, platform)
+    text, validated_at, expires_at = verify_netscape_candidate(platform, content)
+    return save_verified_netscape(
+        owner,
+        platform,
+        text,
+        validated_at=validated_at,
+        expires_at=expires_at,
+        validate_owner=lambda: comment_login_api.identity(request) == owner,
+        expected_revision=previous["revision"],
+    )
+
+
+def _popup_capabilities_payload(request: Request) -> dict[str, object]:
+    from app import local_login
+
+    local_caps = local_popup_capabilities(request)
+    helper_caps = local_login.capabilities(request, settings)
+    return {
+        **local_caps,
+        "helper_available": bool(helper_caps.get("available")),
+        "helper_download_url": helper_caps.get("download_url"),
+        "helper_username": helper_caps.get("username"),
+    }
+
+
 @router.get("")
 def status(request: Request, response: Response):
     owner = _owner(request, response)
     vault = CredentialStore(settings.db_path)
-    return {"platforms": [_metadata(platform, vault.public(owner, platform)) for platform in PLATFORM_COOKIE_DOMAINS]}
+    return {
+        "platforms": [_metadata(platform, vault.public(owner, platform)) for platform in PLATFORM_COOKIE_DOMAINS],
+        "popup_login": _popup_capabilities_payload(request),
+    }
+
+
+@router.post("/{platform}/popup/start")
+def start_popup(platform: str, request: Request, response: Response):
+    owner = _owner(request, response, mutation=True)
+    _checked_platform(platform)
+    caps = local_popup_capabilities(request)
+    if not caps["local_available"]:
+        reason = caps["local_reason"]
+        if reason == "remote":
+            raise HTTPException(403, "当前为远程访问，无法在服务端弹出窗口，请使用本机登录助手或手动粘贴。")
+        raise HTTPException(503, str(reason or "当前环境暂不支持本机弹窗登录。"))
+    account_auth._check_rate_limit(request, "platform-popup-" + platform)
+    vault = CredentialStore(settings.db_path)
+    initial_revision = vault.public(owner, platform)["revision"]
+
+    def validate() -> bool:
+        try:
+            return comment_login_api.identity(request) == owner
+        except HTTPException:
+            return False
+
+    def save_captured(netscape_text: str, still_valid) -> dict:
+        text, validated_at, expires_at = verify_netscape_candidate(platform, netscape_text)
+        return save_verified_netscape(
+            owner,
+            platform,
+            text,
+            validated_at=validated_at,
+            expires_at=expires_at,
+            validate_owner=still_valid,
+            expected_revision=initial_revision,
+        )
+
+    return popup_login_manager.start(
+        owner,
+        platform,
+        home=settings.db_path.parent / "platform-popup",
+        validate=validate,
+        save_captured=save_captured,
+    )
+
+
+@router.get("/{platform}/popup/{session_id}")
+def popup_status(platform: str, session_id: str, request: Request, response: Response):
+    owner = _owner(request, response)
+    _checked_platform(platform)
+    return popup_login_manager.status(session_id, owner, platform)
+
+
+@router.post("/{platform}/popup/{session_id}/finish")
+def popup_finish(platform: str, session_id: str, request: Request, response: Response):
+    owner = _owner(request, response, mutation=True)
+    _checked_platform(platform)
+    return popup_login_manager.finish(session_id, owner, platform)
+
+
+@router.delete("/{platform}/popup/{session_id}")
+def popup_cancel(platform: str, session_id: str, request: Request, response: Response):
+    owner = _owner(request, response, mutation=True)
+    _checked_platform(platform)
+    return popup_login_manager.cancel(session_id, owner, platform)
 
 
 @router.post("/{platform}/verify")
@@ -190,8 +312,11 @@ async def verify(platform: str, request: Request, response: Response):
 def clear(platform: str, request: Request, response: Response):
     owner = _owner(request, response, mutation=True)
     _checked_platform(platform)
+    popup_login_manager.cancel_for_owner(owner, platform)
     vault = CredentialStore(settings.db_path)
+    from app import local_login
     with _lock(owner, platform):
+        local_login._store(settings.db_path).invalidate_platform(owner, platform)
         vault.revoke(owner, platform, managed=True, sync_pending=platform in COMMENT_PLATFORMS)
         return _metadata(platform, _sync_if_available(vault, owner, platform))
 
