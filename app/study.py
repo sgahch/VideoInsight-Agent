@@ -55,7 +55,7 @@ def study_document(result: AnalysisResult) -> StudyDocument:
     legacy_study = result.diagnostics.get("legacy_study_transcript") is True
     if not segments or result.media.source_kind == "image_post" or legacy_study:
         text = result.transcript
-        separators = r"\r?\n\r?\n(?=\[图片 \d+\]\r?\n)" if result.media.source_kind == "image_post" else r"\r?\n"
+        separators = r"\r?\n\r?\n(?=(?:\[图片 \d+\]|\[配乐/语音逐字稿\])\r?\n)" if result.media.source_kind == "image_post" else r"\r?\n"
         segments = [(line.strip(), None, None) for line in re.split(separators, text) if line.strip()]
     blocks: list[StudyBlock] = []
     for paragraph, (text, start, end) in enumerate(segments):

@@ -23,6 +23,7 @@ from app.config import settings
 from app.account_auth import ACCOUNT_OWNER_PREFIX, _check_origin, account_owner, login_required, router as account_router
 from app.api_keys import current_api_key, router as api_keys_router
 from app.mcp_server import create_mcp_router
+from app import comments_api
 from app.comments_api import private_service_params, router as comments_router, service_request
 from app.adapters.asr import format_transcript
 from app.adapters.bilibili import preview_bilibili_batch
@@ -517,9 +518,12 @@ def preview_bilibili_links(payload: BilibiliBatchPreview, request: Request, resp
 @app.post("/analyze", response_model=AnalyzeResponse, status_code=202)
 def submit_analysis(
     request: AnalyzeRequest,
+    http_request: Request,
     x_client_id: str | None = Header(default=None, description="客户端身份标识（浏览器持久化 UUID）"),
     idempotency_key: Annotated[UUID4 | None, Header()] = None,
 ) -> AnalyzeResponse:
+    _check_origin(http_request)
+    local_interactive = comments_api.can_auto_interactive_douyin(http_request, settings)
     if current_api_key() is not None:
         # Never trust request-body client_id when authenticated by a personal API Key.
         request.client_id = _client_id_from_header(x_client_id)
@@ -572,7 +576,8 @@ def submit_analysis(
         else:
             task = task_store.create(request, task_id=task_id, owner_id=owner_id)
             try:
-                task_queue.submit(task.task_id, task_store, run_analysis_task, task.task_id, request, task_store)
+                task_queue.submit(task.task_id, task_store, run_analysis_task, task.task_id, request, task_store,
+                                  local_interactive)
             except TaskQueueFull as exc:
                 task_store.delete(task.task_id)
                 raise HTTPException(status_code=429, detail=str(exc), headers={"Retry-After": "3"}) from exc
@@ -1321,7 +1326,8 @@ def _task_transcript(result: AnalysisResult) -> str:
 def _chat_metadata(result: AnalysisResult) -> dict[str, str]:
     media = result.media
     return _build_metadata(title=media.title, author=media.author, duration=media.duration,
-                           url=media.source_url, source_kind=media.source_kind, image_count=media.image_count)
+                           url=media.source_url, source_kind=media.source_kind, image_count=media.image_count,
+                           audio_used_for_transcript=bool((result.diagnostics or {}).get("audio_used_for_transcript")))
 
 
 def _remove_task_files(task_id: str) -> None:

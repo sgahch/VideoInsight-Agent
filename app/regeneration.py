@@ -96,7 +96,9 @@ class RegenerationStore:
             # Preserve public provenance and the existing comment job reference.
             result.diagnostics = {
                 k: v for k, v in result.diagnostics.items()
-                if k.startswith('asr_') or k in ('comment_job_id', 'comments_source')
+                if k.startswith('asr_') or k in ('comment_job_id', 'comments_source',
+                    'audio_used_for_transcript', 'audio_asr_provider', 'audio_asr_model',
+                    'audio_asr_status', 'ocr_seconds')
             }
             result.diagnostics.update(transcript_complete=True, source_task_id=source_id,
                 source_transcript_sha256=hashlib.sha256(result.transcript.encode()).hexdigest(),
@@ -160,7 +162,8 @@ def run_regeneration_task(task_id, request, store, runtime_settings):
         llm = workflow._select_llm(request, use_mock, runtime_settings)
         metadata = workflow._build_metadata(title=result.media.title, author=result.media.author,
             duration=result.media.duration, url=result.media.source_url,
-            source_kind=result.media.source_kind, image_count=result.media.image_count)
+            source_kind=result.media.source_kind, image_count=result.media.image_count,
+            audio_used_for_transcript=bool((result.diagnostics or {}).get("audio_used_for_transcript")))
         workflow._generate_live_output(result, llm, result.transcript, metadata,
             guarded_update,
             workflow.render_comments_block(result.comments)

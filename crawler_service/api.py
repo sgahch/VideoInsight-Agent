@@ -220,6 +220,7 @@ def schedule(job_id: str):
 class Start(BaseModel):
     url: str = Field(min_length=5, max_length=5000)
     owner: str = Field(max_length=200)
+    interactive: bool = False
 
 
 class Cookies(BaseModel):
@@ -358,7 +359,10 @@ def start(payload: Start):
         job = store.create(payload.owner, payload.url, engine=engine_for_platform(platform_for_url(payload.url)))
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    schedule(job["id"])
+    with lock:
+        if payload.interactive and sys.platform == "win32" and job["platform"] == "dy":
+            interactive_retries.add(job["id"])
+        schedule(job["id"])
     return job
 
 
@@ -379,7 +383,9 @@ def import_browser(payload: BrowserImport):
 
 @app.get("/jobs/{job_id}")
 def get_job(job_id: str, owner: str):
-    job = owned(job_id, owner)
+    with lock:
+        job = owned(job_id, owner)
+        job["retry_pending"] = job_id in retry_requested
     if (job["platform"] == "dy" and job["status"] in {"blocked", "partial"}
             and job["message"].startswith("抖音人机验证窗口加载抖音页面超时")):
         job["message"] = "抖音作品页加载失败，页面响应超时。授权和已有评论已保留。"
@@ -412,6 +418,7 @@ def retry(job_id: str, owner: str, interactive: bool = False, verify: bool = Fal
                 raise HTTPException(409, "此任务当前无法打开抖音验证页，请刷新任务。")
             verify_retries.add(job_id)
         if job["status"] in {"queued", "running", "completed"}:
+            job["retry_pending"] = job_id in retry_requested
             return job
         if (interactive and sys.platform == "win32" and job["platform"] == "dy"
                 and job["status"] in {"blocked", "partial"}
@@ -427,7 +434,9 @@ def retry(job_id: str, owner: str, interactive: bool = False, verify: bool = Fal
         else:
             interactive_retries.discard(job_id)
             verify_retries.discard(job_id)
-    return owned(job_id, owner)
+        job = owned(job_id, owner)
+        job["retry_pending"] = job_id in retry_requested
+        return job
 
 
 @app.post("/jobs/{job_id}/cancel")

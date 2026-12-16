@@ -94,6 +94,11 @@ class ReusedTranscript:
     asr_provider: str | None
     asr_model: str | None
     media_duration: float | None
+    audio_used_for_transcript: bool = False
+    audio_asr_provider: str | None = None
+    audio_asr_model: str | None = None
+    audio_asr_status: str | None = None
+    ocr_seconds: float | None = None
 
 
 @dataclass(frozen=True)
@@ -112,7 +117,11 @@ def _has_usable_transcript(task: TaskRecord, *, require_timestamps: bool, allow_
     complete = task.status.value == "succeeded" or result.diagnostics.get("transcript_complete") is True
     if not complete:
         return False
-    if require_timestamps:
+    if (result.media.source_kind == "image_post"
+            and result.diagnostics.get("audio_used_for_transcript") is False
+            and result.diagnostics.get("audio_asr_status") is None):
+        return False
+    if require_timestamps and result.media.source_kind != "image_post":
         has_real_timestamps = bool(
             result.diagnostics.get("asr_timestamps") is True
             and any(s.end > s.start for s in result.segments)
@@ -178,6 +187,11 @@ def resolve_reuse(
                 asr_provider=diag.get("asr_provider"),
                 asr_model=diag.get("asr_model"),
                 media_duration=diag.get("media_duration_seconds") or source.result.media.duration,
+                audio_used_for_transcript=bool(diag.get("audio_used_for_transcript")),
+                audio_asr_provider=diag.get("audio_asr_provider"),
+                audio_asr_model=diag.get("audio_asr_model"),
+                audio_asr_status=diag.get("audio_asr_status"),
+                ocr_seconds=diag.get("ocr_seconds"),
             ), None
 
     for source in ordered:

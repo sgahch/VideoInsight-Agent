@@ -1426,8 +1426,11 @@
     }
     if (els.contentSourceNotice) {
       els.contentSourceNotice.hidden = !isImagePost && !isSubtitle && !isBilibiliSubtitle;
+      const imageHasAudio = Boolean(task.result.diagnostics?.audio_used_for_transcript);
       els.contentSourceNotice.textContent = isImagePost
-        ? `图片文字按原图编号排列，共 ${task.result.media.image_count} 张。总结依据为图片文字与作品说明。`
+        ? (imageHasAudio
+          ? `图片文字按原图编号排列，共 ${task.result.media.image_count} 张，并已提取配乐/语音逐字稿。总结依据为图片文字、作品说明与配乐语音。`
+          : `图片文字按原图编号排列，共 ${task.result.media.image_count} 张。总结依据为图片文字与作品说明。`)
         : isSubtitle ? '正文和时间轴来自上传的字幕。'
         : isBilibiliSubtitle ? '正文和时间轴来自 B 站字幕。' : '';
     }

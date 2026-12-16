@@ -3,9 +3,12 @@ from __future__ import annotations
 import json
 import logging
 import traceback
+from concurrent.futures import Future
+from contextvars import copy_context
 from dataclasses import replace
 from collections.abc import Callable
 from pathlib import Path
+from threading import Thread
 from time import perf_counter
 
 from app.adapters.asr import format_transcript, select_transcriber
@@ -57,6 +60,7 @@ def _build_metadata(
     url: str,
     source_kind: str = 'video',
     image_count: int = 0,
+    audio_used_for_transcript: bool = False,
 ) -> dict[str, str]:
     metadata = {
         "video_title": title or "未知标题",
@@ -68,9 +72,8 @@ def _build_metadata(
         metadata['source_kind'] = source_kind
         metadata['duration'] = f'图文作品，共 {image_count} 张图片'
         metadata['content_scope'] = (
-            f'来源是抖音图文作品，正文按 {image_count} 张图片的原顺序排列。'
-            '总结只依据可辨图片文字及作品说明。能定位的要点用「图 N」注明来源。'
-            '跳过台标、相机参数和无意义的识别碎片。保留不确定的归属，使用图号而非时间戳。'
+            '图片文字按原图编号排列，并已提取配乐/语音逐字稿；请综合图片正文、作品说明与配乐/语音内容总结，注意区分旁白语音与纯背景歌词。'
+            if audio_used_for_transcript else '仅识别图片正文与作品说明，配乐没有作为文字依据。'
         )
     elif source_kind in {'subtitle', 'bilibili_subtitle'}:
         metadata['source_kind'] = source_kind
@@ -219,7 +222,8 @@ def generate_result_title(output: str, mode: AnalysisMode, fallback: str | None 
     return fallback_name or mode_name
 
 
-def run_analysis_task(task_id: str, request: AnalyzeRequest, store: SQLiteTaskStore) -> None:
+def run_analysis_task(task_id: str, request: AnalyzeRequest, store: SQLiteTaskStore,
+                      local_interactive: bool = False) -> None:
     pinned = execution_registry.current_generation(task_id)
     current = store.get(task_id)
     if current is None or current.status.value == "paused":
@@ -246,6 +250,7 @@ def run_analysis_task(task_id: str, request: AnalyzeRequest, store: SQLiteTaskSt
             owner_id=current.owner_id,
             current_task=current,
             write_result_file=False,
+            local_interactive=local_interactive,
         )
         execution_registry.raise_if_stopped(task_id)
     except TaskInterrupted as exc:
@@ -382,6 +387,73 @@ def _generate_live_output(
                 pass
 
 
+def _image_audio_transcript(media, task_id: str, runtime_settings: Settings, use_mock: bool):
+    """Bound optional ASR (including provider selection/retries) without blocking OCR.
+
+    A non-cooperative SDK may finish after the deadline. Its daemon thread has no
+    reporter or result callback, and its late result is never published.
+    """
+    execution_registry.raise_if_stopped(task_id)
+    diagnostics = {"audio_used_for_transcript": False, "audio_asr_status": "none",
+                   "transcribe_seconds": 0}
+    started = None
+    try:
+        if media.audio_path is None or not media.audio_path.is_file() or media.audio_path.stat().st_size <= 0:
+            return "", diagnostics, None
+        started = perf_counter()
+        timeout = min(getattr(runtime_settings, "image_ocr_timeout_seconds", 120), 90)
+        audio_settings = replace(runtime_settings, asr_require_timestamps=False)
+        future = Future()
+
+        def transcribe():
+            try:
+                execution_registry.raise_if_stopped(task_id)
+                audio_transcriber = select_transcriber(audio_settings, bool(use_mock))
+                audio_segments = audio_transcriber.transcribe(media.audio_path, task_id, reporter=None)
+                execution_registry.raise_if_stopped(task_id)
+                future.set_result((audio_transcriber, audio_segments, perf_counter() - started))
+            except BaseException as exc:
+                future.set_exception(exc)
+
+        context = copy_context()
+        Thread(target=context.run, args=(transcribe,), name=f"image-audio-{task_id}", daemon=True).start()
+        deadline = started + timeout
+        while not future.done():
+            execution_registry.raise_if_stopped(task_id)
+            remaining = deadline - perf_counter()
+            if remaining <= 0:
+                raise TimeoutError()
+            try:
+                future.result(timeout=min(remaining, .1))
+            except TimeoutError:
+                if future.done():
+                    raise
+        execution_registry.raise_if_stopped(task_id)
+        audio_transcriber, audio_segments, elapsed = future.result()
+        text = "\n".join(seg.text.strip() for seg in audio_segments if seg.text and seg.text.strip())
+        diagnostics.update(audio_used_for_transcript=bool(text), audio_asr_status="ok" if text else "empty",
+                           transcribe_seconds=round(elapsed, 2))
+        duration = getattr(audio_transcriber, "last_duration", None)
+        if duration is None:
+            duration = media.duration
+        if text:
+            actual = getattr(audio_transcriber, "diagnostics", {}) or {}
+            diagnostics.update(
+                audio_asr_provider=actual.get("asr_provider") or ("mock" if use_mock else runtime_settings.asr_provider),
+                audio_asr_model=actual.get("asr_model") or ("mock" if use_mock else runtime_settings.asr_model),
+            )
+        return text, diagnostics, duration
+    except TaskInterrupted:
+        raise
+    except Exception as exc:
+        diagnostics.update(audio_asr_status="failed",
+                           audio_asr_error_category=getattr(exc, "category", None) or type(exc).__name__,
+                           transcribe_seconds=round(perf_counter() - started, 2) if started is not None else 0)
+        return "", diagnostics, None
+    finally:
+        execution_registry.raise_if_stopped(task_id)
+
+
 def analyze(
     request: AnalyzeRequest,
     task_id: str,
@@ -392,6 +464,7 @@ def analyze(
     owner_id: str | None = None,
     current_task: object | None = None,
     write_result_file: bool = True,
+    local_interactive: bool = False,
 ) -> AnalysisResult:
     from app.asr_settings import task_settings
     runtime_settings = task_settings(runtime_settings, request)
@@ -409,7 +482,8 @@ def analyze(
     comment_job_id: str | None = None
     if request.with_comments and runtime_settings.comment_crawler_url and not use_mock:
         try:
-            comment_job = start_for_analysis(str(request.url), request.client_id, runtime_settings)
+            comment_job = start_for_analysis(str(request.url), request.client_id, runtime_settings,
+                                             interactive=local_interactive)
             comment_job_id = comment_job["id"]
             comments_source = "完整评论正在后台逐页抓取，可在评论中心查看进度和导出（包含子评论）。"
         except Exception:
@@ -453,6 +527,7 @@ def analyze(
             url=reused_transcript.media.source_url,
             source_kind=reused_transcript.media.source_kind,
             image_count=reused_transcript.media.image_count,
+            audio_used_for_transcript=reused_transcript.audio_used_for_transcript,
         )
         result = AnalysisResult(
             mode=request.mode,
@@ -472,6 +547,11 @@ def analyze(
                 "asr_provider": reused_transcript.asr_provider or ("mock" if use_mock else runtime_settings.asr_provider),
                 "asr_model": reused_transcript.asr_model or ("mock" if use_mock else runtime_settings.asr_model),
                 "asr_timestamps": reused_transcript.asr_timestamps,
+                "audio_used_for_transcript": reused_transcript.audio_used_for_transcript,
+                "audio_asr_provider": reused_transcript.audio_asr_provider,
+                "audio_asr_model": reused_transcript.audio_asr_model,
+                "audio_asr_status": reused_transcript.audio_asr_status,
+                "ocr_seconds": reused_transcript.ocr_seconds,
                 "comments_source": comments_source,
                 "comment_job_id": comment_job_id,
                 "comment_count": len(comments),
@@ -589,12 +669,33 @@ def analyze(
     media_duration = None if image_paths else (transcriber.last_duration if transcriber.last_duration is not None else media.duration)
     if reporter is not None:
         reporter.mark_transcribe_done(transcribe_seconds, media_duration)
-    _discard_transcode_intermediate(media.audio_path, task_id)
+    audio_diagnostics = {}
+    ocr_seconds = transcribe_seconds if image_paths else None
     if image_paths:
         transcript = transcript_plain = '\n\n'.join(segment.text for segment in segments)
+        # A pause or interrupted provider must not lose already recognized images.
+        if on_update:
+            on_update(AnalysisResult(
+                mode=request.mode, transcript=transcript, segments=[], output="",
+                media=MediaInfo(audio_path=str(media.audio_path) if media.audio_path else None,
+                    title=media.title, author=media.author, duration=media.duration, source_url=safe_source_url,
+                    source_kind="image_post", image_count=len(image_paths), image_paths=[str(p) for p in image_paths]),
+                diagnostics={**(getattr(transcriber, "diagnostics", {}) or {}),
+                    "transcript_complete": False, "download_complete": True, "asr_timestamps": False,
+                    "audio_used_for_transcript": False, "audio_asr_status": "pending",
+                    "ocr_seconds": round(ocr_seconds, 2), "canonical_url": canonical_url,
+                    "mock_mode": use_mock, "comment_job_id": comment_job_id},
+            ))
+        audio_text, audio_diagnostics, media_duration = _image_audio_transcript(
+            media, task_id, runtime_settings, bool(use_mock))
+        transcribe_seconds = audio_diagnostics["transcribe_seconds"]
+        if audio_text:
+            transcript += '\n\n[配乐/语音逐字稿]\n' + audio_text
+            transcript_plain = transcript
     else:
         transcript = format_transcript(segments, include_timestamps=getattr(transcriber, "timestamps", True))
         transcript_plain = format_transcript(segments, include_timestamps=False)
+    _discard_transcode_intermediate(media.audio_path, task_id)
     metadata = _build_metadata(
         title=media.title,
         author=media.author,
@@ -602,6 +703,7 @@ def analyze(
         url=str(request.url),
         source_kind='image_post' if image_paths else 'video',
         image_count=len(image_paths),
+        audio_used_for_transcript=bool(audio_diagnostics.get("audio_used_for_transcript")),
     )
 
     if reporter is not None:
@@ -620,7 +722,7 @@ def analyze(
     result = AnalysisResult(
         mode=request.mode,
         transcript=transcript,
-        segments=segments if getattr(transcriber, "timestamps", True) else [],
+        segments=segments if not image_paths and getattr(transcriber, "timestamps", True) else [],
         output="",
         media=media_info,
         comments=comments or None,
@@ -637,12 +739,14 @@ def analyze(
             "asr_model": "mock" if use_mock else runtime_settings.asr_model,
             "asr_timestamps": getattr(transcriber, "timestamps", True),
             **extra_diag,
+            **audio_diagnostics,
+            **({"asr_timestamps": False} if image_paths else {}),
             "comments_source": comments_source,
             "comment_job_id": comment_job_id,
             "comment_count": len(comments),
             "media_duration_seconds": round(media_duration, 2) if media_duration is not None else None,
-            "transcribe_seconds": 0 if image_paths else round(transcribe_seconds, 2),
-            "ocr_seconds": round(transcribe_seconds, 2) if image_paths else None,
+            "transcribe_seconds": round(transcribe_seconds, 2),
+            "ocr_seconds": round(ocr_seconds, 2) if ocr_seconds is not None else None,
             "total_seconds": round(perf_counter() - t0, 2),
             "asr_speed_x": (
                 round(media_duration / transcribe_seconds, 2)

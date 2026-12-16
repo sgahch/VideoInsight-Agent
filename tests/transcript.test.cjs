@@ -32,11 +32,12 @@ test('empty or malformed segment arrays fall back to transcript', () => {
   assert.deepEqual(transcriptBlocks(''), []);
 });
 
-test('groups multiline OCR text under each image number', () => {
-  const text = '[作品说明]\n说明\n\n[图片 1]\n第一行\n第二行\n\n[图片 2]\n未识别到可辨文字';
+test('groups multiline OCR text under each image number and splits audio transcript separately', () => {
+  const text = '[作品说明]\n说明\n\n[图片 1]\n第一行\n第二行\n\n[图片 2]\n未识别到可辨文字\n\n[配乐/语音逐字稿]\n那我们是不是该见面了？';
   assert.deepEqual(transcriptBlocks(text, [], 'image_post'), [
     {start:null, end:null, text:'[作品说明]\n说明'},
     {start:null, end:null, text:'[图片 1]\n第一行\n第二行'},
     {start:null, end:null, text:'[图片 2]\n未识别到可辨文字'},
+    {start:null, end:null, text:'[配乐/语音逐字稿]\n那我们是不是该见面了？'},
   ]);
 });

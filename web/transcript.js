@@ -15,7 +15,7 @@
 
   function transcriptBlocks(transcript, segments, sourceKind, hasTimestamps = true) {
     if (sourceKind === 'image_post') {
-      return String(transcript || '').split(/\r?\n\r?\n(?=\[图片 \d+\]\r?\n)/)
+      return String(transcript || '').split(/\r?\n\r?\n(?=(?:\[图片 \d+\]|\[配乐\/语音逐字稿\])\r?\n)/)
         .filter(page => page.trim()).map(page => block(page.trim()));
     }
     if (Array.isArray(segments)) {

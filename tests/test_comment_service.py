@@ -17,6 +17,8 @@ def service(monkeypatch,tmp_path):
     module=importlib.import_module("crawler_service.api")
     monkeypatch.setattr(module,"STATE",tmp_path)
     monkeypatch.setattr(module,"store",Store(tmp_path/"comments.db"))
+    for name in ('scheduled', 'executing', 'retry_requested', 'interactive_retries', 'verify_retries'):
+        monkeypatch.setattr(module, name, set())
     pending=[]
     monkeypatch.setattr(module,"schedule",pending.append)
     client=TestClient(module.app,headers={"Authorization":"Bearer private-service-token"})
@@ -332,3 +334,104 @@ def test_browser_import_is_owned_validated_and_not_scheduled(service):
     rows=client.get(f"/jobs/{job['id']}/export",params={"owner":"a"}).text.splitlines()
     assert len(rows)==3 and json.loads(rows[1])["pictures"]
     assert client.post("/jobs/import-browser",json={"owner":"a","snapshot":{}}).status_code==400
+
+
+@pytest.mark.parametrize('platform,url,interactive,expected', [
+    ('win32', 'https://www.douyin.com/video/123', True, True),
+    ('win32', 'https://www.douyin.com/video/123', False, False),
+    ('linux', 'https://www.douyin.com/video/123', True, False),
+    ('win32', 'https://www.kuaishou.com/short-video/123', True, False),
+])
+def test_initial_interactive_grant_is_registered_before_schedule(service, monkeypatch, platform, url, interactive, expected):
+    from types import SimpleNamespace
+    client, api, _ = service
+    monkeypatch.setattr(api, 'sys', SimpleNamespace(platform=platform, executable=api.sys.executable))
+    monkeypatch.setattr(api.subprocess, 'CREATE_NEW_PROCESS_GROUP', 0, raising=False)
+    launches = []
+    monkeypatch.setattr(api.subprocess, 'Popen', lambda command, **kw:
+                        launches.append(command) or SimpleNamespace(wait=lambda: 0))
+    monkeypatch.setattr(api, 'wait_douyin', lambda *a: 0)
+    def immediately_schedule(job_id):
+        assert (job_id in api.interactive_retries) is expected
+        api.execute(job_id)
+    monkeypatch.setattr(api, 'schedule', immediately_schedule)
+    response = client.post('/jobs', json={'url': url, 'owner': 'a', 'interactive': interactive})
+    assert response.status_code == 202
+    assert ('--interactive' in launches[0]) is expected
+
+
+def test_retry_pending_is_visible_until_old_worker_exits(service):
+    client, api, pending = service
+    job = api.store.create('a', 'https://www.douyin.com/video/123')
+    job_id = job['id']
+    api.store.status(job_id, 'blocked', 'verification')
+    api.executing.add(job_id)
+    response = client.post(f'/jobs/{job_id}/retry', params={'owner': 'a'})
+    assert response.json()['retry_pending'] is True
+    assert response.json()['status'] == 'blocked'
+    assert client.get(f'/jobs/{job_id}', params={'owner': 'a'}).json()['retry_pending'] is True
+    assert pending == []
+    client.post(f'/jobs/{job_id}/cancel', params={'owner': 'a'}).raise_for_status()
+    assert client.get(f'/jobs/{job_id}', params={'owner': 'a'}).json()['retry_pending'] is False
+
+
+def local_comment_request(peer='127.0.0.1', host='localhost:8000', headers=()):
+    from starlette.requests import Request
+    return Request({'type': 'http', 'scheme': 'http', 'path': '/', 'query_string': b'',
+                    'client': (peer, 51003), 'server': ('127.0.0.1', 8000),
+                    'headers': [(b'host', host.encode()), (b'x-client-id', b'browser'), *headers]})
+
+
+@pytest.mark.parametrize('platform,peer,host,headers,worker,issue,expected', [
+    ('win32', '127.0.0.1', 'localhost:8000', [], 'http://127.0.0.1:8090', None, True),
+    ('win32', '::1', '[::1]:8000', [], 'http://[::1]:8090', None, True),
+    ('linux', '127.0.0.1', 'localhost:8000', [], 'http://localhost:8090', None, False),
+    ('win32', '192.0.2.1', 'localhost:8000', [], 'http://localhost:8090', None, False),
+    ('win32', '127.0.0.1', 'evil.test', [], 'http://localhost:8090', None, False),
+    ('win32', '127.0.0.1', 'localhost:8000', [(b'x-forwarded-for', b'127.0.0.1')], 'http://localhost:8090', None, False),
+    ('win32', '127.0.0.1', 'localhost:8000', [(b'x-real-ip', b'127.0.0.1')], 'http://localhost:8090', None, False),
+    ('win32', '127.0.0.1', 'localhost:8000', [(b'x-forwarded-for', b'')], 'http://localhost:8090', None, False),
+    ('win32', '127.0.0.1', 'localhost:8000', [], 'https://worker.test', None, False),
+    ('win32', '127.0.0.1', 'localhost:8000', [], 'http://localhost:8090', 'low integrity', False),
+])
+def test_auto_interactive_permission_matrix(monkeypatch, platform, peer, host, headers, worker, issue, expected):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from app import comments_api
+    from local_helper import core
+    monkeypatch.setattr(comments_api, 'sys', SimpleNamespace(platform=platform), raising=False)
+    monkeypatch.setattr(core, 'browser_launch_issue', lambda: issue)
+    config = replace(comments_api.settings, comment_crawler_url=worker)
+    assert comments_api.can_auto_interactive_douyin(local_comment_request(peer, host, headers), config) is expected
+
+
+@pytest.mark.parametrize('url,worker,interactive,expected', [
+    ('https://www.douyin.com/video/123', 'http://localhost:8090', True, True),
+    ('https://www.douyin.com/video/123', 'http://localhost:8090', False, False),
+    ('https://www.douyin.com/video/123', 'https://worker.test', True, False),
+    ('https://www.kuaishou.com/short-video/123', 'http://localhost:8090', True, False),
+])
+def test_start_for_analysis_limits_interactive_payload(monkeypatch, url, worker, interactive, expected):
+    from dataclasses import replace
+    from app import comments_api
+    monkeypatch.setattr(comments_api, 'prepare_account_cookies', lambda *a: None)
+    sent = []
+    monkeypatch.setattr(comments_api, 'service_request', lambda *a, **k: sent.append(k['json']) or {'id': 'job'})
+    config = replace(comments_api.settings, comment_crawler_url=worker)
+    comments_api.start_for_analysis(url, 'browser', config, interactive=interactive)
+    assert sent[0]['url'] == url and sent[0]['owner'] == 'browser'
+    assert sent[0].get('interactive', False) is expected
+
+
+def test_new_comment_job_checks_origin_before_interactive_launch(monkeypatch):
+    from fastapi import HTTPException
+    from app import comments_api
+    calls = []
+    monkeypatch.setattr(comments_api, 'can_auto_interactive_douyin', lambda *a: True, raising=False)
+    monkeypatch.setattr(comments_api, 'start_for_analysis', lambda *a, **k: calls.append(k) or {'id': 'job'})
+    payload = comments_api.NewJob(url='https://www.douyin.com/video/123')
+    with pytest.raises(HTTPException) as error:
+        comments_api.new_job(payload, local_comment_request(headers=[(b'origin', b'https://evil.test')]))
+    assert error.value.status_code == 403 and not calls
+    comments_api.new_job(payload, local_comment_request())
+    assert calls == [{'interactive': True}]

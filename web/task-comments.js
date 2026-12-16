@@ -70,6 +70,7 @@
 
     let active = false, offset = 0, timer, currentRequest, lastPageKey;
     let disposed = false;
+    let pendingResumePoll = false, resumeRecoveryCount = 0;
     const jobPath = () => `/comment-api/jobs/${encodeURIComponent(jobId)}`;
     const scoped = (url) => CommentUtils.withTaskId(url, taskId);
 
@@ -120,9 +121,16 @@
           ({jobId, taskId} = inherited);
         }
         const base = jobPath();
-        const [job, page] = await Promise.all([request(scoped(base), options), request(scoped(`${base}/comments?${params}`), options)]);
+        let [job, page] = await Promise.all([request(scoped(base), options), request(scoped(`${base}/comments?${params}`), options)]);
         if (controller.signal.aborted) return;
-        shouldPoll = IN_PROGRESS.has(job.status);
+        shouldPoll = IN_PROGRESS.has(job.status) || job.retry_pending === true;
+        // Parallel job/comments fetch can race right as the job completes: refetch the comment page once.
+        if (!shouldPoll && job.total > 0 && pageOffset === 0 && Array.isArray(page.items) && !page.items.length) {
+          page = await request(scoped(`${base}/comments?${params}`), options);
+          if (controller.signal.aborted) return;
+        }
+        pendingResumePoll = false;
+        resumeRecoveryCount = 0;
         const needsAuthorization = CommentUtils.needsCookieAuthorization(job);
         authorize.hidden = !needsAuthorization;
         status.textContent = [
@@ -164,7 +172,13 @@
         if (controller.signal.aborted) return;
         problem.textContent = `读取评论失败。 ${error.message}`;
         problem.hidden = false;
-        shouldPoll = Boolean(timer);
+        if (pendingResumePoll && resumeRecoveryCount < 3) {
+          resumeRecoveryCount += 1;
+          shouldPoll = true;
+        } else {
+          pendingResumePoll = false;
+          shouldPoll = Boolean(timer);
+        }
       } finally {
         if (!controller.signal.aborted) {
           list.removeAttribute("aria-busy");
@@ -182,10 +196,15 @@
       if (disposed || retry.disabled || !jobId) return;
       retry.disabled = true;
       try {
-        await request(scoped(`${jobPath()}/retry`), {method: "POST"});
+        const retried = await request(scoped(`${jobPath()}/retry`), {method: "POST"});
         offset = 0;
+        pendingResumePoll = Boolean(
+          retried && (IN_PROGRESS.has(retried.status) || retried.retry_pending === true)
+        ) || true;
+        resumeRecoveryCount = 0;
         await load();
       } catch (error) {
+        pendingResumePoll = false;
         problem.textContent = error.message;
         problem.hidden = false;
       } finally {
@@ -201,6 +220,8 @@
         else {
           window.clearTimeout(timer);
           timer = undefined;
+          pendingResumePoll = false;
+          resumeRecoveryCount = 0;
           currentRequest?.abort();
         }
       },
@@ -211,5 +232,6 @@
     };
   }
 
+  if (typeof module === "object" && module.exports) module.exports = {mount};
   window.TaskComments = {mount};
 })();

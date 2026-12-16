@@ -292,3 +292,43 @@ def test_manual_verification_wait_is_bounded_and_respects_cancel(service, monkey
     assert len(calls) == 2
     if stop == "cancel":
         assert api.store.job(job["id"])["status"] == "cancelled"
+
+
+@pytest.mark.parametrize('already_present', [False, True])
+def test_browser_launch_preserves_caller_args_and_adds_automation_flag_once(service, monkeypatch, already_present):
+    _, api, _ = service
+    CredentialStore(api.STATE / 'comments.db').save('', 'dy', 'sessionid=synthetic-worker')
+    monkeypatch.setattr(worker, 'upstream_dir', lambda: api.STATE)
+    monkeypatch.setattr(worker, 'runtime_status', lambda: dict(source_installed=True, playwright_installed=True, node_installed=True))
+    monkeypatch.setattr(worker, 'browser_options', lambda: {'channel': 'msedge'})
+    monkeypatch.setitem(sys.modules, 'config', types.ModuleType('config'))
+    flag = '--disable-blink-features=AutomationControlled'
+    args = ['--custom-flag'] + ([flag] if already_present else [])
+    original_args = list(args)
+    launches = []
+    class Context:
+        async def add_cookies(self, entries): pass
+        async def new_page(self): pass
+        async def close(self): pass
+    class BrowserType:
+        async def launch(self, **options):
+            launches.append(options)
+            return Context()
+    class Client:
+        async def pong(self, **kwargs): return True
+    class Crawler:
+        async def launch_browser(self, chromium):
+            return await chromium.launch(args=args, headless=True, channel='caller-channel')
+        async def start(self):
+            self.browser_context = await self.launch_browser(BrowserType())
+    core, client = types.ModuleType('media_platform.douyin.core'), types.ModuleType('media_platform.douyin.client')
+    core.DouYinCrawler, client.DouYinClient = Crawler, Client
+    monkeypatch.setitem(sys.modules, core.__name__, core)
+    monkeypatch.setitem(sys.modules, client.__name__, client)
+    job = api.store.create('owner', 'https://www.douyin.com/video/123')
+    asyncio.run(worker.run(job['id']))
+    assert len(launches) == 1
+    assert launches[0]['args'] == ['--custom-flag', flag]
+    assert launches[0]['channel'] == 'msedge'
+    assert launches[0]['headless'] is True
+    assert args == original_args

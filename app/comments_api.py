@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ssl
+import sys
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -90,7 +91,20 @@ def prepare_account_cookies(config: Settings, platform: str | None = "dy") -> No
                         json={"content": path.read_text(encoding="utf-8")}, **params)
 
 
-def start_for_analysis(url: str, client_id: str | None, config: Settings):
+def can_auto_interactive_douyin(request: Request, config: Settings = settings) -> bool:
+    from app import comment_login_api
+    from local_helper.core import browser_launch_issue
+
+    return bool(
+        sys.platform == "win32"
+        and comment_login_api.local_request(request)
+        and "x-forwarded-for" not in request.headers and "x-real-ip" not in request.headers
+        and urlsplit(config.comment_crawler_url or "").hostname in {"127.0.0.1", "::1", "localhost"}
+        and browser_launch_issue() is None
+    )
+
+
+def start_for_analysis(url: str, client_id: str | None, config: Settings, *, interactive: bool = False):
     from app.cookies import cookie_platform_for_media
     with task_account_scope(client_id):
         if account_owner():
@@ -99,7 +113,11 @@ def start_for_analysis(url: str, client_id: str | None, config: Settings):
             except (UnsafeURL, httpx.HTTPError) as exc:
                 raise HTTPException(400, f"评论链接无法安全解析：{exc}") from exc
         prepare_account_cookies(config, cookie_platform_for_media(url))
-    return service_request("POST", "/jobs", config=config, json={"url": url, "owner": client_id or ""})
+    payload = {"url": url, "owner": client_id or ""}
+    if (interactive and cookie_platform_for_media(url) == "dy"
+            and urlsplit(config.comment_crawler_url or "").hostname in {"127.0.0.1", "::1", "localhost"}):
+        payload["interactive"] = True
+    return service_request("POST", "/jobs", config=config, json=payload)
 
 
 def owner(request: Request) -> str:
@@ -188,10 +206,13 @@ def import_browser(payload: BrowserImport, request: Request):
 def new_job(payload: NewJob, request: Request):
     from app.link_parser import parse_share_text
 
+    allow_interactive = can_auto_interactive_douyin(request, settings)
+    if allow_interactive:
+        _check_origin(request)
     parsed = parse_share_text(payload.url)
     if not parsed.url:
         raise HTTPException(400, parsed.note)
-    return start_for_analysis(parsed.url, owner(request), settings)
+    return start_for_analysis(parsed.url, owner(request), settings, interactive=allow_interactive)
 
 
 @router.get("/comment-api/jobs")

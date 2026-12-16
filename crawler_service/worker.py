@@ -346,7 +346,12 @@ async def run(job_id: str, *, interactive: bool = False, verification=None):
 
             async def launch(self, **options):
                 options.pop("channel", None)
+                args = list(options.get("args") or [])
                 options.update(browser_options())
+                flag = "--disable-blink-features=AutomationControlled"
+                if flag not in args:
+                    args.append(flag)
+                options["args"] = args
                 return await self.browser_type.launch(**options)
 
         async def launch(*args, **kwargs):
