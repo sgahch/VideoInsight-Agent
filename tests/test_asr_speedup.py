@@ -24,10 +24,15 @@ def recording(tmp_path, seconds=3):
 
 
 def qwen(**options):
-    return Settings(asr_provider='siliconflow_qwen', asr_require_timestamps=False,
-                    qwen_asr_api_key='private-key', qwen_asr_chunk_seconds=1,
-                    qwen_asr_authorized=True, qwen_fallback_authorized=True,
-                    siliconflow_api_key='free-key', **options)
+    defaults = dict(
+        asr_provider='siliconflow_qwen', asr_require_timestamps=False,
+        qwen_asr_api_key='private-key', qwen_asr_chunk_seconds=1,
+        qwen_asr_authorized=True, qwen_fallback_authorized=True,
+        siliconflow_api_key='free-key', siliconflow_asr_max_workers=1,
+        siliconflow_asr_upload_format='wav',
+    )
+    defaults.update(options)
+    return Settings(**defaults)
 
 
 def reporter(events):
@@ -387,7 +392,8 @@ def test_price_cache_expires_and_never_caches_failure_or_mock(monkeypatch):
 
 @pytest.mark.parametrize('fail', [False, True])
 def test_sensevoice_bounded_parallelism_and_order(tmp_path, monkeypatch, fail):
-    engine = sensevoice(siliconflow_asr_chunk_seconds=30, siliconflow_asr_max_workers=2)
+    engine = sensevoice(siliconflow_asr_chunk_seconds=30, siliconflow_asr_max_workers=2,
+                        siliconflow_asr_upload_format='wav')
     source = recording(tmp_path, 121)
     calls, events = [], []
     started = threading.Event()
@@ -421,3 +427,87 @@ def test_sensevoice_bounded_parallelism_and_order(tmp_path, monkeypatch, fail):
         assert events == [('start', 121, 5)] + [(i, 5) for i in range(1, 6)]
     assert engine.diagnostics['asr_cloud_requests'] == len(calls)
     assert list(tmp_path.iterdir()) == [source]
+
+
+@pytest.mark.parametrize('encoder_ok', [True, False])
+def test_siliconflow_mp3_compression_and_cleanup(tmp_path, monkeypatch, encoder_ok):
+    source = recording(tmp_path, 4)  # 128 KB >= 64 KB threshold
+    seen = []
+
+    def fake_encode(wav_path, mp3_path, *, bitrate='32k', timeout_seconds=None):
+        assert bitrate == '32k'
+        if not encoder_ok:
+            return None
+        mp3_path.write_bytes(b'ID3FAKE-MP3-BYTES')
+        return mp3_path
+
+    def handle(r):
+        if r.method == 'GET':
+            return httpx.Response(200, text=multi.SF_MODEL + ' 免费')
+        seen.append(r.content)
+        return httpx.Response(200, json={'text': 'ok'})
+
+    monkeypatch.setattr(multi, 'encode_mp3_16k', fake_encode)
+    engine = sensevoice(siliconflow_asr_upload_format='mp3', siliconflow_asr_mp3_bitrate='32k')
+    engine._client = lambda: httpx.Client(transport=httpx.MockTransport(handle))
+    result = engine.transcribe(source, 'mp3-test')
+    assert [s.text for s in result] == ['ok']
+    assert len(seen) == 1
+    if encoder_ok:
+        assert b'audio.mp3' in seen[0] and b'audio/mpeg' in seen[0] and b'ID3FAKE-MP3-BYTES' in seen[0]
+    else:
+        assert b'audio.wav' in seen[0] and b'RIFF' in seen[0]
+    assert list(tmp_path.iterdir()) == [source]
+
+
+def test_plain_qwen_fallback_rechunks_and_runs_parallel_sensevoice(tmp_path, monkeypatch):
+    source = recording(tmp_path, 95)  # >30s so fallback re-chunks 10s -> 35s (3 chunks)
+    started = threading.Event()
+    release = threading.Event()
+    sf_indices = []
+    qwen_calls = 0
+
+    def handle(r):
+        nonlocal qwen_calls
+        if r.method == 'GET':
+            return httpx.Response(200, text=multi.SF_MODEL + ' 免费')
+        if QWEN_MODEL.encode() in r.content:
+            qwen_calls += 1
+            return httpx.Response(402, json={'message': 'insufficient balance'})
+        idx = r.content[r.content.index(b'data', r.content.index(b'RIFF')) + 8]
+        sf_indices.append(idx)
+        if idx == 1:
+            started.set()
+            assert release.wait(3)
+        elif idx == 36:
+            assert started.wait(3)
+            release.set()
+        return httpx.Response(200, json={'text': f'chunk-{idx}'})
+
+    engine = PaidQwenTranscriber(qwen(
+        qwen_asr_chunk_seconds=10,
+        siliconflow_asr_chunk_seconds=35,
+        siliconflow_asr_max_workers=2,
+        siliconflow_asr_upload_format='wav',
+    ))
+    monkeypatch.setattr(engine.local, 'transcribe', lambda *a, **kw: pytest.fail('Whisper started'))
+    engine._client = lambda: httpx.Client(transport=httpx.MockTransport(handle))
+    result = engine.transcribe(source, 'qwen-402-fast')
+    assert qwen_calls == 1
+    assert sorted(sf_indices) == [1, 36, 71]
+    assert [s.text for s in result] == ['chunk-1', 'chunk-36', 'chunk-71']
+    assert engine.diagnostics['asr_provider'] == 'siliconflow'
+    assert engine.diagnostics['asr_fallback_reason'] == 'cost_policy'
+    assert engine.diagnostics['asr_paid_segments'] == 0
+    assert engine.diagnostics['asr_fallback_segments'] == 3
+    assert list(tmp_path.iterdir()) == [source]
+
+
+def test_whisper_env_propagates_multi_core_omp_threads(monkeypatch):
+    monkeypatch.setattr(multi.os, 'cpu_count', lambda: 8)
+    env = multi.UnifiedTranscriber(Settings(asr_provider='faster_whisper', offline_asr_cpu_threads=0))._whisper_env()
+    assert env['FASTER_WHISPER_CPU_THREADS'] == '6'
+    assert env['OMP_NUM_THREADS'] == '6'
+    assert env['MKL_NUM_THREADS'] == '6'
+    explicit = multi.UnifiedTranscriber(Settings(asr_provider='faster_whisper', offline_asr_cpu_threads=4))._whisper_env()
+    assert explicit['OMP_NUM_THREADS'] == '4' and explicit['FASTER_WHISPER_CPU_THREADS'] == '4'

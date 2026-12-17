@@ -114,6 +114,58 @@ class FfmpegAudioPreprocessor:
         return output_wav
 
 
+def encode_mp3_16k(
+    input_wav: Path,
+    output_mp3: Path,
+    *,
+    bitrate: str = "32k",
+    timeout_seconds: float | None = None,
+) -> Path | None:
+    """将 16k WAV 压成低码率单声道 MP3（体积缩小约 8 倍，跨洋云端 ASR 上传更快）。
+
+    任何环境缺少 ffmpeg/libmp3lame 或转码异常时返回 None 并清理半成品，调用方无缝回退传原 WAV。
+    """
+    try:
+        ffmpeg = resolve_ffmpeg()
+        output_mp3.parent.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            ffmpeg,
+            "-y",
+            "-v",
+            "error",
+            "-i",
+            str(input_wav),
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            bitrate or "32k",
+            str(output_mp3),
+        ]
+        timeout = 120.0 if timeout_seconds is None else max(1.0, min(120.0, float(timeout_seconds)))
+        completed = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=timeout,
+        )
+        if completed.returncode == 0 and output_mp3.is_file() and output_mp3.stat().st_size > 0:
+            return output_mp3
+    except (WorkflowError, OSError, subprocess.TimeoutExpired, ValueError):
+        pass
+    try:
+        output_mp3.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return None
+
+
 def _run_ffmpeg(cmd: list[str], output_wav: Path, *, timeout_seconds: float | None = None) -> subprocess.CompletedProcess[str]:
     """执行 ffmpeg；超时则中止并清掉半成品 WAV。
 

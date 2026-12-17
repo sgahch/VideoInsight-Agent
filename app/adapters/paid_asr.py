@@ -73,7 +73,7 @@ class PaidQwenTranscriber(UnifiedTranscriber):
         if not self.settings.qwen_fallback_authorized or not self._authorization()[1]:
             raise ProviderError('cost_policy', '本账号已撤销自动兜底授权')
 
-    def _upload(self, client, path, task_id, deadline, *, free_key=None):
+    def _upload(self, client, path, task_id, deadline, *, free_key=None, abort_event=None):
         if free_key is None:
             while (delay := self._next_upload - monotonic()) > 0:
                 execution_registry.raise_if_stopped(task_id)
@@ -81,20 +81,35 @@ class PaidQwenTranscriber(UnifiedTranscriber):
             model, key = QWEN_MODEL, self.settings.qwen_asr_api_key
         else:
             model, key = SF_MODEL, free_key
-        with path.open('rb') as stream:
-            timeout = self._remaining(deadline)
-            if free_key is None:
-                self._next_upload = monotonic() + max(0, self.settings.qwen_asr_min_interval_seconds)
-            execution_registry.raise_if_stopped(task_id)
-            if free_key is None:
-                if not self._authorization()[0]:
-                    raise ProviderError('cost_policy', '本账号已撤销付费授权，已停止后续上传')
-            else:
-                self._require_fallback()
-            response = self._request(
-                client, 'POST', 'https://api.siliconflow.cn/v1/audio/transcriptions',
-                headers={'Authorization': 'Bearer ' + key}, data={'model': model},
-                files={'file': ('audio.wav', stream, 'audio/wav')}, timeout=timeout)
+        if abort_event is not None and abort_event.is_set():
+            return None
+        timeout = self._remaining(deadline)
+        upload_path, filename, content_type, cleanup = (
+            self._prepare_cloud_upload(path, timeout) if not self.timestamps else (path, 'audio.wav', 'audio/wav', False)
+        )
+        try:
+            with upload_path.open('rb') as stream:
+                timeout = self._remaining(deadline)
+                if free_key is None:
+                    self._next_upload = monotonic() + max(0, self.settings.qwen_asr_min_interval_seconds)
+                execution_registry.raise_if_stopped(task_id)
+                if abort_event is not None and abort_event.is_set():
+                    return None
+                if free_key is None:
+                    if not self._authorization()[0]:
+                        raise ProviderError('cost_policy', '本账号已撤销付费授权，已停止后续上传')
+                else:
+                    self._require_fallback()
+                response = self._request(
+                    client, 'POST', 'https://api.siliconflow.cn/v1/audio/transcriptions',
+                    abort_event=abort_event,
+                    headers={'Authorization': 'Bearer ' + key}, data={'model': model},
+                    files={'file': (filename, stream, content_type)}, timeout=timeout)
+                if response is None:
+                    return None
+        finally:
+            if cleanup:
+                _best_effort_unlink(upload_path)
         try:
             value = response.json().get('text')
         except (ValueError, AttributeError):
@@ -134,6 +149,7 @@ class PaidQwenTranscriber(UnifiedTranscriber):
             raise ProviderError('input', '音频为空或时长无效')
         size = max(1, self.settings.qwen_asr_chunk_seconds)
         chunks = _split_wav(wav, task_id + '-qwen', size, duration) if duration > size else [wav]
+        extra_chunks = []
         output = []
         paid = 0
         reason = free_key = None
@@ -141,7 +157,7 @@ class PaidQwenTranscriber(UnifiedTranscriber):
             if reporter:
                 reporter.mark_transcribe_started(duration, len(chunks))
             with self._client() as client, self._measure('asr_cloud_seconds'):
-                for chunk in chunks:
+                for idx, chunk in enumerate(chunks):
                     execution_registry.raise_if_stopped(task_id)
                     if free_key is None:
                         failed_error = None
@@ -167,6 +183,55 @@ class PaidQwenTranscriber(UnifiedTranscriber):
                                     free._preflight(client)
                             finally:
                                 self.diagnostics['asr_rate_limit_count'] += free.diagnostics['asr_rate_limit_count']
+                            remaining_chunks = chunks[idx:]
+                            rechunked = False
+                            if (
+                                idx == 0
+                                and duration > 30
+                                and len(chunks) > 1
+                                and self.settings.siliconflow_asr_chunk_seconds > size
+                            ):
+                                sf_size = max(30, self.settings.siliconflow_asr_chunk_seconds)
+                                remaining_chunks = _split_wav(wav, task_id + '-sf', sf_size, duration) if duration > sf_size else [wav]
+                                extra_chunks = [c for c in remaining_chunks if c != wav]
+                                rechunked = True
+                                if reporter:
+                                    reporter.mark_transcribe_started(duration, len(remaining_chunks))
+                            if len(remaining_chunks) > 1 and self.settings.siliconflow_asr_max_workers > 1:
+                                fallback_texts = [None] * len(remaining_chunks)
+                                total_all = paid + len(remaining_chunks)
+                                done_count = paid
+
+                                def recognize_fb(sub_idx, failed=None):
+                                    return self._upload(
+                                        client,
+                                        remaining_chunks[sub_idx],
+                                        task_id,
+                                        deadline,
+                                        free_key=free_key,
+                                        abort_event=failed,
+                                    )
+
+                                def accept_fb(sub_idx, value):
+                                    nonlocal done_count
+                                    if value is None:
+                                        return
+                                    fallback_texts[sub_idx] = value
+                                    done_count += 1
+                                    if reporter:
+                                        reporter.on_transcribe_chunk(done_count, total_all)
+
+                                self._parallel_chunks(len(remaining_chunks), recognize_fb, accept_fb, task_id, deadline)
+                                output.extend(TranscriptSegment(text=t) for t in fallback_texts if t is not None)
+                                break
+                            if rechunked:
+                                for fb_chunk in remaining_chunks:
+                                    execution_registry.raise_if_stopped(task_id)
+                                    text = self._upload(client, fb_chunk, task_id, deadline, free_key=free_key)
+                                    output.append(TranscriptSegment(text=text))
+                                    if reporter:
+                                        reporter.on_transcribe_chunk(len(output), len(remaining_chunks))
+                                break
                     if free_key is not None:
                         text = self._upload(client, chunk, task_id, deadline, free_key=free_key)
                     output.append(TranscriptSegment(text=text))
@@ -175,7 +240,7 @@ class PaidQwenTranscriber(UnifiedTranscriber):
             execution_registry.raise_if_stopped(task_id)
             return self._result(output, paid, reason)
         finally:
-            for chunk in chunks:
+            for chunk in chunks + extra_chunks:
                 if chunk != wav:
                     _best_effort_unlink(chunk)
 

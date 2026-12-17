@@ -22,7 +22,7 @@ from time import monotonic
 from typing import Protocol
 
 import httpx
-from app.adapters.audio import FfmpegAudioPreprocessor
+from app.adapters.audio import FfmpegAudioPreprocessor, encode_mp3_16k
 from app.adapters.asr import _best_effort_unlink, _split_wav, _wav_duration
 from app.config import Settings
 from app.errors import WorkflowError
@@ -606,16 +606,38 @@ class UnifiedTranscriber:
 
     def _whisper_env(self):
         s = self.settings
-        return dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", OMP_NUM_THREADS="1",
-                    OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1",
+        cpu_count = os.cpu_count() or 1
+        auto_threads = min(6, max(1, cpu_count - 2)) if cpu_count >= 6 else min(4, max(1, cpu_count))
+        threads = str(s.offline_asr_cpu_threads if s.offline_asr_cpu_threads > 0 else auto_threads)
+        return dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", OMP_NUM_THREADS=threads,
+                    OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS=threads,
                     FASTER_WHISPER_DEVICE=s.offline_asr_device,
                     FASTER_WHISPER_CUDA_LIBRARY_PATH=s.offline_asr_cuda_library_path,
-                    FASTER_WHISPER_CPU_THREADS=str(s.offline_asr_cpu_threads),
+                    FASTER_WHISPER_CPU_THREADS=threads,
                     FASTER_WHISPER_BEAM_SIZE=str(s.offline_asr_beam_size),
                     FASTER_WHISPER_BEST_OF=str(s.offline_asr_best_of),
                     FASTER_WHISPER_TEMPERATURE=str(s.offline_asr_temperature),
                     FASTER_WHISPER_VAD_FILTER=str(int(s.offline_asr_vad_filter)),
                     FASTER_WHISPER_LANGUAGE=s.offline_asr_language)
+
+    def _prepare_cloud_upload(self, chunk: Path, timeout: float) -> tuple[Path, str, str, bool]:
+        if (
+            self.settings.siliconflow_asr_upload_format == "mp3"
+            and chunk.suffix.lower() == ".wav"
+            and chunk.is_file()
+            and chunk.stat().st_size >= 65536
+        ):
+            mp3_path = chunk.with_suffix(".mp3")
+            encoded = encode_mp3_16k(
+                chunk,
+                mp3_path,
+                bitrate=self.settings.siliconflow_asr_mp3_bitrate,
+                timeout_seconds=min(60.0, timeout),
+            )
+            if encoded is not None and encoded.stat().st_size < chunk.stat().st_size:
+                return encoded, "audio.mp3", "audio/mpeg", True
+            _best_effort_unlink(mp3_path)
+        return chunk, "audio.wav", "audio/wav", False
 
     def _record_worker_metrics(self, data):
         if data.get("device") in ("cpu", "cuda"):
@@ -675,15 +697,20 @@ class UnifiedTranscriber:
                 if not local_slot:
                     _LOCAL_GATE.release()
         if self.provider == "siliconflow":
-            with chunk.open("rb") as stream:
-                if failed is not None and failed.is_set():
-                    return None
-                r = self._request(client, "POST", "https://api.siliconflow.cn/v1/audio/transcriptions",
-                    abort_event=failed,
-                    headers={"Authorization": f"Bearer {self.settings.siliconflow_api_key}"},
-                    data={"model": SF_MODEL}, files={"file": ("audio.wav", stream, "audio/wav")}, timeout=timeout)
-                if r is None:
-                    return None
+            upload_path, filename, content_type, cleanup = self._prepare_cloud_upload(chunk, timeout)
+            try:
+                with upload_path.open("rb") as stream:
+                    if failed is not None and failed.is_set():
+                        return None
+                    r = self._request(client, "POST", "https://api.siliconflow.cn/v1/audio/transcriptions",
+                        abort_event=failed,
+                        headers={"Authorization": f"Bearer {self.settings.siliconflow_api_key}"},
+                        data={"model": SF_MODEL}, files={"file": (filename, stream, content_type)}, timeout=timeout)
+                    if r is None:
+                        return None
+            finally:
+                if cleanup:
+                    _best_effort_unlink(upload_path)
         else:
             r = self._request(client, "POST", f"https://api.cloudflare.com/client/v4/accounts/{self.settings.cloudflare_account_id}/ai/run/{CF_MODEL}",
                 headers={"Authorization": f"Bearer {self.settings.cloudflare_api_token}"},
