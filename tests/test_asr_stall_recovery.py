@@ -16,9 +16,9 @@ def test_offline_queue_wait_uses_task_budget_and_preserves_inference_budget(tmp_
 
     def acquire(*, timeout):
         waits.append(timeout)
-        assert timeout > 180, 'queue wait must use the task budget'
-        clock[0] += 200
-        return True
+        assert 0 < timeout <= 0.5, 'wait must stay interruptible'
+        clock[0] += timeout
+        return clock[0] >= 200
 
     monkeypatch.setattr(multi, '_LOCAL_GATE', SimpleNamespace(acquire=acquire, release=lambda: None))
     model = tmp_path / 'model'
@@ -39,7 +39,8 @@ def test_offline_queue_wait_uses_task_budget_and_preserves_inference_budget(tmp_
 
     monkeypatch.setattr(multi, '_run_local_worker', run)
     assert engine.transcribe(source, 'queued-local')[0].text == 'queue recovered'
-    assert len(waits) == 1
+    assert 180 < sum(waits) == 200
+    assert engine.diagnostics['asr_queue_seconds'] == 200
 
 
 def test_elapsed_time_cannot_fill_unfinished_transcription(tmp_path, monkeypatch):

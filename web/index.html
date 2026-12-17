@@ -143,8 +143,9 @@
           <div class="asr-options-body">
           <label for="asrProvider">语音转写服务</label>
           <select id="asrProvider" class="form-input"><option value="">服务器默认服务</option></select>
+          <label id="asrQwenTimestampsGroup" class="asr-check" hidden><input id="asrQwenTimestamps" type="checkbox" /> 生成精确时间戳（需先跑服务器离线 Whisper，较慢；不勾选则直连 Qwen 云端快速出纯文本）</label>
           <p id="asrProviderIssue" class="input-hint" role="status" hidden></p>
-          <p class="input-hint">音频仅发送给所选服务。Qwen 付费转写可授权失败后使用离线 Whisper 兜底，字幕时间段由离线 Whisper 提供；SenseVoice 仅纯文本。</p>
+          <p class="input-hint">音频仅发送给所选服务。Qwen 默认直连云端快速输出纯文本，按需勾选精确时间戳时才会调用离线 Whisper；SenseVoice 为免费快速纯文本。</p>
           <details id="asrSettings" class="asr-settings">
             <summary>配置转写服务 / API Key</summary>
             <form id="asrSettingsForm" autocomplete="off">
@@ -152,8 +153,8 @@
               <div class="form-group">
                 <label for="asrSettingsProvider">要配置的服务</label>
                 <select id="asrSettingsProvider" class="form-input">
-                  <option value="siliconflow">硅基流动 SenseVoiceSmall（免费纯文本）</option>
-                  <option value="siliconflow_qwen">硅基流动 Qwen3-ASR（付费，离线时间戳）</option>
+                  <option value="siliconflow">硅基流动 SenseVoiceSmall（免费快速纯文本）</option>
+                  <option value="siliconflow_qwen">硅基流动 Qwen3-ASR（付费，支持快转纯文本 / 可选时间戳）</option>
                   <option value="cloudflare">Cloudflare Whisper（时间戳）</option>
                   <option value="groq">Groq Whisper（时间戳）</option>
                   <option value="faster_whisper">离线 Whisper（时间戳）</option>
@@ -173,7 +174,7 @@
               <label id="asrFreeGroup" class="asr-check" hidden><input id="asrFreeConfirmed" type="checkbox" /> 我已确认此 Groq 账号使用免费计划，未启用付费计费</label>
               <div id="asrPaidGroup" hidden>
                 <label class="asr-check"><input id="asrPaidAuthorized" type="checkbox" /> 授权调用付费 Qwen3-ASR（当前 ¥0.00022/秒，按片段计费；不能保证代金券适用）</label>
-                <label class="asr-check"><input id="asrFallbackAuthorized" type="checkbox" /> 允许免费兜底。离线 Whisper 未部署时改用 SenseVoiceSmall（纯文本）</label>
+                <label class="asr-check"><input id="asrFallbackAuthorized" type="checkbox" /> 允许免费兜底（Qwen 请求失败时自动使用离线 Whisper 或 SenseVoiceSmall 免费转写）</label>
               </div>
               <div class="form-group">
                 <label for="asrTimeout">单次转写超时（秒）</label>

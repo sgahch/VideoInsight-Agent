@@ -1326,10 +1326,9 @@
       if (!task.result?.output) els.summaryOutput.textContent = task.error || "任务已暂停，点击上方「继续分析」即可从已有进度恢复。";
     } else if (task.status === "succeeded") {
       const diag = task.result?.diagnostics || {};
-      const notes = [];
-      if (diag.reused_transcript_from) notes.push("已复用历史逐字稿");
-      else if (diag.reused_media_from) notes.push("已复用本地已下载音频");
-      if (diag.asr_fallback_provider === "faster_whisper") notes.push("云端转写限流，已自动切换免费离线 Whisper");
+      const notes = window.AsrSettings?.formatCompletionNotes
+        ? window.AsrSettings.formatCompletionNotes(diag)
+        : [];
       setTaskStatus("succeeded", notes.length ? `分析完成（${notes.join(" · ")}）。` : "分析完成。");
     } else {
       els.commentsOutput.textContent = "暂无观众评论";
@@ -1426,7 +1425,7 @@
     }
     if (els.contentSourceNotice) {
       els.contentSourceNotice.hidden = !isImagePost && !isSubtitle && !isBilibiliSubtitle;
-      const imageHasAudio = Boolean(task.result.diagnostics?.audio_used_for_transcript);
+      const imageHasAudio = Boolean(task.result?.diagnostics?.audio_used_for_transcript);
       els.contentSourceNotice.textContent = isImagePost
         ? (imageHasAudio
           ? `图片文字按原图编号排列，共 ${task.result.media.image_count} 张，并已提取配乐/语音逐字稿。总结依据为图片文字、作品说明与配乐语音。`
@@ -1940,14 +1939,28 @@
     const select = document.getElementById("asrProvider");
     const provider = select?.value;
     const blocked = select?.selectedOptions?.[0]?.disabled;
-    if (!useMock && !tryPlatformSubtitles && (blocked || (requireSelected && !provider))) {
+    const qwenTimestamps = document.getElementById("asrQwenTimestamps");
+    const payload = window.AsrSettings?.resolveAsrSubmission
+      ? window.AsrSettings.resolveAsrSubmission({
+          provider,
+          blocked: Boolean(blocked),
+          useMock: Boolean(useMock),
+          requireSelected: Boolean(requireSelected),
+          tryPlatformSubtitles: Boolean(tryPlatformSubtitles),
+          qwenTimestampsChecked: Boolean(qwenTimestamps?.checked),
+          qwenTimestampsDisabled: Boolean(qwenTimestamps?.disabled),
+        })
+      : (!useMock && !tryPlatformSubtitles && (blocked || (requireSelected && !provider)))
+        ? null
+        : (provider ? { asr_provider: provider, asr_require_timestamps: provider !== "siliconflow" && (provider !== "siliconflow_qwen" || Boolean(qwenTimestamps && !qwenTimestamps.disabled && qwenTimestamps.checked)) } : {});
+    if (payload === null) {
       const message = "请先在「转写服务」中选择可用服务。";
       select?.closest("details")?.setAttribute("open", "");
       setTaskStatus("failed", message);
       queueView?.notify(message, true);
       return null;
     }
-    return provider ? { asr_provider: provider, asr_require_timestamps: provider !== "siliconflow" } : {};
+    return payload;
   }
 
   const asrSettingsView = window.AsrSettings?.create({ document, request: (url, options) => fetchJson(url, options, 40000), onChange: (config, chosen) => renderAsrProviders(config, chosen) });
@@ -1955,7 +1968,19 @@
   function updateAsrSelection(select) {
     const option = select.selectedOptions?.[0];
     const issue = document.getElementById("asrProviderIssue");
-    document.getElementById("asrSelectionStatus").textContent = option?.textContent || "读取配置中";
+    const qwenGroup = document.getElementById("asrQwenTimestampsGroup");
+    const qwenCheckbox = document.getElementById("asrQwenTimestamps");
+    const isQwen = select.value === "siliconflow_qwen";
+    if (qwenGroup) qwenGroup.hidden = !isQwen || option?.dataset.fallbackOnly === "1";
+    if (qwenCheckbox) {
+      const unavailable = !isQwen || option?.dataset.timestampsUnavailable === "1";
+      qwenCheckbox.disabled = unavailable;
+      if (unavailable) qwenCheckbox.checked = false;
+    }
+    const statusText = isQwen && option?.dataset.fallbackOnly !== "1"
+      ? (qwenCheckbox?.checked ? "Qwen3-ASR · 精确时间戳（离线 Whisper）" : "Qwen3-ASR · 快速纯文本")
+      : (option?.textContent || "读取配置中");
+    document.getElementById("asrSelectionStatus").textContent = statusText;
     issue.textContent = option?.dataset.issue || "";
     issue.hidden = !issue.textContent;
   }
@@ -1964,8 +1989,14 @@
     const select = document.getElementById("asrProvider");
     if (!select || !config) return;
     const preferred = chosen || select.value;
-    const names = { faster_whisper: "离线 Whisper · 时间戳 · 无 API 费用", siliconflow: "硅基流动 SenseVoice · 仅纯文本", siliconflow_qwen: "Qwen3-ASR · 付费 · 离线时间戳 / 可选免费兜底", cloudflare: "Cloudflare Whisper · 时间戳 · 需验证免费计划", groq: "Groq Whisper · 时间戳" };
-    const available = item => item?.configured || item?.fallback_available;
+    const names = {
+      faster_whisper: "离线 Whisper · 时间戳 · 无 API 费用",
+      siliconflow: "硅基流动 SenseVoice · 免费快速纯文本",
+      siliconflow_qwen: "Qwen3-ASR · 付费云端（默认快转纯文本，可选时间戳）",
+      cloudflare: "Cloudflare Whisper · 时间戳 · 需验证免费计划",
+      groq: "Groq Whisper · 时间戳",
+    };
+    const available = item => item?.configured || item?.fallback_available || item?.plain_text_available;
     const defaultService = config.providers.find(item => item.id === config.default);
     select.replaceChildren();
     const placeholder = document.createElement("option");
@@ -1978,13 +2009,26 @@
       const option = document.createElement("option");
       option.value = item.id;
       option.disabled = !available(item);
-      option.textContent = item.fallback_available ? "Qwen3-ASR · SenseVoiceSmall 免费兜底（纯文本）"
-        : (names[item.id] || item.id) + (option.disabled ? "（暂不可用）" : "");
-      if (item.fallback_available) option.dataset.issue = `${item.configuration_issue}。音频将由 SenseVoiceSmall 免费转写，只输出纯文本。`;
+      if (item.id === "siliconflow_qwen" && !item.configured && item.plain_text_available) {
+        option.textContent = "Qwen3-ASR · 付费云端（快速纯文本，无时间戳）";
+        option.dataset.timestampsUnavailable = "1";
+        option.dataset.issue = item.fallback_available
+          ? `${item.configuration_issue}。当前将直连付费 Qwen 云端快速输出纯文本，失败后自动切换 SenseVoiceSmall 免费兜底。`
+          : `${item.configuration_issue}。当前将直连付费 Qwen 云端快速输出纯文本。`;
+      } else if (item.fallback_available) {
+        option.textContent = "Qwen3-ASR · SenseVoiceSmall 免费兜底（纯文本）";
+        option.dataset.timestampsUnavailable = "1";
+        option.dataset.fallbackOnly = "1";
+        option.dataset.issue = `${item.configuration_issue}。音频将由 SenseVoiceSmall 免费转写，只输出纯文本。`;
+      } else {
+        option.textContent = (names[item.id] || item.id) + (option.disabled ? "（暂不可用）" : "");
+      }
       select.appendChild(option);
     }
     select.value = config.providers.some(item => item.id === preferred && available(item)) ? preferred : available(defaultService) ? config.default : "";
     select.onchange = () => updateAsrSelection(select);
+    const qwenCheckbox = document.getElementById("asrQwenTimestamps");
+    if (qwenCheckbox) qwenCheckbox.onchange = () => updateAsrSelection(select);
     updateAsrSelection(select);
   }
 

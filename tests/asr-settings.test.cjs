@@ -1,6 +1,8 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
-const { create } = require("../web/asr-settings.js");
+const fs = require("node:fs");
+const path = require("node:path");
+const { create, formatCompletionNotes, resolveAsrSubmission } = require("../web/asr-settings.js");
 const config = (saved = false) => ({ default: "faster_whisper", timeout_seconds: 180,
   providers: [{ id: "siliconflow", configured: saved }, { id: "faster_whisper", configured: true }],
   fields: { siliconflow: { credential_saved: saved } } });
@@ -93,4 +95,116 @@ test("a missing Qwen timestamp model does not block saving the key", async () =>
   assert.equal(JSON.parse(calls[0][1].body).make_default, false);
   assert.match(v.el("asrSettingsStatus").textContent, /已保存.*Whisper/);
   assert.equal(v.changes[0][1], null);
+});
+
+test("formatCompletionNotes reports mixed Qwen + fallback counts transparently", () => {
+  const mixed = formatCompletionNotes({
+    asr_paid_segments: 50,
+    asr_fallback_segments: 284,
+    asr_total_segments: 334,
+    asr_fallback_provider: "faster_whisper",
+    asr_fallback_reason: "quota",
+  });
+  assert.equal(mixed.length, 1);
+  assert.match(mixed[0], /50\/334/);
+  assert.match(mixed[0], /触发限流/);
+  assert.match(mixed[0], /284/);
+  assert.match(mixed[0], /离线 Whisper/);
+
+  const plainFallback = formatCompletionNotes({
+    asr_paid_segments: 2,
+    asr_fallback_segments: 3,
+    asr_total_segments: 5,
+    asr_fallback_provider: "siliconflow",
+    asr_fallback_reason: "timeout",
+  });
+  assert.match(plainFallback[0], /2\/5/);
+  assert.match(plainFallback[0], /SenseVoiceSmall 免费云端/);
+
+  const fullOffline = formatCompletionNotes({
+    asr_paid_segments: 0,
+    asr_fallback_segments: 10,
+    asr_fallback_provider: "faster_whisper",
+  });
+  assert.match(fullOffline[0], /离线 Whisper/);
+});
+
+test("formatCompletionNotes handles malformed counts and prototype keys safely", () => {
+  const badTotal = formatCompletionNotes({
+    asr_paid_segments: 1,
+    asr_fallback_segments: 2,
+    asr_total_segments: "bad",
+    asr_fallback_provider: "faster_whisper",
+    asr_fallback_reason: "toString",
+  });
+  assert.equal(badTotal.length, 1);
+  assert.match(badTotal[0], /1\/3/);
+  assert.doesNotMatch(badTotal[0], /NaN|function/);
+  assert.match(badTotal[0], /因请求失败/);
+
+  const hostileObj = formatCompletionNotes({
+    asr_paid_segments: 2,
+    asr_fallback_segments: 1,
+    asr_total_segments: { toString: null },
+    asr_fallback_provider: "siliconflow",
+    asr_fallback_reason: "constructor",
+  });
+  assert.equal(hostileObj.length, 1);
+  assert.match(hostileObj[0], /2\/3/);
+  assert.match(hostileObj[0], /因请求失败/);
+});
+
+test("resolveAsrSubmission defaults Qwen to plain text and enforces disabled timestamps", () => {
+  assert.deepEqual(
+    resolveAsrSubmission({ provider: "siliconflow_qwen", qwenTimestampsChecked: false, qwenTimestampsDisabled: false }),
+    { asr_provider: "siliconflow_qwen", asr_require_timestamps: false },
+  );
+  assert.deepEqual(
+    resolveAsrSubmission({ provider: "siliconflow_qwen", qwenTimestampsChecked: true, qwenTimestampsDisabled: false }),
+    { asr_provider: "siliconflow_qwen", asr_require_timestamps: true },
+  );
+  assert.deepEqual(
+    resolveAsrSubmission({ provider: "siliconflow_qwen", qwenTimestampsChecked: true, qwenTimestampsDisabled: true }),
+    { asr_provider: "siliconflow_qwen", asr_require_timestamps: false },
+  );
+  assert.deepEqual(
+    resolveAsrSubmission({ provider: "siliconflow", qwenTimestampsChecked: true }),
+    { asr_provider: "siliconflow", asr_require_timestamps: false },
+  );
+  assert.deepEqual(
+    resolveAsrSubmission({ provider: "faster_whisper", qwenTimestampsChecked: false }),
+    { asr_provider: "faster_whisper", asr_require_timestamps: true },
+  );
+  assert.equal(
+    resolveAsrSubmission({ provider: "siliconflow_qwen", blocked: true, useMock: false }),
+    null,
+  );
+});
+
+test("settings panel warns that plain_text_available Qwen still calls paid Qwen before SenseVoice fallback", () => {
+  const current = config();
+  current.providers.push({
+    id: "siliconflow_qwen",
+    configured: false,
+    configuration_issue: "Qwen 时间戳依赖离线 Whisper。服务器尚未部署离线 Whisper 模型",
+    offline_unavailable: true,
+    plain_text_available: true,
+    fallback_available: true,
+  });
+  const v = view(async () => current);
+  v.app.load(current);
+  v.el("asrSettingsProvider").value = "siliconflow_qwen";
+  v.el("asrSettingsProvider").events.change();
+  assert.match(v.el("asrSettingsSource").textContent, /付费 Qwen/);
+  assert.doesNotMatch(v.el("asrSettingsSource").textContent, /^当前会自动使用 SenseVoiceSmall/);
+});
+
+test("index.html and app.js wire Qwen plain-text default and optional timestamps toggle", () => {
+  const html = fs.readFileSync(path.join(__dirname, "..", "web", "index.html"), "utf8");
+  const appJs = fs.readFileSync(path.join(__dirname, "..", "web", "app.js"), "utf8");
+  assert.match(html, /id="asrQwenTimestampsGroup"/);
+  assert.match(html, /id="asrQwenTimestamps"/);
+  assert.match(appJs, /asrQwenTimestamps/);
+  assert.match(appJs, /resolveAsrSubmission/);
+  assert.match(appJs, /formatCompletionNotes/);
 });

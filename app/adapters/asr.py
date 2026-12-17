@@ -111,6 +111,10 @@ def select_transcriber(
     if use_mock:
         return MockTranscriber()
     provider = settings.asr_provider.strip().lower()
+    if provider == "siliconflow_qwen" and not settings.asr_require_timestamps:
+        # This adapter already falls back per chunk. A whole-file retry could
+        # upload successful chunks again or start an unwanted Whisper worker.
+        return _configured_transcriber(settings)
     qwen_can_fall_back = provider == "siliconflow_qwen" and settings.qwen_fallback_authorized
     from app.adapters.multi_asr import offline_configuration_issue
     offline_ready = offline_configuration_issue(settings) is None
