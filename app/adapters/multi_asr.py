@@ -386,7 +386,19 @@ class UnifiedTranscriber:
 
     def _verify_free_price(self, client):
         response = self._request(client, "GET", "https://www.siliconflow.cn/pricing")
-        rows = re.sub(r"</(?:tr|li|div|p|section|article)>|<br\s*/?>", "\n", response.text, flags=re.I)
+        body = response.text
+        if re.search(r"<div\b[^>]*PricingSection_row", body, flags=re.I):
+            # SiliconFlow's pricing grid nests cell <div>s inside each PricingSection_row.
+            # Split strictly on row/section boundaries so a model's identifier stays paired
+            # with its own sibling billingCell and never crosses into the next model row.
+            rows = re.sub(
+                r"<div\b[^>]*PricingSection_row[^>]*>|</(?:section|article|tr|li)>",
+                "\n",
+                body,
+                flags=re.I,
+            )
+        else:
+            rows = re.sub(r"</(?:tr|li|div|p|section|article)>|<br\s*/?>", "\n", body, flags=re.I)
         text = html.unescape(re.sub(r"<[^>]+>", " ", rows))
         match = re.search(r"(?<![A-Za-z0-9_.-])" + re.escape(SF_MODEL) + r"(?![A-Za-z0-9_.-])", text)
         window = text[match.end():match.end() + 200] if match else ""

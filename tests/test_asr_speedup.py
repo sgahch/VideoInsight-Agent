@@ -207,6 +207,10 @@ def pricing_client():
         '免费试用后', '超出免费', '免费后', '免费 1/min', '免费 CNY/min', '免费 付费', '免费 收费',
         '<br/>免费', '</div>免费', '\n免费')),
     '<tr><td>FunAudioLLM/SenseVoiceSmall</td><td></td></tr><tr><td>OtherModel</td><td>免费</td></tr>',
+    '<div class="PricingSection_row__fa4eh"><div>FunAudioLLM/SenseVoiceSmall</div><div></div></div>'
+    '<div class="PricingSection_row__fa4eh"><div>OtherModel</div><div>免费</div></div>',
+    '<div class="PricingSection_row__fa4eh"><div>FunAudioLLM/SenseVoiceSmall</div><div>¥ 0.50</div></div>'
+    '<div class="PricingSection_row__fa4eh"><div>OtherModel</div><div>免费</div></div>',
 ])
 def test_unverified_price_never_cached(monkeypatch, pricing_client, page):
     monkeypatch.setattr(multi, '_PRICING_CACHE', {})
@@ -217,8 +221,17 @@ def test_unverified_price_never_cached(monkeypatch, pricing_client, page):
     assert not multi._PRICING_CACHE
 
 
-@pytest.mark.parametrize('page', ['FunAudioLLM/SenseVoiceSmall 输入 免费',
-                                  '<tr><td>FunAudioLLM/SenseVoiceSmall</td><td>输入</td><td>免费</td></tr>'])
+@pytest.mark.parametrize('page', [
+    'FunAudioLLM/SenseVoiceSmall 输入 免费',
+    '<tr><td>FunAudioLLM/SenseVoiceSmall</td><td>输入</td><td>免费</td></tr>',
+    '<div class="PricingSection_row__fa4eh PricingSection_mediaRow___DAYD">'
+    '<div class="PricingSection_priceCell__Nxis6">'
+    '<a href="https://cloud.siliconflow.cn/models?target=FunAudioLLM%2FSenseVoiceSmall">SenseVoiceSmall</a>'
+    '<div class="PricingSection_identifier__t6J_9">FunAudioLLM/SenseVoiceSmall</div></div>'
+    '<div class="PricingSection_billingCell__pH6W_"><div class="PricingSection_cell__eAK3f">'
+    '<span>输入 UTF-8 字节</span><span>每千字符（UTF-8）</span><span>免费</span></div></div></div>'
+    '</section><section><h2>视频模型</h2><div class="PricingSection_row__fa4eh">MiniMax ¥ 0.50</div>',
+])
 def test_free_price_same_row(monkeypatch, page):
     engine = sensevoice()
     monkeypatch.setattr(engine, '_request', lambda *args: httpx.Response(200, text=page))
